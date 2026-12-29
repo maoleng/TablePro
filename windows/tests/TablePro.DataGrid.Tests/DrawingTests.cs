@@ -31,6 +31,30 @@ public sealed class DrawingTests
         Assert.Equal(14, grid.Painter.FontSize);
     });
 
+    // Closing a tab takes the grid's data and then the grid, with no layout between, so its rows are neither in use nor pooled.
+    [Fact]
+    public Task AGridThatLeavesWithItsDataGoneFreesItsRowDrawings() => WinUiHost.RunAsync(async () =>
+    {
+        var grid = await WinUiHost.ShowAsync(new SyntheticData(), frozen: 1);
+        var rows = grid.RealizedRows.Values.Concat(grid.RealizedFrozenRows.Values).Cast<DrawnRow>().ToList();
+        Assert.NotEmpty(rows);
+        Assert.All(rows, row => Assert.True(row.SurfacePixels.Width > 0));
+        var unloaded = false;
+        grid.Unloaded += (_, _) => unloaded = true;
+        grid.SetData(null);
+        ((Microsoft.UI.Xaml.Controls.Grid)grid.Parent).Children.Remove(grid);
+        for (var i = 0; i < 300 && !unloaded; i++)
+        {
+            await WinUiHost.NextFrameAsync();
+        }
+        Assert.True(unloaded);
+        Assert.All(rows, row =>
+        {
+            Assert.Equal(0, row.SurfacePixels.Width);
+            Assert.Equal(0, row.CellCount);
+        });
+    });
+
     // The host's size, as Settings sets it, takes the text scale's path: 21 px is 48 px rows, as 150% is.
     [Fact]
     public Task ALargerCellFontSizeGrowsTheTextAndTheRows() => WinUiHost.RunAsync(async () =>
@@ -53,6 +77,68 @@ public sealed class DrawingTests
         Assert.Equal(32, grid.RowHeight);
         Assert.Equal(14, grid.Painter.FontSize);
     });
+
+    // Settings' row heights step 4 px as macOS's do and grow with the font; the header keeps the Normal height.
+    [Fact]
+    public Task EachRowHeightSetsTheRowsPitchAndTheHeaderStays() => WinUiHost.RunAsync(async () =>
+    {
+        var data = new SyntheticData();
+        var grid = await WinUiHost.ShowAsync(data);
+        grid.ApplyTextScale(1);
+        foreach (var (choice, pitch) in new[]
+        {
+            (GridRowHeight.Compact, 28.0),
+            (GridRowHeight.Comfortable, 36.0),
+            (GridRowHeight.Spacious, 40.0),
+            (GridRowHeight.Normal, 32.0),
+        })
+        {
+            grid.RowHeightChoice = choice;
+            grid.UpdateLayout();
+            await WinUiHost.NextFrameAsync();
+            Assert.Equal(pitch, grid.RowHeight);
+            Assert.Equal(32, grid.HeaderHeight);
+            var problems = GridChecks.Check(grid, data);
+            Assert.True(problems.None, $"{choice}: {problems}");
+        }
+        grid.RowHeightChoice = GridRowHeight.Compact;
+        grid.CellFontSize = 21;
+        grid.UpdateLayout();
+        Assert.Equal(42, grid.RowHeight);
+        Assert.Equal(48, grid.HeaderHeight);
+        grid.CellFontSize = 14;
+        grid.RowHeightChoice = GridRowHeight.Normal;
+        grid.UpdateLayout();
+        Assert.Equal(32, grid.RowHeight);
+    });
+
+    // The second row and every other after it, in the frozen pane too, as macOS stripes them.
+    [Fact]
+    public Task AlternateRowsStripeEveryOtherRowAndOffDrawsNone() => WinUiHost.RunAsync(async () =>
+    {
+        var data = new SyntheticData();
+        var grid = await WinUiHost.ShowAsync(data);
+        grid.AlternatesRows = true;
+        grid.UpdateLayout();
+        await WinUiHost.NextFrameAsync();
+        var striped = DrawnRows(grid);
+        grid.AlternatesRows = false;
+        grid.UpdateLayout();
+        await WinUiHost.NextFrameAsync();
+        var plain = DrawnRows(grid);
+
+        Assert.NotEmpty(striped);
+        Assert.All(striped, drawn => Assert.Equal(drawn.Row % 2 == 1, drawn.Striped));
+        Assert.Contains(striped, drawn => drawn.Striped && drawn.Frozen);
+        Assert.All(plain, drawn => Assert.False(drawn.Striped));
+    });
+
+    // The rows are redrawn in place, so each is read as it stands now.
+    private static List<(int Row, bool Striped, bool Frozen)> DrawnRows(DataGridView grid) =>
+    [
+        .. grid.RealizedRows.Values.Concat(grid.RealizedFrozenRows.Values).Cast<DrawnRow>()
+            .Select(drawn => (drawn.Row, drawn.IsStriped, drawn.IsFrozen)),
+    ];
 
     [Fact]
     public Task WithWrapOffEveryRowIsOnePitchAndALineBreakIsASpace() => WinUiHost.RunAsync(async () =>

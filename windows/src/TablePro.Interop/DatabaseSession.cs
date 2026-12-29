@@ -2,6 +2,23 @@ using Native = TablePro.Interop.Native;
 
 namespace TablePro.Interop;
 
+// What to tell the user about how a connection opened.
+public abstract record ConnectionWarning
+{
+    private ConnectionWarning()
+    {
+    }
+
+    // A key was given for a file that isn't encrypted.
+    public sealed record EncryptionKeyNotUsed : ConnectionWarning;
+
+    // TLS was preferred, and the engine can't ask whether the server has it.
+    public sealed record TlsNotUsed : ConnectionWarning;
+
+    // Days is null where the server only says it's soon.
+    public sealed record PasswordExpires(int? Days) : ConnectionWarning;
+}
+
 // Each catalog level is read when first asked for and shared by every caller.
 public sealed partial class DatabaseSession : IAsyncDisposable
 {
@@ -25,11 +42,26 @@ public sealed partial class DatabaseSession : IAsyncDisposable
 
     public bool IsReadOnly => _session.ReadOnly();
 
+    // The file the session opened, which a connection edited since may no longer name. Null for a server.
+    public string? FilePath => _session.FilePath();
+
+    // Whether the session opened with access to files outside its database, whatever was saved since.
+    public bool AllowsFileAccess => _session.AllowsFileAccess();
+
+    // Whether the engine reads SQL, so an IN list copied from its rows is something it runs.
+    public bool SpeaksSql => _session.SpeaksSql();
+
     // OneDatabase while the session has no connection to ask.
     public DatabaseLayout Layout => Mapping.Layout(_session.DatabaseLayout());
 
     // The database the connection was asked to open; null for a file or a login that named none.
     public string? Database => _session.Database();
+
+    // The current connection's server, which a reconnect reads again; null once the session is closed.
+    public ServerIdentity? Server => _session.Server() is { } server ? Mapping.Server(server) : null;
+
+    // Of the current connection; empty once the session is closed.
+    public IReadOnlyList<ConnectionWarning> Warnings => Mapping.Warnings(_session.Warnings());
 
     internal Native.DatabaseSession Handle => _session;
 
@@ -215,6 +247,25 @@ public sealed partial class DatabaseSession : IAsyncDisposable
         return new RunGate(gate.Refused, [.. gate.Confirm], gate.Destructive);
     }
 
+    // The plans the connected server gives, in menu order. Empty for an engine without query-plan support.
+    public IReadOnlyList<ExplainVariant> ExplainVariants() => [.. _session.ExplainVariants().Select(QueryPlans.Variant)];
+
+    // A plan that runs the statement asks as the statement would; one that only plans it reads (core ADR 0095).
+    public RunGate GateExplain(string statement, ExplainVariant variant)
+    {
+        ArgumentNullException.ThrowIfNull(statement);
+        ArgumentNullException.ThrowIfNull(variant);
+        var gate = _session.GateExplain(statement, variant.Id);
+        return new RunGate(gate.Refused, [.. gate.Confirm], gate.Destructive);
+    }
+
+    // The batches Run All sends through QueryEditor.RunScript, each read by Safe Mode at the session's level now.
+    public ScriptPlan PlanScript(string sql)
+    {
+        ArgumentNullException.ThrowIfNull(sql);
+        return Mapping.ScriptPlan(_session.PlanScript(sql));
+    }
+
     // The statement the caret is in, or the last one before it, split as GateRun and the driver split the text.
     public Range? StatementAt(string sql, int caret)
     {
@@ -227,22 +278,28 @@ public sealed partial class DatabaseSession : IAsyncDisposable
 
     // What completes at caret for an editor in database, null for the connection's own. Null where nothing does, and
     // where nothing is typed yet in a place that takes anything unless asked. The catalog reads are the object tree's.
+    // Where a statement can go it offers the built-in snippets and the keywords of savedQueries this connection shows.
     public async Task<SqlCompletion?> CompleteAsync(
         string text,
         int caret,
         bool asked,
         string? database = null,
+        SavedQueries? savedQueries = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentOutOfRangeException.ThrowIfNegative(caret);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(caret, text.Length);
+        var store = savedQueries?.Store;
         var list = await CoreCall.RunAsync(
-                token => _session.Complete(text, checked((uint)caret), asked, database, token),
+                token => _session.Complete(text, checked((uint)caret), asked, database, store, token),
                 cancellationToken)
             .ConfigureAwait(false);
         return list is null ? null : new SqlCompletion(list);
     }
+
+    // The level every run goes through now, Read only for a session that opened so.
+    public SafeMode SafeMode => Mapping.Level(_session.SafeMode());
 
     // A level saved while the session is open applies to it at once. False when it crosses Read only, which only a
     // new connection can do; the session keeps its level until then.

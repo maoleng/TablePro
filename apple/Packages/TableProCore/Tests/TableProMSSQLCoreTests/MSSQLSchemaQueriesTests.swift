@@ -23,6 +23,14 @@ struct MSSQLSchemaQueriesTests {
         #expect(MSSQLSchemaQueries.bracketed(schema: "weird]", table: "x") == "[weird]]].[x]")
     }
 
+    @Test func testDbuseNameIsOneBracketedIdentifierWhateverTheName() {
+        #expect(MSSQLSchemaQueries.dbuseName("shop") == "[shop]")
+        #expect(MSSQLSchemaQueries.dbuseName("odd];name") == "[odd]];name]")
+        #expect(MSSQLSchemaQueries.dbuseName("[shop]") == "[[shop]]]")
+        #expect(MSSQLSchemaQueries.dbuseName("[shop];DELETE FROM orders;--]") == "[[shop]];DELETE FROM orders;--]]]")
+        #expect(MSSQLSchemaQueries.dbuseName("[shop] DELETE FROM orders --]") == "[[shop]] DELETE FROM orders --]]]")
+    }
+
     /// Unqualified, both views describe the database the connection is using, so every name got that database's
     /// numbers. Measured on SQL Server 2022 connected to AppDb: msdb reported 16 MB and 2 tables instead of 145.
     @Test func testDatabaseMetadataReadsTheNamedDatabasesCatalog() {
@@ -60,7 +68,7 @@ struct MSSQLSchemaQueriesTests {
         let sql = MSSQLSchemaQueries.tables(in: .schema("sales"))
         #expect(sql == MSSQLSchemaQueries.tables(schema: "sales"))
         #expect(sql.contains("WHERE t.TABLE_SCHEMA = N'sales'"))
-        #expect(sql.hasPrefix("SELECT t.TABLE_NAME, t.TABLE_TYPE\n"))
+        #expect(sql.hasPrefix("SELECT t.TABLE_NAME, t.TABLE_TYPE, t.TABLE_SCHEMA, CAST(ep.value AS NVARCHAR(MAX)) AS TABLE_COMMENT\n"))
         #expect(sql.hasSuffix("ORDER BY t.TABLE_NAME"))
         #expect(!sql.contains("INFORMATION_SCHEMA.SCHEMATA"))
     }
@@ -72,7 +80,7 @@ struct MSSQLSchemaQueriesTests {
         let sql = MSSQLSchemaQueries.tables(in: .allSchemas)
         #expect(sql.contains("WHERE t.TABLE_SCHEMA IN (\n\(MSSQLSchemaQueries.listedSchemaNames)\n)"))
         #expect(!sql.contains("ORDER BY SCHEMA_NAME"))
-        #expect(sql.hasPrefix("SELECT t.TABLE_NAME, t.TABLE_TYPE, t.TABLE_SCHEMA\n"))
+        #expect(sql.hasPrefix("SELECT t.TABLE_NAME, t.TABLE_TYPE, t.TABLE_SCHEMA, CAST(ep.value AS NVARCHAR(MAX)) AS TABLE_COMMENT\n"))
         #expect(sql.contains("AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')"))
         #expect(sql.hasSuffix("ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME"))
     }
@@ -81,7 +89,7 @@ struct MSSQLSchemaQueriesTests {
         let sql = MSSQLSchemaQueries.tables(in: .schemas(["sales", "dbo"]))
         #expect(sql.contains("WHERE t.TABLE_SCHEMA IN (N'sales', N'dbo')\n"))
         #expect(!sql.contains("INFORMATION_SCHEMA.SCHEMATA"))
-        #expect(sql.hasPrefix("SELECT t.TABLE_NAME, t.TABLE_TYPE, t.TABLE_SCHEMA\n"))
+        #expect(sql.hasPrefix("SELECT t.TABLE_NAME, t.TABLE_TYPE, t.TABLE_SCHEMA, CAST(ep.value AS NVARCHAR(MAX)) AS TABLE_COMMENT\n"))
         #expect(sql.contains("AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')"))
         #expect(sql.hasSuffix("ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME"))
     }
@@ -106,6 +114,28 @@ struct MSSQLSchemaQueriesTests {
     @Test func testParseTableRowReadsTheSchemaColumnWhenPresent() {
         #expect(MSSQLSchemaQueries.parseTableRow(["orders", "BASE TABLE", "sales"]) == MSSQLTableRow(name: "orders", isView: false, schema: "sales"))
         #expect(MSSQLSchemaQueries.parseTableRow(["orders", "BASE TABLE"])?.schema == nil)
+    }
+
+    @Test func testEveryListingReadsEachObjectsDescription() {
+        let scopes: [MSSQLTableListingScope] = [.schema("sales"), .schemas(["sales"]), .allSchemas]
+        for sql in scopes.map(MSSQLSchemaQueries.tables(in:)) {
+            #expect(sql.contains("""
+                LEFT JOIN sys.schemas s ON s.name = t.TABLE_SCHEMA
+                LEFT JOIN sys.objects o ON o.schema_id = s.schema_id AND o.name = t.TABLE_NAME
+                LEFT JOIN sys.extended_properties ep
+                    ON ep.class = 1 AND ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
+                """))
+        }
+    }
+
+    @Test func testParseTableRowReadsTheCommentAndAnEmptyOneIsNone() {
+        #expect(
+            MSSQLSchemaQueries.parseTableRow(["customers", "BASE TABLE", "sales", "客户表"])
+                == MSSQLTableRow(name: "customers", isView: false, schema: "sales", comment: "客户表")
+        )
+        #expect(MSSQLSchemaQueries.parseTableRow(["v", "VIEW", "sales", ""])?.comment == nil)
+        #expect(MSSQLSchemaQueries.parseTableRow(["v", "VIEW", "sales", nil])?.comment == nil)
+        #expect(MSSQLSchemaQueries.parseTableRow(["v", "VIEW"])?.comment == nil)
     }
 
     @Test func testColumnsQueryIncludesIdentityAndPrimaryKey() {
@@ -145,9 +175,9 @@ struct MSSQLSchemaQueriesTests {
 
     @Test func testAllColumnsQueryCarriesTheTableNameAfterTheParsedColumns() {
         let sql = MSSQLSchemaQueries.allColumns(schema: "dbo")
-        #expect(sql.contains("AS IDENTITY_INCREMENT,\n    c.TABLE_NAME"))
+        #expect(sql.contains("AS COLUMN_COMMENT,\n    c.TABLE_NAME"))
         #expect(sql.contains("c.TABLE_SCHEMA = N'dbo'"))
-        #expect(MSSQLSchemaQueries.allColumnsTableNameIndex == 16)
+        #expect(MSSQLSchemaQueries.allColumnsTableNameIndex == 17)
     }
 
     // Without COLLATION_NAME the Structure editor never knew a column's collation, and ALTER COLUMN reset it.
@@ -190,6 +220,16 @@ struct MSSQLSchemaQueriesTests {
         ))
         #expect(computed.computedDefinition == "([qty]*[price])")
         #expect(computed.isPersisted)
+    }
+
+    @Test func testColumnReadsCarryTheDescriptionOfEachColumn() throws {
+        for sql in [MSSQLSchemaQueries.columns(schema: "dbo", table: "t"), MSSQLSchemaQueries.allColumns(schema: "dbo")] {
+            #expect(sql.contains("ep.minor_id = sc.column_id AND ep.name = 'MS_Description'"))
+        }
+        var cells: [String?] = ["code", "varchar", "20"] + Array(repeating: nil, count: 13)
+        #expect(try #require(MSSQLSchemaQueries.parseColumnRow(cells + ["the code"])).comment == "the code")
+        cells.append("")
+        #expect(try #require(MSSQLSchemaQueries.parseColumnRow(cells)).comment == nil)
     }
 
     @Test func testParseColumnRowOfTheShorterShapeHasNoDefinitionParts() throws {

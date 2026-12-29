@@ -4,6 +4,7 @@
 //! application per process on the main thread, and the application id
 //! can be registered on the bus only once at a time.
 
+#![allow(clippy::disallowed_methods, reason = "a test runs the app in a child process")]
 #![expect(
     clippy::print_stderr,
     reason = "a harness-free test binary reports its own failures on stderr"
@@ -395,7 +396,7 @@ async fn run_in_a_new_editor_tab(window: &adw::ApplicationWindow, editor: &FakeE
             .filter(|widget| widget.type_().name() == "TableProSqlEditor")
             .flat_map(|editor| descendants(&editor))
             .filter_map(|widget| widget.downcast::<gtk4::Button>().ok())
-            .find(|button| button.label().as_deref() == Some("Run"));
+            .find(|button| button.label().as_deref() == Some("_Run"));
         run.is_some()
     })
     .await?;
@@ -470,7 +471,7 @@ fn saved_connection(database: &Path) -> SavedConnection {
         database: database.display().to_string(),
         username: String::new(),
         tls: TlsConfig::verify_full(),
-        safe_mode: tablepro_core::SafeModeLevel::Off,
+        safe_mode: tablepro_core::SafeModeLevel::Silent,
         external_access: tablepro_core::ExternalAccess::ReadOnly,
         ai_policy: tablepro_core::AiPolicy::Ask,
         query_timeout_secs: None,
@@ -479,10 +480,14 @@ fn saved_connection(database: &Path) -> SavedConnection {
         last_opened_at: None,
         color: None,
         group_id: None,
+        project_id: None,
         order: 0,
         tags: Vec::new(),
         icon: None,
         options: Default::default(),
+        details: Default::default(),
+        device: Default::default(),
+        unknown: Default::default(),
     }
 }
 

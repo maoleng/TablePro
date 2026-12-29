@@ -9,7 +9,7 @@ import Foundation
 import TableProPluginKit
 
 extension MainContentCoordinator {
-    // MARK: - SQL Preview
+    // MARK: - Review Changes
 
     // A Structure view with nothing staged previews the grid edits, which is what its Save would write.
     func handlePreviewSQL(
@@ -48,23 +48,28 @@ extension MainContentCoordinator {
                 pendingDeletes: pendingDeletes,
                 tableOperationOptions: tableOperationOptions
             )
-            toolbarState.previewStatements = plan.displayStatements
+            let review = plan.changeReview(followedBy: stagedObjectStatements(), cells: changeReviewCells())
+            presentChangeReview(review.statements, changes: review.holdsRows ? review : nil)
         } catch {
-            toolbarState.previewStatements = [
-                String(format: String(localized: "-- Error generating SQL: %@"), error.localizedDescription)
-            ]
+            presentChangeReview([], failure: error.localizedDescription)
         }
+    }
+
+    // All are written each time, so one review's failure or rows never show with the next one's statements.
+    func presentChangeReview(_ statements: [String], changes: ChangeReview? = nil, failure: String? = nil) {
+        toolbarState.previewStatements = statements
+        toolbarState.previewChanges = changes
+        toolbarState.previewFailure = failure
         activeSheet = .sqlPreview
     }
 
-    /// Hands the rebuild script to a query tab so the user can read, edit and run it themselves.
-    ///
-    /// The rebuild reproduces the table from what the server will describe, so a table using
-    /// something the catalog queries do not reach is better rebuilt by hand from a script the user
-    /// owns than by a button that reports success.
-    /// Opened on the scope the plan was built against, not on whatever the connection is browsing.
-    /// The script names its table without a database, and PostgreSQL has no way to qualify one, so
-    /// running it against another database would rebuild the same-named table there.
+    private func changeReviewCells() -> ChangeReviewCells {
+        guard let tabId = tabManager.selectedTab?.id else { return ChangeReviewCells() }
+        return ChangeReviewCells(tabSessionRegistry.tableRows(for: tabId))
+    }
+
+    // A table using what the catalog queries miss is better rebuilt by hand than by a button that reports success.
+    // Opened on the plan's scope: the script names no database, so elsewhere it rebuilds a same-named table.
     func openTableRebuildScriptInEditor(_ request: TableRebuildReviewRequest) {
         let script = request.scriptStatements
             .map { $0.hasSuffix(";") ? $0 : $0 + ";" }
@@ -84,7 +89,7 @@ extension MainContentCoordinator {
         activeSheet = nil
     }
 
-    // Save and Preview SQL both read this, so what the user is shown is what runs.
+    // Save and Review Changes both read this, so what the user is shown is what runs.
     func buildDataWritePlan(
         pendingTruncates: Set<DatabaseTreeTableRef>,
         pendingDeletes: Set<DatabaseTreeTableRef>,
@@ -94,9 +99,7 @@ extension MainContentCoordinator {
         let hasPendingTableOps = !pendingTruncates.isEmpty || !pendingDeletes.isEmpty
         var steps: [DataWriteStep] = []
 
-        /// The foreign-key toggles are not steps. A step runs inside the transaction, and
-        /// `PRAGMA foreign_keys` is a no-op there on every SQLite-derived engine, so the option
-        /// would silently do nothing. They travel as the plan's prologue and epilogue instead.
+        // Prologue and epilogue, not steps: `PRAGMA foreign_keys` is a no-op inside the transaction on SQLite engines.
         let needsDisableFK = PluginManager.shared.supportsForeignKeyDisable(for: dbType)
             && pendingTruncates.union(pendingDeletes).contains { ref in
                 tableOperationOptions[ref]?.ignoreForeignKeys == true
@@ -110,10 +113,10 @@ extension MainContentCoordinator {
         )
 
         var rowOperations: [RowWriteOperation] = []
+        var rowTable: RowWriteTable?
         let viewTarget = changeManager.hasChanges ? activeViewWriteTarget : nil
         if changeManager.hasChanges {
-            /// The scope's schema, not the tab's: the scope has already fallen back to the session's
-            /// browse schema, and a record stored under one spelling is never found under the other.
+            // The scope's schema, not the tab's: a record stored under one spelling is never found under the other.
             let rowWrite = try changeManager.buildRowWrites(
                 database: scope.database,
                 schema: scope.schema,
@@ -124,6 +127,7 @@ extension MainContentCoordinator {
             )
             steps.append(contentsOf: rowWrite.steps)
             rowOperations = rowWrite.operations
+            rowTable = rowWrite.table
         }
 
         if hasPendingTableOps {
@@ -147,6 +151,13 @@ extension MainContentCoordinator {
             epilogue: epilogue
         )
         plan.viewTarget = viewTarget
+        plan.rowTable = rowTable
+        plan.columnTypeNames = changeManager.columnTypeNames
+        if services.featureAccess.isAvailable(.dataRewind) {
+            plan.valueTypeReads = RewindExecutor.valueTypeReads(
+                for: rowOperations, columnTypeNames: changeManager.columnTypeNames, databaseType: dbType, scope: scope
+            )
+        }
         plan.sessionLexicalState = services.databaseManager.sessionDriver(holding: scope)?.sessionLexicalState
         return plan
     }
@@ -169,7 +180,7 @@ extension MainContentCoordinator {
         )
     }
 
-    /// Assembles all pending SQL statements (cell edits + table operations) in execution order.
+    // In execution order.
     func assemblePendingStatements(
         pendingTruncates: Set<DatabaseTreeTableRef>,
         pendingDeletes: Set<DatabaseTreeTableRef>,

@@ -5,6 +5,7 @@
 
 import Foundation
 import os
+import TableProHTTP
 import TableProPluginKit
 
 // MARK: - API Response Types
@@ -234,7 +235,7 @@ nonisolated final class D1HttpClient: @unchecked Sendable {
     private var _databaseId: String
     private var session: URLSession?
     private var connectDeadline: PluginConnectDeadline?
-    private var inFlight: [ObjectIdentifier: URLSessionTask] = [:]
+    private let inFlight = PluginURLSessionTaskRegistry()
     private let queryTimeout = HttpQueryTimeoutBox()
 
     var databaseId: String {
@@ -291,20 +292,7 @@ nonisolated final class D1HttpClient: @unchecked Sendable {
     }
 
     func cancelAll() {
-        let tasks = lock.withLock { Array(inFlight.values) }
-        tasks.forEach { $0.cancel() }
-    }
-
-    var inFlightCount: Int {
-        lock.withLock { inFlight.count }
-    }
-
-    fileprivate func register(_ task: URLSessionTask) {
-        lock.withLock { inFlight[ObjectIdentifier(task)] = task }
-    }
-
-    fileprivate func unregister(_ task: URLSessionTask) {
-        lock.withLock { inFlight[ObjectIdentifier(task)] = nil }
+        inFlight.cancelAll()
     }
 
     // MARK: - API Methods
@@ -466,12 +454,12 @@ nonisolated final class D1HttpClient: @unchecked Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
 
-        let tracker = D1TaskTracker(client: self)
+        let tracker = PluginTrackedTaskDelegate(registry: inFlight)
         defer { tracker.finish() }
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request, delegate: tracker)
+            (data, response) = try await session.data(for: request, delegate: tracker, startGate: tracker.startGate)
         } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
         }
@@ -530,26 +518,6 @@ nonisolated final class D1HttpClient: @unchecked Sendable {
             }
             throw D1HttpError(message: String(localized: "API request failed"))
         }
-    }
-}
-
-nonisolated private final class D1TaskTracker: PluginRedirectRefusingDelegate, @unchecked Sendable {
-    private weak var client: D1HttpClient?
-    private let lock = NSLock()
-    private var task: URLSessionTask?
-
-    init(client: D1HttpClient) {
-        self.client = client
-    }
-
-    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
-        lock.withLock { self.task = task }
-        client?.register(task)
-    }
-
-    func finish() {
-        guard let task = lock.withLock({ task }) else { return }
-        client?.unregister(task)
     }
 }
 

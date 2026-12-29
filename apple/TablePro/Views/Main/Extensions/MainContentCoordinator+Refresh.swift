@@ -61,7 +61,7 @@ extension MainContentCoordinator {
         case .usersRoles:
             usersRolesActions?.refresh()
             return
-        case .query, .table, .createTable, .routineDebug, .liveMessages:
+        case .query, .table, .createTable, .routineDebug, .liveMessages, .terminal:
             break
         }
         if tab.display.resultsViewMode == .structure {
@@ -83,26 +83,36 @@ extension MainContentCoordinator {
         commitActiveGridEdit()
         let manager = changeManager(forTab: tabId)
         guard manager.hasChanges || hasPendingTableOps else {
-            reloadTableTab(tabId)
+            reloadTableTab(tabId, keepingRowCount: true)
             return
         }
 
         Task {
-            let confirmed = await confirmDiscardChanges(action: .refresh, window: contentWindow)
-            guard confirmed, tabManager.tabs.contains(where: { $0.id == tabId }) else { return }
-            onDiscard()
-            rowEditingCoordinator.restoreRowBufferToOriginals(forTab: tabId)
-            manager.clearChangesAndUndoHistory()
+            let outcome = await resolveUnsavedChanges(forTab: tabId, action: .refresh, includingTableOperations: true)
+            guard outcome.proceeds, tabManager.tabs.contains(where: { $0.id == tabId }) else { return }
+            if outcome == .discard {
+                onDiscard()
+                rowEditingCoordinator.restoreRowBufferToOriginals(forTab: tabId)
+                manager.clearChangesAndUndoHistory()
+            }
             guard tabManager.tabs.first(where: { $0.id == tabId })?.tabType == .table else { return }
-            reloadTableTab(tabId)
+            reloadTableTab(tabId, keepingRowCount: true)
         }
     }
 
-    func reloadTableTab(_ tabId: UUID, builtOn schema: SchemaColumnStore.Entry? = nil) {
+    func reloadTableTab(
+        _ tabId: UUID,
+        builtOn schema: SchemaColumnStore.Entry? = nil,
+        keepingRowCount: Bool = false
+    ) {
         guard tabManager.tabs.contains(where: { $0.id == tabId }) else { return }
         stopExecution(for: tabId)
-        // A refresh retires the earlier exact count, else the automatic count refuses to re-derive rather than downgrade it to an estimate.
-        tabManager.mutate(tabId: tabId) { $0.pagination.retireDerivedRowCount() }
+        if keepingRowCount {
+            paginationCoordinator.carryRowCount(intoReloadOf: tabId)
+        } else {
+            // A reload retires the earlier exact count, else the automatic count refuses to re-derive rather than downgrade it to an estimate.
+            tabManager.mutate(tabId: tabId) { $0.pagination.retireDerivedRowCount() }
+        }
         filterCoordinator.rebuildTableQuery(forTab: tabId, builtOn: schema)
         if let schema { noteCatalogPageQuery(ofTab: tabId, builtOn: schema) }
         runQuery(onTab: tabId, viewport: .keepPlace)

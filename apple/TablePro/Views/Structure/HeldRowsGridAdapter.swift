@@ -23,6 +23,11 @@ final class HeldRowsGridAdapter: ObservableObject {
     var spokenTexts: [RowID: [Int: String]] = [:]
     var checkboxState: ((RowID, DataGridColumn) -> Bool?)?
     var checkboxChange: ((Bool, [RowID], DataGridColumn) -> Void)?
+    var openRows: (([RowID]) -> Bool)?
+    var rowMenuItems: (([RowID], RowID) -> [NSMenuItem])?
+    // For an owner that filters before handing the rows over: each row's number with no filter.
+    var rowNumbers: [RowID: Int] = [:]
+    var rowNumberCeiling: Int?
 
     private(set) var heldRows = TableRows()
     private var displayedRows = TableRows()
@@ -65,15 +70,6 @@ final class HeldRowsGridAdapter: ObservableObject {
         model.apply(.cellsChanged(cells))
     }
 
-    // An owner that sorts its rows itself reports the sort it applied, so the header shows it.
-    func showSort(_ sort: SortState) {
-        guard model.store.sortState != sort else { return }
-        model.store.sortState = sort
-        guard sortsHeldRows else { return }
-        displayedRows = TableRowsSorting.sorted(heldRows, by: sort)
-        model.reloadRows()
-    }
-
     func storageIndex(of rowID: RowID) -> Int? {
         displayedRows.index(of: rowID)
     }
@@ -82,6 +78,12 @@ final class HeldRowsGridAdapter: ObservableObject {
 extension HeldRowsGridAdapter: DataGridDataSource {
     var gridRows: TableRows { displayedRows }
     var gridChangeState: AnyChangeManager { changeState }
+
+    func gridRowNumber(of rowID: RowID) -> Int? {
+        rowNumbers[rowID]
+    }
+
+    var gridRowNumberCeiling: Int? { rowNumberCeiling }
 
     func gridVisualState(for rowID: RowID) -> RowVisualState? {
         visualStates[rowID]
@@ -115,5 +117,13 @@ extension HeldRowsGridAdapter: DataGridActions {
 
     func gridSetCheckbox(_ isOn: Bool, rowIDs: [RowID], column: DataGridColumn) {
         checkboxChange?(isOn, rowIDs, column)
+    }
+
+    func gridOpenRows(_ rowIDs: [RowID]) -> Bool {
+        openRows?(rowIDs) ?? false
+    }
+
+    func gridRowMenuItems(for rowIDs: [RowID], clickedRow: RowID) -> [NSMenuItem] {
+        rowMenuItems?(rowIDs, clickedRow) ?? []
     }
 }

@@ -1,34 +1,73 @@
-# Architecture Decision Records
+# Decisions for the Windows app
 
-Decisions only the Windows app makes: its toolchain, its packaging and how it builds on the shared core. A decision that holds for every platform goes in [`core/docs/decisions/`](../../../core/docs/decisions/README.md).
+Each page here records one decision about the Windows app and why it was made. A decision for every app goes in [`core/docs/decisions/`](../../../core/docs/decisions/README.md). [The Linux README](../../../linux/docs/decisions/README.md) says how to write one.
 
-The format, the statuses and how a later ADR changes an earlier one follow [the Linux decisions' README](../../../linux/docs/decisions/README.md).
+## List
 
-## Index
+The Status line of each page says what later decisions changed.
 
-| # | Title | Status | Summary |
-|---|---|---|---|
-| [0001](0001-toolchain-baseline.md) | Windows toolchain and build baseline | Accepted; amended by 0005 | Build Tools for Visual Studio 2026 with MSVC for x64 and Arm64, Windows SDK 10.0.26100, .NET 10 and Rust with both MSVC targets; cargo runs from the csproj; Native AOT; Windows 10 1809 as the floor, with runtime checks for Windows 11 behavior. |
-| [0002](0002-sql-editor-control.md) | TablePro's own SQL editor control | Accepted | A rope with its own undo in a plain .NET model, drawn with Direct2D and DirectWrite into a SwapChainPanel, TSF as Windows Terminal does it, a UIA text provider, and the core's lexer for colors. |
-| [0003](0003-data-grid-control.md) | TablePro's own data grid control | Accepted; column order amended by 0013; one line per cell and the fixed row height superseded by 0023 | A WinUI 3 control that edits cells in place: ItemsRepeater rows that draw their visible cells with DirectWrite into composition surfaces through the editor's drawing layer, cells as UIA peers with no element, data read from the core in windows of cells with the host's pending changes laid over them. |
-| [0004](0004-app-shell.md) | The app shell | Accepted; packaging amended by 0005, table reads by 0007, the execution alias by 0019, strings by 0021 | One window with the TitleBar, a MenuBar and a NavigationView rail of open connections, each with its own TabView; the Connections page, an owned connection form window, Settings as a page; the core keeps connections and Credential Manager secrets, the app its settings and session in LocalState. |
-| [0005](0005-distribution.md) | Shipping the app | Accepted; the package version, the beta channel and updates amended by 0020 | One self-contained Native AOT MSIX per architecture in an `.msixbundle` signed with Azure Artifact Signing, on GitHub Releases and winget; the core on the hybrid CRT; the 1809 floor checked in the package and on Windows Server 2022. |
-| [0006](0006-editing-table-rows.md) | Editing a table's rows | Accepted; query results amended by 0015 | A table tab edits as the macOS app does: F2, Enter or a double-click edits a cell, rows are added, duplicated and deleted, every change stays pending until Save, reloads and closes ask first, Safe Mode's Confirm writes shows the statements, and the core plans and runs the save (core 0019). |
-| [0007](0007-browsing-a-connection.md) | Filtering, structure, definitions, export and query history | Accepted; amended by 0012 | A table tab has Data and Structure and a filter bar over the core's bound page read; functions, procedures, triggers and sequences open their source read only; Export results writes through the core's encoders; Show query history lists the runs the core recorded. |
-| [0008](0008-tablepro-account.md) | Signing in to the TablePro account | Accepted; Settings' Account section amended by 0023 | One account opened at launch through the core's `AccountService` (core 0026); Settings shows it with sign in, sign out, refresh, devices and the device limit; every `account.*` code has its sentence. |
-| [0009](0009-share-links.md) | Share links | Accepted | Share result, Share query and Share in the grids', editor's and File menus; a ContentDialog sheet over the plan's limits with preview, Hide SQL, Pro options, secret warnings and the cap's Revoke list; `tablepro://share` links open their SQL in a new query tab, never run (core 0027). |
-| [0010](0010-data-masking.md) | Masking a shared result | Accepted | The share sheet's Keep, Mask or Remove per column, detected columns masked by default, the core's preview and summary of what a link sends, and the Hide SQL suggestion; nothing else masks (core 0028). |
-| [0011](0011-saved-queries-csv-import-and-connection-copies.md) | Saved queries, history pins, CSV import and connection copies | Accepted | Query > Save query... and a Saved queries pane with folders where the history pane sits, Insert in editor as macOS; Pin on a history run; Import CSV... on a table with a field per column under the save's Safe Mode gate; Duplicate a connection with its passwords and Export the connections file without them. |
-| [0012](0012-catalog-operations-table-filters-and-export-progress.md) | Catalog operations, filters kept per table, filter by a cell and export progress | Accepted | Truncate and Drop in the tree, New and Drop schema and database, each showing the core's statements under Safe Mode; a table's last filter comes back when it opens again; a cell's Filter menu; SQL INSERT of a query result and a running row count while an export writes. |
-| [0013](0013-row-details-column-layout-and-selection-summary.md) | Row details, table info, column layout, selection summary and connection URLs | Accepted | A Details pane with the focused row's fields edited in place and the table's size and comment; column order, hidden and frozen columns kept per table; Sum, Average and Count of the selected cells; New from URL and Ctrl+V on the Connections page; jump hosts in the SSH section; a group's colour. |
-| [0014](0014-ai-assistant.md) | The AI assistant | Accepted | Settings picks the provider, address, model and a key kept in Credential Manager; a pane beside the tabs streams a chat with the connection's structure; Review, Explain, Optimize and Fix with AI; the AI policy in the connection form, with a question under Ask each time that lasts until the connection disconnects (core 0032). |
-| [0015](0015-foreign-import-and-query-result-editing.md) | Importing from other apps and editing a query result | Accepted; DBX's passwords amended by core 0039 | Import from another app... on the Connections page and the File menu reads TablePlus, DBeaver, DataGrip, Beekeeper Studio, Navicat's export and DBX through the core's review, with a check, a resolution and the notes per row, passwords into Credential Manager; a query result that is one keyed table's rows edits as a table tab's page, refused with its reason otherwise, and runs again after a save. |
-| [0016](0016-live-server-tests.md) | Live-server tests on the Windows runner | Accepted | `tests/TablePro.Interop.Tests/Live` pages, reads the core's value corpus from `core/crates/test-support/corpus` and saves on MySQL, SQL Server, DuckDB, ClickHouse, Cassandra, MongoDB and Redis; `windows.yml`'s live job starts each server natively on `windows-2025`, ClickHouse in WSL 1, Cassandra 4.0 since later releases refuse Windows; DuckDB runs in every job. |
-| [0017](0017-vim-mode.md) | Vim mode in the SQL editor | Accepted | A C# port of the macOS Vim engine in the editor model, with its suites; one undo step per command and per insert; closed folds count as one line and gj, gk move by rows; Vim takes only the Ctrl chords it defines; a block caret, a mode badge on the query bar, and :w, :q and tab commands as macOS has them. |
-| [0018](0018-links-files-notifications-type-editors-and-json.md) | Links, file types, notifications, type editors and JSON results | Accepted; `integrations` links amended by 0022 | `tablepro://connect` and `settings` links and database URLs, `.sql`, SQLite and DuckDB files from Explorer, a notification when a long query ends out of sight, a toggle, menus and date and time pickers for typed cells, and a JSON view with a tree for every result. |
-| [0019](0019-mcp-server-and-command-line.md) | The MCP server, External clients and the tablepro command | Accepted | Settings turns the server on, sets its port, copies the address and the Authorization header, regenerates the token and lists the clients; External clients in the connection form; a client's write asked about in its connection's window; the `tablepro.exe` alias on a console `tablepro-cli.exe` that runs commands and hands files and links to the app (core 0036). |
-| [0020](0020-app-installer-updates.md) | Updates through App Installer files, a beta channel, and the app's own check | Accepted | `windows-vX.Y.Z-beta.N` tags and package versions `X.Y.Z.N` and `X.Y.Z.99`; a release and a beta App Installer file on updates.tablepro.app and next to each bundle, Windows checking release installs on its own; the app checks at launch, daily and from Help and Settings, words it as macOS, says when it was updated as Linux, and installs through `AddPackageByAppInstallerFileAsync` with a restart; winget lists releases only. |
-| [0021](0021-localization.md) | Localizing the app | Accepted | Every word in one `.resw` per language, the controls reading the host app's strings, plural forms by CLDR category from the ICU in Windows, counts as `N0`, sizes by `StrFormatByteSizeEx`, joins as strings, the manifest through `ms-resource:`, and a test that reads the sources for words typed in. |
-| [0022](0022-the-mcp-server-starts-from-a-link.md) | The MCP server starts from a link | Accepted | `tablepro://integrations/start-mcp` starts the server again when Settings has it on and its last start failed, shows nothing and leaves the window where it is; `integrations/pair` waits on scoped tokens and `tablepro://import` on the Linux app's 0.1.0. |
-| [0023](0023-license-ask-and-paid-feature-gate.md) | The license ask, the plan's features and the paid-feature gate | Accepted | One gate, `Workbench.Gate`, over the core's answer for a feature code, worded as macOS words it, with a ContentDialog for a paid command; Settings lists the features this app has, Included or not, with Buy a license and the licensing guide; from the 30th day of use without a license an InfoBar asks for one, as macOS does. |
-| [0024](0024-wrapped-cells-and-uneven-rows.md) | Wrapped cells and rows of uneven height | Accepted | `WrapsText` wraps a grid's cells per tab: line breaks kept by the core (core 0041), a row as tall as its tallest cell up to 10 lines from a one-byte-per-row store, rows measured once over every column, the cap by cutting at line ten with one ellipsis, and the grid holding its first row in view through every height change; off, the grid computes as 0003 does. |
+| # | Decision |
+|---|---|
+| [0001](0001-toolchain-baseline.md) | Windows toolchain and build baseline |
+| [0002](0002-sql-editor-control.md) | TablePro's own SQL editor control |
+| [0003](0003-data-grid-control.md) | TablePro's own data grid control |
+| [0004](0004-app-shell.md) | The app shell |
+| [0005](0005-distribution.md) | Shipping the app |
+| [0006](0006-editing-table-rows.md) | Editing a table's rows |
+| [0007](0007-browsing-a-connection.md) | Filtering, structure, definitions, export and query history |
+| [0008](0008-tablepro-account.md) | Signing in to the TablePro account |
+| [0009](0009-share-links.md) | Share links |
+| [0010](0010-data-masking.md) | Masking a shared result |
+| [0011](0011-saved-queries-csv-import-and-connection-copies.md) | Saved queries, history pins, CSV import and connection copies |
+| [0012](0012-catalog-operations-table-filters-and-export-progress.md) | Catalog operations, filters kept per table, filter by a cell and export progress |
+| [0013](0013-row-details-column-layout-and-selection-summary.md) | Row details, table info, column layout, selection summary and connection URLs |
+| [0014](0014-ai-assistant.md) | The AI assistant |
+| [0015](0015-foreign-import-and-query-result-editing.md) | Importing from other apps and editing a query result |
+| [0016](0016-live-server-tests.md) | Live-server tests on the Windows runner |
+| [0017](0017-vim-mode.md) | Vim mode in the SQL editor |
+| [0018](0018-links-files-notifications-type-editors-and-json.md) | Links, file types, notifications, type editors and JSON results |
+| [0019](0019-mcp-server-and-command-line.md) | The MCP server, External clients and the tablepro command |
+| [0020](0020-app-installer-updates.md) | Updates through App Installer files, a beta channel, and the app's own check |
+| [0021](0021-localization.md) | Localizing the app |
+| [0022](0022-the-mcp-server-starts-from-a-link.md) | The MCP server starts from a link |
+| [0023](0023-license-ask-and-paid-feature-gate.md) | The license ask, the plan's features and the paid-feature gate |
+| [0024](0024-wrapped-cells-and-uneven-rows.md) | Wrapped cells and rows of uneven height |
+| [0025](0025-setup-guide-and-shortcut-presets.md) | The setup guide and shortcut presets |
+| [0026](0026-setup-guide-hero-and-selectable-cards.md) | The setup guide's hero and selectable cards |
+| [0027](0027-connection-projects.md) | Connection projects on the Connections page |
+| [0028](0028-per-shortcut-rebinding.md) | Per-shortcut rebinding |
+| [0029](0029-tablepro-sync.md) | TablePro Sync in Settings |
+| [0030](0030-end-to-end-encryption.md) | End-to-end encryption in Settings |
+| [0031](0031-team-library-and-team-keys.md) | Team Library saved queries and team keys |
+| [0032](0032-support-ask-from-the-core.md) | The support ask from the core, a teaching tip and Support TablePro |
+| [0033](0033-team-library-connections-and-local-credentials.md) | Team Library connections, team passwords and local credentials |
+| [0034](0034-table-designer.md) | The table designer |
+| [0035](0035-managed-policy.md) | Managed policy from the registry, and the policy and grace notices |
+| [0036](0036-signing-in-to-a-company-server.md) | Signing in to a company server |
+| [0037](0037-script-runs.md) | Run All as a script with an error policy |
+| [0038](0038-export-database-and-import-sql-file.md) | Export database and Import SQL file |
+| [0039](0039-copy-as-and-pasting-rows-in-the-grid.md) | Copy As and pasting rows in the grid |
+| [0040](0040-truncate-and-drop-wait-for-save-the-structure-under-a-table-and-the-connect-timeout.md) | Truncate and Drop wait for Save, the structure under a table, and the connect timeout |
+| [0041](0041-grid-find-and-highlight-rules.md) | Find in the grid and highlight rules |
+| [0042](0042-past-queries-in-the-palette-and-sql-server-plans.md) | Past queries in the palette, and SQL Server's plans |
+| [0043](0043-settings-sync.md) | Settings sync by category |
+| [0044](0044-printing-the-recovery-key.md) | Printing the recovery key |
+| [0045](0045-the-fingerprint-qr-code-on-your-words.md) | The fingerprint QR code on Your words |
+| [0046](0046-reviewing-changes-that-wait-for-approval.md) | Reviewing changes that wait for approval |
+| [0047](0047-grid-display-settings.md) | Grid display settings |
+| [0048](0048-terminal-tabs.md) | Terminal tabs |
+| [0049](0049-support-tablepro-on-the-connections-page-and-the-title-bar.md) | Support TablePro on the Connections page and the title bar |
+| [0050](0050-maintenance-runs-at-once-its-statements-reviewed.md) | Maintenance runs at once, its statements reviewed |
+| [0051](0051-server-processes-are-listed-and-acted-on-from-the-database-menu.md) | Server processes are listed and acted on from the Database menu |
+| [0052](0052-server-variables-and-status-are-read-from-the-database-menu.md) | Server variables and status are read from the Database menu |
+| [0053](0053-export-results-offers-json-lines.md) | Export results offers JSON Lines |
+| [0054](0054-export-results-offers-csv-options.md) | Export results offers CSV options |
+| [0055](0055-terminal-shell-integration.md) | Terminal shell integration |
+| [0056](0056-snippets-with-tab-stops.md) | Snippets with tab stops |
+| [0057](0057-a-crash-writes-one-report-and-the-next-launch-offers-it.md) | A crash writes one report and the next launch offers it |
+| [0058](0058-the-million-row-cases-bounds-on-windows.md) | The million-row case's bounds on Windows |
+| [0059](0059-dropping-a-schema-or-database-waits-for-save.md) | Dropping a schema or database waits for Save |
+| [0060](0060-settings-has-pages-with-their-own-list.md) | Settings has pages with their own list |
+| [0061](0061-the-store-updates-a-store-install.md) | The Microsoft Store updates a Store install |
+| [0062](0062-usage-data.md) | Usage data through PostHog, on by default |
+| [0063](0063-team-library-encryption-screens.md) | Team Library encryption screens |

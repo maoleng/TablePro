@@ -50,6 +50,63 @@ private func makeRef(_ name: String, database: String? = nil, schema: String? = 
 
 struct SidebarViewModelTests {
 
+    // SidebarView hands the bindings over on every evaluation of its parent, so a publish here redraws the sidebar.
+    @Test("Handing over new bindings publishes nothing, and reads go through the new ones")
+    @MainActor
+    func updateBindingsPublishesNothing() {
+        let (vm, _, _, _) = makeSUT()
+        var published = 0
+        let observation = vm.objectWillChange.sink { published += 1 }
+        let table = makeRef("users")
+        var truncates: Set<DatabaseTreeTableRef> = [table]
+        vm.updateBindings(
+            pendingTruncates: Binding(get: { truncates }, set: { truncates = $0 }),
+            pendingDeletes: .constant([]),
+            tableOperationOptions: .constant([:])
+        )
+        observation.cancel()
+        #expect(published == 0)
+        #expect(vm.pendingTruncates == [table])
+    }
+
+    @Test("A container's remembered verdict follows its query")
+    @MainActor
+    func containerBucketsMemoizeBySource() {
+        let (vm, _, _, _) = makeSUT()
+        let tables = [TestFixtures.makeTableInfo(name: "users"), TestFixtures.makeTableInfo(name: "orders")]
+        func source(_ rows: [TableInfo], _ query: String) -> DatabaseTreeBucketSource {
+            DatabaseTreeBucketSource(tables: rows, routines: [], triggers: [], userTypes: [], searchText: query, database: "db")
+        }
+        let first = vm.containerBuckets(database: "db", schema: nil, source: source(tables, "us"))
+        #expect(first.tables.values.flatMap { $0 }.map(\.name) == ["users"])
+        let again = vm.containerBuckets(database: "db", schema: nil, source: source(tables, "us"))
+        #expect(again.tables.values.flatMap { $0 }.map(\.name) == ["users"])
+        let narrowed = vm.containerBuckets(database: "db", schema: nil, source: source(tables, "ord"))
+        #expect(narrowed.tables.values.flatMap { $0 }.map(\.name) == ["orders"])
+    }
+
+    @Test("Clearing the search lets go of the rows a container's verdict held")
+    @MainActor
+    func clearingTheSearchReleasesContainerRows() {
+        let (vm, _, _, _) = makeSUT()
+        var tables = [TestFixtures.makeTableInfo(name: "users"), TestFixtures.makeTableInfo(name: "orders")]
+        vm.searchText = "us"
+        _ = vm.containerBuckets(
+            database: "db",
+            schema: nil,
+            source: DatabaseTreeBucketSource(
+                tables: tables, routines: [], triggers: [], userTypes: [], searchText: "us", database: "db"
+            )
+        )
+
+        vm.searchText = ""
+
+        // A write moves the buffer only while another holder shares it.
+        let shared = tables.withUnsafeBufferPointer { $0.baseAddress }
+        tables[0] = tables[0]
+        #expect(tables.withUnsafeBufferPointer { $0.baseAddress } == shared)
+    }
+
     // MARK: - Batch Toggle Truncate
 
     @Test("batchToggleTruncate asks the window for new tables")
@@ -289,6 +346,31 @@ struct SidebarViewModelMultiSectionTests {
         #expect(viewMatches.map(\.name) == ["user_profile_view"])
     }
 
+    @Test("The flat list finds a table by its comment, after the tables found by name")
+    func filteredTablesMatchComments() {
+        let vm = makeViewModel(defaults: suite.defaults)
+        let accounts = TableInfo(name: "accounts", type: .table, rowCount: nil, comment: "客户 and their users")
+        let users = TestFixtures.makeTableInfo(name: "users", type: .table)
+        let orders = TableInfo(name: "orders", type: .table, rowCount: nil, comment: "placed by a 客户")
+        let tables = [accounts, users, orders]
+
+        vm.searchText = "user"
+        #expect(vm.filteredTables(of: .table, from: tables).map(\.name) == ["users", "accounts"])
+        vm.searchText = "客户"
+        #expect(vm.filteredTables(of: .table, from: tables).map(\.name) == ["accounts", "orders"])
+    }
+
+    @Test("A blank field is no search, and the search applies without the spaces around it")
+    func blankFieldIsNoSearch() {
+        let vm = makeViewModel(defaults: suite.defaults)
+        vm.searchText = " "
+        #expect(vm.filterQuery.isEmpty)
+        vm.searchText = " user "
+        #expect(vm.filterQuery == "user")
+        vm.searchText = "  "
+        #expect(vm.filterQuery.isEmpty)
+    }
+
     @Test("filteredRoutines filters by name across kinds")
     func filteredRoutinesByKind() {
         let vm = makeViewModel(defaults: suite.defaults)
@@ -513,7 +595,6 @@ struct SidebarViewModelMultiSectionTests {
     }
 }
 
-/// `$filterQuery` replays its current value to a new subscriber, which `dropFirst` discards.
 @MainActor
 private final class DebouncedFilterQueries {
     private(set) var published: [String] = []
@@ -539,7 +620,6 @@ private final class DebouncedFilterQueries {
     }
 }
 
-/// Stands in for the end of the main run loop's turn, which a case ends by hand.
 @MainActor
 private final class TurnEnds {
     private var bodies: [@MainActor () -> Void] = []
@@ -575,8 +655,6 @@ struct SidebarViewModelSearchDebounceTests {
         try await waitUntil { clock.pendingSleeperCount > 0 }
     }
 
-    /// Types `query` into an empty field and reports that the outline's rebuild for it took `cost`,
-    /// ending at the clock's new time.
     private func applyFirstKey(_ query: String, to vm: SidebarViewModel, costing cost: Duration) {
         vm.searchText = query
         vm.noteSearchRebuild(for: query)
@@ -584,7 +662,6 @@ struct SidebarViewModelSearchDebounceTests {
         turns.end()
     }
 
-    /// The shared state's sink hops one run loop turn, so this waits for writes made before it.
     private func deliverSharedStateChanges() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             RunLoop.main.perform { continuation.resume() }
@@ -713,7 +790,7 @@ struct SidebarViewModelSearchDebounceTests {
         try await debounceStarted()
         clock.advance(by: .milliseconds(50))
 
-        vm.sharedState.favoritesSearchText = "unrelated"
+        vm.sharedState.queriesSearchText = "unrelated"
         await deliverSharedStateChanges()
         #expect(clock.pendingSleeperCount == 1)
 

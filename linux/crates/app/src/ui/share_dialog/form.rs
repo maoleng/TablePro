@@ -22,8 +22,6 @@ use crate::i18n::{gettext, gettext_f};
 use crate::services::share_subject::{ShareForm, ShareSubject, SharedRows};
 use crate::ui::icons;
 
-pub(super) const PRICING: &str = "https://tablepro.app/?ref=app-share#pricing";
-
 pub(super) struct FormFields {
     pub(super) page: adw::PreferencesPage,
     // Each choice of Share As and its button; empty without a team.
@@ -549,7 +547,7 @@ fn download_row(
     limits: &ShareLimits,
     draft: Option<&ShareForm>,
 ) -> Option<adw::SwitchRow> {
-    let title = gettext("Allow viewers to download");
+    let title = gettext("Allow Viewers to Download");
     if !limits.disable_download {
         let switch = gtk::Switch::builder()
             .active(true)
@@ -612,7 +610,7 @@ fn pro_tag(dialog: &ShareDialog, option: &str) -> gtk::Button {
     let tag = gtk::Button::builder()
         .label(gettext("Pro"))
         .valign(gtk::Align::Center)
-        .tooltip_text(gettext("Show the Pro plan in your browser"))
+        .tooltip_text(gettext("Show the Pro Plan in Your Browser"))
         .css_classes(["flat", "accent", "caption-heading"])
         .build();
     tag.update_property(&[gtk::accessible::Property::Description(&gettext_f(
@@ -622,7 +620,7 @@ fn pro_tag(dialog: &ShareDialog, option: &str) -> gtk::Button {
     let dialog = dialog.downgrade();
     tag.connect_clicked(move |_| {
         if let Some(dialog) = dialog.upgrade() {
-            dialog.open_uri(PRICING);
+            dialog.show_pro_plan();
         }
     });
     tag

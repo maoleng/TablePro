@@ -57,6 +57,7 @@ done
             for name, script in {
                 "rpm": "#!/bin/sh\necho 44\n",
                 "ip": "#!/bin/sh\nexit 0\n",
+                "install": "#!/bin/sh\nexit 0\n",
                 "unshare": "#!/bin/sh\nshift\nexec \"$@\"\n",
             }.items():
                 tool = tools / name
@@ -73,7 +74,8 @@ done
                 archive.addfile(entry, io.BytesIO(spec))
             vendor.touch()
             output = work / "output"
-            environment = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", TMPDIR=str(temporary))
+            inherited = {name: value for name, value in os.environ.items() if name != "ZIG_PACKAGES"}
+            environment = dict(inherited, PATH=f"{tools}:{os.environ['PATH']}", TMPDIR=str(temporary))
 
             # An orphan sampler holds the captured pipes open after the build exits.
             result = subprocess.run(

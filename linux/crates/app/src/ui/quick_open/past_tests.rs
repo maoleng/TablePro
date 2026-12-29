@@ -1,6 +1,6 @@
 use std::time::{Duration, SystemTime};
 
-use tablepro_storage::query_history::{NewEntry, Outcome};
+use tablepro_storage::query_history::{NewEntry, Outcome, RunDetails, RunSource};
 use tablepro_test_support::{ConnectionScript, FakeReply};
 use uuid::Uuid;
 
@@ -13,14 +13,19 @@ const WAIT: Duration = Duration::from_secs(10);
 
 fn entry(connection: Uuid, query: &str, outcome: Outcome) -> NewEntry {
     NewEntry {
+        record_id: uuid::Uuid::new_v4(),
         query: query.into(),
         driver_id: "sqlite".into(),
         connection_id: connection,
         connection_name: "Test".into(),
         executed_at: SystemTime::now(),
-        duration_ms: Some(1),
+        duration_us: Some(1),
         rows_affected: None,
         outcome,
+        details: RunDetails {
+            source: Some(RunSource::Editor),
+            ..RunDetails::default()
+        },
     }
 }
 
@@ -167,6 +172,7 @@ fn an_empty_list_stays_loading_until_the_history_reply_arrives() {
     dialog.show_results(String::new(), vec![]);
     let widgets = dialog.imp().widgets.get().unwrap();
     assert_eq!(widgets.status.title(), "Loading Results");
+    assert!(widgets.status.paintable().is_some(), "nothing spins while results load");
     // AdwStatusPage reads the description from its label, which holds "" once cleared.
     assert!(widgets.status.description().is_none_or(|text| text.is_empty()));
     assert!(dialog.imp().requests.borrow_mut().accept(Request::Past, pending.stamp));
@@ -175,7 +181,7 @@ fn an_empty_list_stays_loading_until_the_history_reply_arrives() {
         vec![Candidate::PastQuery {
             id: 1,
             name: "SELECT 42".into(),
-            sql: Arc::from("SELECT 42"),
+            head: Arc::from("SELECT 42"),
         }],
     );
     assert_eq!(widgets.stack.visible_child_name().as_deref(), Some("list"));

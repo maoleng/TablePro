@@ -1,5 +1,6 @@
-//! The account against a running tablepro-cloud: linux/docs/testing.md, tablepro-cloud stack.
+//! The account against a running tablepro-cloud: core/docs/testing.md, tablepro-cloud stack.
 
+#![allow(clippy::disallowed_methods, reason = "a test runs the cloud stack's node scripts")]
 #![expect(
     clippy::expect_used,
     clippy::panic,
@@ -14,8 +15,8 @@ use chrono::Utc;
 use secrecy::{ExposeSecret, SecretString};
 use tablepro_account::{
     Account, AccountError, AccountSettings, AccountStatus, BrowserLauncher, CallbackPage, CreatedShare,
-    DeviceDescription, EntitlementKeys, EntitlementProblem, FeatureAccess, MachineId, RefreshTokenVault, Share,
-    ShareExpiry, ShareKind, ShareRequest, SignedIn,
+    DeviceDescription, EntitlementKeys, EntitlementProblem, FeatureAccess, FixedServer, InstallId, MachineId,
+    RefreshTokenVault, ServerSettings, Share, ShareExpiry, ShareKind, ShareRequest, SignedIn,
 };
 use tablepro_core::column::{ColumnType, ResultColumn};
 use tablepro_core::credentials::SecretError;
@@ -37,7 +38,7 @@ struct Stack {
 impl Stack {
     fn from_env() -> Self {
         let read =
-            |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set; see linux/docs/testing.md"));
+            |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set; see core/docs/testing.md"));
         Self {
             account_url: read("TABLEPRO_CLOUD_ACCOUNT_URL"),
             api_url: read("TABLEPRO_CLOUD_API_URL"),
@@ -50,6 +51,7 @@ impl Stack {
 struct Machine {
     name: String,
     machine_id: MachineId,
+    install_id: InstallId,
     dir: tempfile::TempDir,
 }
 
@@ -58,6 +60,7 @@ impl Machine {
         let machine_id = MachineId::derive(&format!("{}\n", random_hex(16))).expect("a machine ID");
         Self {
             name: format!("M17 {label} {}", random_hex(2)),
+            install_id: InstallId::derive(&machine_id, b"501"),
             machine_id,
             dir: tempfile::tempdir().expect("a temporary directory"),
         }
@@ -68,21 +71,27 @@ impl Machine {
     }
 
     fn account(&self, stack: &Stack, vault: Arc<dyn RefreshTokenVault>, browser: Arc<Browser>) -> Account {
+        let endpoints = tablepro_account::Endpoints::new(&stack.account_url, &stack.api_url).expect("the endpoints");
         let settings = AccountSettings {
             client: tablepro_account::AppClient::LINUX,
-            endpoints: tablepro_account::Endpoints::new(&stack.account_url, &stack.api_url).expect("the endpoints"),
+            server: ServerSettings::Fixed(FixedServer {
+                issuer: endpoints.api_origin(),
+                endpoints,
+                keys: EntitlementKeys::from_public_keys([stack.entitlement_key.as_str()]).expect("the stack's key"),
+            }),
             device: DeviceDescription {
                 name: self.name.clone(),
                 app_version: "0.1.0-test".to_owned(),
                 os_version: "Ubuntu 26.04".to_owned(),
             },
             machine_id: self.machine_id.clone(),
-            keys: EntitlementKeys::from_public_keys([stack.entitlement_key.as_str()]).expect("the stack's key"),
+            install_id: self.install_id.clone(),
             account_file: self.account_file(),
             callback_page: CallbackPage {
                 finished: "You can close this tab.".to_owned(),
                 unknown: "This is not TablePro's sign-in.".to_owned(),
             },
+            legacy_entitlement_file: None,
         };
         let status = tokio::sync::watch::Sender::new(AccountStatus::SignedOut);
         Account::new(settings, vault, browser, status).expect("an account")

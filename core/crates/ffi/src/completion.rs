@@ -5,10 +5,12 @@ use tablepro_core::dialect::{DatabaseLayout, SqlDialect};
 use tablepro_core::meta::{ObjectInfo, ObjectKind, TableRef};
 use tablepro_core::sql_syntax::SqlGrammar;
 use tablepro_core::sql_syntax::completion::{
-    CatalogAnswer, CatalogHome, CompletionScope, Ranked, Ranking, analyze, casefold, matched_runs, word_start,
+    CatalogAnswer, CatalogHome, CompletionScope, Ranked, Ranking, analyze, casefold, in_number, matched_runs,
+    word_start,
 };
 use tablepro_core::sql_syntax::format::{format_selection, format_with_caret};
 use tablepro_core::sql_syntax::script::LexicalSettings;
+use tablepro_storage::saved_queries::OfferedSnippet;
 
 use crate::catalog::TableName;
 use crate::statement_at::byte_at_unit;
@@ -23,6 +25,8 @@ pub enum CompletionKindTag {
     MaterializedView,
     Column,
     Function,
+    // A saved query's keyword or a built-in statement; its insert text is in the snippet syntax `read_snippet` reads.
+    Snippet,
 }
 
 // UTF-16 units of the label.
@@ -41,6 +45,8 @@ pub struct CompletionItem {
     pub data_type: Option<String>,
     pub table: Option<TableName>,
     pub matched: Vec<MatchedSpan>,
+    // A snippet's: the saved query's name, or the shape of the built-in's statement.
+    pub snippet_name: Option<String>,
 }
 
 // `total` counts every match; `items` holds the closest of them.
@@ -93,16 +99,18 @@ impl CompletionList {
     }
 }
 
-// The editor's own proposal; Linux keeps its own, with its snippets, until it moves onto these.
+// The editor's own proposal; Linux keeps its own until it moves onto these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProposalKind {
     Keyword,
+    DataType { keep_case: bool },
     Schema,
     Table,
     View,
     MaterializedView,
     Column { data_type: String, table: TableRef },
     Function,
+    Snippet { name: Option<String> },
 }
 
 impl ProposalKind {
@@ -138,8 +146,13 @@ impl Ranked for Candidate {
             ProposalKind::Table | ProposalKind::View | ProposalKind::MaterializedView => 1,
             ProposalKind::Schema => 2,
             ProposalKind::Function => 3,
-            ProposalKind::Keyword => 5,
+            ProposalKind::Snippet { .. } => 4,
+            ProposalKind::Keyword | ProposalKind::DataType { .. } => 5,
         }
+    }
+
+    fn leads(&self) -> bool {
+        matches!(self.kind, ProposalKind::DataType { .. })
     }
 }
 
@@ -156,11 +169,28 @@ impl Candidate {
         Self::new(ProposalKind::Keyword, keyword, keyword.to_owned())
     }
 
+    fn data_type(data_type: &str, keep_case: bool) -> Self {
+        Self::new(ProposalKind::DataType { keep_case }, data_type, data_type.to_owned())
+    }
+
+    fn snippet(snippet: OfferedSnippet) -> Self {
+        let insert_text = snippet.text().to_owned();
+        Self {
+            kind: ProposalKind::Snippet { name: snippet.name },
+            label: snippet.trigger,
+            insert_text,
+        }
+    }
+
     // A keyword goes in lower case once the word typed is all lower case, and as listed otherwise; a name keeps the
     // case the catalog has.
     fn cased(&self, text: &str, word: &str) -> String {
         let lowercase = word.chars().any(char::is_lowercase) && !word.chars().any(char::is_uppercase);
-        if self.kind == ProposalKind::Keyword && lowercase {
+        if matches!(
+            self.kind,
+            ProposalKind::Keyword | ProposalKind::DataType { keep_case: false }
+        ) && lowercase
+        {
             text.to_lowercase()
         } else {
             text.to_owned()
@@ -190,12 +220,17 @@ impl Candidate {
                     name: table.name.clone(),
                 }),
             ),
-            ProposalKind::Keyword => (CompletionKindTag::Keyword, None, None),
+            ProposalKind::Keyword | ProposalKind::DataType { .. } => (CompletionKindTag::Keyword, None, None),
             ProposalKind::Schema => (CompletionKindTag::Schema, None, None),
             ProposalKind::Table => (CompletionKindTag::Table, None, None),
             ProposalKind::View => (CompletionKindTag::View, None, None),
             ProposalKind::MaterializedView => (CompletionKindTag::MaterializedView, None, None),
             ProposalKind::Function => (CompletionKindTag::Function, None, None),
+            ProposalKind::Snippet { .. } => (CompletionKindTag::Snippet, None, None),
+        };
+        let snippet_name = match &self.kind {
+            ProposalKind::Snippet { name } => name.clone(),
+            _ => None,
         };
         CompletionItem {
             insert_text: self.cased(&self.insert_text, word),
@@ -204,13 +239,15 @@ impl Candidate {
             data_type,
             table,
             matched,
+            snippet_name,
         }
     }
 }
 
 // What the text before the caret asks for, read before the catalog is.
 pub(crate) struct CompletionRequest {
-    pub(crate) scope: CompletionScope,
+    // None on an engine that is not SQL, which completes only its snippets.
+    pub(crate) scope: Option<CompletionScope>,
     word_start: u32,
     word: String,
 }
@@ -218,26 +255,41 @@ pub(crate) struct CompletionRequest {
 impl CompletionRequest {
     // None where nothing completes, and where nothing is typed yet in a place that takes anything, unless asked.
     pub(crate) fn new(text: &str, caret: u32, grammar: SqlGrammar, asked: bool) -> Option<Self> {
-        if !grammar.is_sql() {
-            return None;
-        }
         let caret = byte_at_unit(text, usize::try_from(caret).ok()?);
         let start = word_start(text, caret);
-        // A number is no name, and a name a `$` joins is longer than the word a list replaces.
         let word = text.get(start..caret).unwrap_or_default().to_owned();
+        let word_start = u32::try_from(Utf16Offsets::new(text).at(start)).ok()?;
+        if !grammar.is_sql() {
+            return (asked || !word.is_empty()).then_some(Self {
+                scope: None,
+                word_start,
+                word,
+            });
+        }
+        // A number is no name, and a name a `$` joins is longer than the word a list replaces. Only a word that starts
+        // with a digit is lexed again, as MySQL's `u.2fa` names a column.
+        let settings = LexicalSettings::default_for(grammar);
         let joined = text.get(..start).and_then(|before| before.chars().next_back());
-        if word.starts_with(|c: char| c.is_ascii_digit()) || joined.is_some_and(|c| joins_a_name(c, grammar)) {
+        let number = word.starts_with(|c: char| c.is_ascii_digit()) && in_number(text, start, grammar, settings);
+        if number || joined.is_some_and(|c| joins_a_name(c, grammar)) {
             return None;
         }
-        let scope = analyze(text, start, grammar, LexicalSettings::default_for(grammar))?;
+        let scope = analyze(text, start, grammar, settings)?;
         if word.is_empty() && !asked && !scope.names_a_place() {
             return None;
         }
         Some(Self {
-            scope,
-            word_start: u32::try_from(Utf16Offsets::new(text).at(start)).ok()?,
+            scope: Some(scope),
+            word_start,
             word,
         })
+    }
+
+    // Where a keyword can go, so can a statement, as the Linux editor offers them.
+    pub(crate) fn offers_snippets(&self) -> bool {
+        self.scope
+            .as_ref()
+            .is_none_or(|scope| matches!(scope, CompletionScope::General { .. }))
     }
 
     pub(crate) fn list(
@@ -245,9 +297,15 @@ impl CompletionRequest {
         answer: &CatalogAnswer,
         grammar: SqlGrammar,
         dialect: Option<&dyn SqlDialect>,
+        snippets: Vec<OfferedSnippet>,
     ) -> CompletionList {
+        let mut found = match &self.scope {
+            Some(scope) => candidates(scope, answer, grammar, dialect),
+            None => Vec::new(),
+        };
+        found.extend(snippets.into_iter().map(Candidate::snippet));
         CompletionList {
-            candidates: candidates(&self.scope, answer, grammar, dialect).into(),
+            candidates: found.into(),
             word_start: self.word_start,
             word: self.word,
         }
@@ -258,7 +316,8 @@ impl CompletionRequest {
 fn joins_a_name(c: char, grammar: SqlGrammar) -> bool {
     match c {
         '$' => !matches!(grammar, SqlGrammar::ClickHouse | SqlGrammar::Cql),
-        '#' | '@' => grammar == SqlGrammar::MsSql,
+        '#' => matches!(grammar, SqlGrammar::MsSql | SqlGrammar::Oracle),
+        '@' => grammar == SqlGrammar::MsSql,
         _ => false,
     }
 }
@@ -286,6 +345,30 @@ fn candidates(
         _ => name.to_owned(),
     };
     let mut proposals = Vec::new();
+    if let CompletionScope::ColumnType { slot, .. } = scope {
+        // The engine's types, as SAP HANA reads SQL Server's grammar with types of its own.
+        let types = dialect.map_or_else(|| grammar.data_types(), |dialect| dialect.data_types());
+        let keep_case = grammar.data_types_keep_case();
+        let offered: Vec<&str> = slot.stored_as(answer.table_storage).types(grammar, types).collect();
+        proposals.extend(
+            offered
+                .iter()
+                .map(|data_type| Candidate::data_type(data_type, keep_case)),
+        );
+        // A type that is also a keyword, such as CQL's TIMESTAMP or ClickHouse's Array/ARRAY, is offered once.
+        let types: HashSet<String> = types
+            .iter()
+            .chain(&offered)
+            .map(|data_type| data_type.to_ascii_uppercase())
+            .collect();
+        proposals.extend(
+            grammar
+                .keywords()
+                .filter(|keyword| !types.contains(*keyword))
+                .map(Candidate::keyword),
+        );
+        return proposals;
+    }
     let mut columns: HashSet<&str> = HashSet::new();
     for (table, list) in &answer.columns {
         for column in list.iter() {
@@ -365,6 +448,8 @@ mod tests {
     use tablepro_core::ColumnInfo;
     use tablepro_core::column::{ColumnDefault, ColumnType};
     use tablepro_core::meta::SchemaInfo;
+    use tablepro_core::sql_syntax::ColumnSlot;
+    use tablepro_storage::saved_queries::SnippetOrigin;
 
     use super::*;
 
@@ -428,6 +513,7 @@ mod tests {
                     Arc::from([column("id"), column("total")]),
                 ),
             ],
+            ..CatalogAnswer::default()
         }
     }
 
@@ -482,8 +568,61 @@ mod tests {
     }
 
     #[test]
-    fn a_language_that_is_not_sql_completes_nothing() {
-        assert!(CompletionRequest::new("GET k", 5, SqlGrammar::Redis, true).is_none());
+    fn a_language_that_is_not_sql_completes_only_its_snippets_once_a_word_is_typed_or_asked() {
+        let typed = CompletionRequest::new("GET k", 5, SqlGrammar::Redis, false).expect("a request");
+
+        assert!(typed.scope.is_none());
+        assert!(typed.offers_snippets());
+        assert_eq!((typed.word_start, typed.word.as_str()), (4, "k"));
+        assert!(CompletionRequest::new("GET ", 4, SqlGrammar::Redis, false).is_none());
+        assert!(CompletionRequest::new("GET ", 4, SqlGrammar::Redis, true).is_some());
+    }
+
+    #[test]
+    fn snippets_are_offered_only_where_a_statement_can_go() {
+        let offers = |marked: &str| request(marked, true).is_some_and(|found| found.offers_snippets());
+
+        assert!(offers("SELECT 1; del|"));
+        assert!(offers("ins|"));
+        assert!(!offers("SELECT * FROM ins|"));
+        assert!(!offers("SELECT p.ins| FROM people p"));
+    }
+
+    #[test]
+    fn a_snippet_ranks_before_the_keywords_and_goes_in_as_written_with_its_name() {
+        let template = "INSERT INTO ${1:table_name};${0}";
+        let found = CompletionRequest::new("ins", 3, SqlGrammar::PostgreSql, false)
+            .expect("a request")
+            .list(
+                &CatalogAnswer::default(),
+                SqlGrammar::PostgreSql,
+                None,
+                vec![OfferedSnippet {
+                    trigger: "ins".to_owned(),
+                    name: Some("INSERT INTO … VALUES".to_owned()),
+                    description: None,
+                    origin: SnippetOrigin::BuiltIn(template),
+                }],
+            );
+
+        let page = found.rank("ins".to_owned(), 10);
+
+        let first = page.items.first().expect("a match");
+        assert_eq!(
+            (first.label.as_str(), first.kind, first.insert_text.as_str()),
+            ("ins", CompletionKindTag::Snippet, template)
+        );
+        assert_eq!(first.snippet_name.as_deref(), Some("INSERT INTO … VALUES"));
+        assert!(
+            page.items
+                .iter()
+                .any(|item| item.label == "insert" && item.kind == CompletionKindTag::Keyword)
+        );
+        assert!(
+            page.items
+                .iter()
+                .all(|item| item.kind == CompletionKindTag::Snippet || item.snippet_name.is_none())
+        );
     }
 
     #[test]
@@ -516,8 +655,201 @@ mod tests {
         let labels = labels(&found);
         assert!(labels.contains(&"refresh"));
         assert!(labels.contains(&"SELECT"));
+        assert!(!labels.contains(&"TEXT"), "a type is not a keyword");
         assert!(!labels.contains(&"sales"));
         assert!(!labels.contains(&"ids"));
+    }
+
+    const NEW_COLUMN_TYPE: CompletionScope = CompletionScope::ColumnType {
+        slot: ColumnSlot::NEW,
+        table: None,
+    };
+
+    #[test]
+    fn a_column_type_offers_text_and_varchar_ahead_of_keywords() {
+        let found = candidates(&NEW_COLUMN_TYPE, &answer(), SqlGrammar::PostgreSql, None);
+
+        let labels = labels(&found);
+        assert!(labels.contains(&"TEXT"));
+        assert!(labels.contains(&"VARCHAR"));
+        assert!(!labels.contains(&"users"), "a type position names no table");
+        assert!(!labels.contains(&"id"));
+        assert_eq!(labels.iter().filter(|label| **label == "TEXT").count(), 1);
+
+        let lower = list(found.clone()).rank("te".to_owned(), 5);
+        assert_eq!(lower.items.first().map(|item| item.label.as_str()), Some("text"));
+        assert_eq!(
+            lower.items.first().map(|item| item.kind),
+            Some(CompletionKindTag::Keyword)
+        );
+        let upper = list(found.clone()).rank("TE".to_owned(), 5);
+        assert_eq!(upper.items.first().map(|item| item.label.as_str()), Some("TEXT"));
+        let varchar = list(found.clone()).rank("varc".to_owned(), 5);
+        assert_eq!(
+            varchar.items.first().map(|item| item.insert_text.as_str()),
+            Some("varchar")
+        );
+        let integer = list(found).rank("INT".to_owned(), 5);
+        assert_eq!(integer.items.first().map(|item| item.label.as_str()), Some("INT"));
+    }
+
+    #[test]
+    fn clickhouse_column_types_keep_exact_case_and_dedupe_keywords() {
+        let found = candidates(&NEW_COLUMN_TYPE, &answer(), SqlGrammar::ClickHouse, None);
+
+        assert_eq!(
+            labels(&found)
+                .iter()
+                .filter(|label| label.eq_ignore_ascii_case("ARRAY"))
+                .count(),
+            1
+        );
+        let lower = list(found).rank("uint6".to_owned(), 5);
+        assert_eq!(lower.items.first().map(|item| item.label.as_str()), Some("UInt64"));
+        assert_eq!(
+            lower.items.first().map(|item| item.insert_text.as_str()),
+            Some("UInt64")
+        );
+    }
+
+    fn ranked_at(marked: &str, grammar: SqlGrammar) -> Vec<String> {
+        ranked_in(marked, grammar, None)
+    }
+
+    fn ranked_in(marked: &str, grammar: SqlGrammar, dialect: Option<&dyn SqlDialect>) -> Vec<String> {
+        let caret = marked.find('|').expect("a caret mark");
+        let text = marked.replacen('|', "", 1);
+        let units = u32::try_from(text[..caret].encode_utf16().count()).expect("a short text");
+        let request = CompletionRequest::new(&text, units, grammar, true).expect("a request");
+        let word = request.word.clone();
+        request
+            .list(&CatalogAnswer::default(), grammar, dialect, Vec::new())
+            .rank(word, 100)
+            .items
+            .into_iter()
+            .map(|item| item.label)
+            .collect()
+    }
+
+    #[test]
+    fn a_type_ranks_ahead_of_a_closer_keyword_where_a_type_goes() {
+        let found = ranked_at("CREATE TABLE notes (body VA|", SqlGrammar::PostgreSql);
+
+        assert_eq!(found.first().map(String::as_str), Some("VARCHAR"));
+        assert!(
+            found.iter().any(|label| label == "VALUES"),
+            "the keywords are still offered"
+        );
+        let lower = ranked_at("CREATE TABLE notes (body va|", SqlGrammar::PostgreSql);
+        assert_eq!(lower.first().map(String::as_str), Some("varchar"));
+    }
+
+    #[test]
+    fn a_changed_column_is_not_offered_a_serial_type() {
+        let changed = ranked_at("ALTER TABLE users ALTER COLUMN id TYPE SER|", SqlGrammar::PostgreSql);
+        let added = ranked_at("ALTER TABLE users ADD COLUMN id SER|", SqlGrammar::PostgreSql);
+        let created = ranked_at("CREATE TABLE users (id SER|", SqlGrammar::PostgreSql);
+
+        for serial in ["SERIAL", "BIGSERIAL", "SMALLSERIAL"] {
+            assert!(!changed.iter().any(|label| label == serial), "{serial} in {changed:?}");
+            assert!(added.iter().any(|label| label == serial), "{serial} in {added:?}");
+            assert!(created.iter().any(|label| label == serial), "{serial} in {created:?}");
+        }
+    }
+
+    #[test]
+    fn a_strict_sqlite_table_is_offered_only_the_types_it_takes() {
+        let strict = ranked_at("CREATE TABLE notes (body VARC|) STRICT", SqlGrammar::Sqlite);
+        let any = ranked_at("CREATE TABLE notes (body AN|) STRICT", SqlGrammar::Sqlite);
+        let plain = ranked_at("CREATE TABLE notes (body VARC|)", SqlGrammar::Sqlite);
+
+        assert!(!strict.iter().any(|label| label == "VARCHAR"), "{strict:?}");
+        assert_eq!(any.first().map(String::as_str), Some("ANY"));
+        assert_eq!(plain.first().map(String::as_str), Some("VARCHAR"));
+    }
+
+    #[test]
+    fn a_keyword_typed_in_full_ranks_ahead_of_a_type_that_holds_it() {
+        let found = ranked_at(
+            "CREATE TABLE orders (price INT, qty INT, total AS| (price * qty))",
+            SqlGrammar::MsSql,
+        );
+
+        assert_eq!(found.first().map(String::as_str), Some("AS"));
+        assert!(found.iter().any(|label| label == "DATETIMEOFFSET"), "{found:?}");
+    }
+
+    #[test]
+    fn a_mysql_name_that_starts_with_a_digit_takes_a_type() {
+        let found = ranked_at("CREATE TABLE users (2fa_enabled BO|)", SqlGrammar::MySql);
+
+        assert!(found.iter().any(|label| label == "BOOLEAN"), "{found:?}");
+        let asked = |text: &str, caret: u32, grammar: SqlGrammar| CompletionRequest::new(text, caret, grammar, true);
+        assert!(asked("SELECT u.2fa", 12, SqlGrammar::MySql).is_some());
+        assert!(asked("SELECT u.2", 10, SqlGrammar::MySql).is_some());
+        assert!(asked("SELECT u.1e5", 12, SqlGrammar::MySql).is_some());
+        assert!(asked("SELECT 2fa", 10, SqlGrammar::MySql).is_some());
+        assert!(asked("SELECT @@session.2fa", 20, SqlGrammar::MySql).is_some());
+
+        assert!(asked("SELECT 2fa", 10, SqlGrammar::PostgreSql).is_none());
+        assert!(asked("SELECT 12", 9, SqlGrammar::MySql).is_none());
+        assert!(asked("SELECT 1e5", 10, SqlGrammar::MySql).is_none());
+        assert!(asked("SELECT `u`.1e5", 14, SqlGrammar::MySql).is_none());
+        assert!(
+            asked("SELECT 0xFF", 9, SqlGrammar::MySql).is_none(),
+            "the caret inside a hex number"
+        );
+    }
+
+    #[test]
+    fn a_postgresql_create_table_as_names_its_columns_without_types() {
+        let named = ranked_at(
+            "CREATE TABLE report (label TE|) AS SELECT 'example'",
+            SqlGrammar::PostgreSql,
+        );
+        let defined = ranked_at("CREATE TABLE report (label TE|)", SqlGrammar::PostgreSql);
+
+        assert!(!named.iter().any(|label| label == "TEXT"), "{named:?}");
+        assert_eq!(defined.first().map(String::as_str), Some("TEXT"));
+    }
+
+    #[cfg(feature = "engines")]
+    #[test]
+    fn a_sap_hana_row_table_is_offered_no_spatial_type() {
+        let dialect = tablepro_driver_hana::HanaDialect;
+        let spatial = |marked: &str| -> Vec<String> {
+            let mut found: Vec<String> = ranked_in(marked, SqlGrammar::MsSql, Some(&dialect))
+                .into_iter()
+                .filter(|label| label.starts_with("ST_"))
+                .collect();
+            found.sort();
+            found
+        };
+
+        assert!(spatial("CREATE ROW TABLE places (location ST_|").is_empty());
+        assert_eq!(
+            spatial("CREATE COLUMN TABLE places (location ST_|"),
+            ["ST_GEOMETRY", "ST_POINT"]
+        );
+    }
+
+    #[cfg(feature = "engines")]
+    #[test]
+    fn sap_hana_is_offered_its_own_types_though_it_reads_sql_servers_grammar() {
+        let ranked = |word: &str| -> Vec<String> {
+            let dialect = tablepro_driver_hana::HanaDialect;
+            let found = candidates(&NEW_COLUMN_TYPE, &answer(), SqlGrammar::MsSql, Some(&dialect));
+            list(found)
+                .rank(word.to_owned(), 5)
+                .items
+                .into_iter()
+                .map(|item| item.label)
+                .collect()
+        };
+
+        assert!(!ranked("DATET").iter().any(|label| label == "DATETIME2"));
+        assert_eq!(ranked("SECOND").first().map(String::as_str), Some("SECONDDATE"));
+        assert_eq!(ranked("NVAR").first().map(String::as_str), Some("NVARCHAR"));
     }
 
     #[test]

@@ -28,14 +28,21 @@ public interface IResultsView
 
     ResultSet? ShownSet { get; }
 
+    // The byte limit that cut the shown set, null when the set kept every row it read.
+    long? SizeLimit { get; }
+
     event EventHandler? ShownSetChanged;
 
     // keptSets past 0 keeps only the run's newest sets, as Settings asks; it applies from this run on.
     Task ShowRunAsync(
         ITabRun run, GridSort sort, int visibleColumns, int keptSets, CancellationToken cancellationToken);
 
+    // Lists one line per result of each batch as it reports, filling log; picking a line shows its set. The counts
+    // above follow the log once its Finished arrives.
+    Task ShowScriptAsync(ITabScriptRun run, ScriptLog log, CancellationToken cancellationToken);
+
     // False when no set is shown, or a run or a pick replaced it while the rows were being sorted.
-    Task<bool> SortHeldRowsAsync(GridSort sort);
+    Task<bool> SortHeldRowsAsync(GridSort sort, CancellationToken cancellationToken);
 
     void ShowError(CoreError failure);
 

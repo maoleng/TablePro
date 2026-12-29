@@ -13,7 +13,7 @@
 //  kind. Translating exactly those is what turns a refusal into a copy.
 //
 //  Same-family pairs return the snapshot they were given, byte for byte, apart
-//  from an index the target cannot write. A MySQL to MariaDB copy runs the
+//  from an index or an identity seed the target cannot write. A MySQL to MariaDB copy runs the
 //  path it always ran, which is the only way a change this wide can be trusted
 //  not to move what already worked.
 //
@@ -45,6 +45,9 @@ internal enum CrossEngineStructureTranslator {
         internal let translated: Bool
     }
 
+    // `IDENTITY(seed, increment)` means the same on both: the first value, then the signed step to each next one.
+    private static let identityOptionEngines: Set<DatabaseType> = [.mssql, .dameng]
+
     // `targetStringEscapes` is the target session's: without it the target's curated grammar answers.
     internal static func translate(
         _ snapshot: TableStructureSnapshot,
@@ -53,6 +56,13 @@ internal enum CrossEngineStructureTranslator {
         targetServerVersion: String? = nil,
         targetStringEscapes: SQLStringEscapes? = nil
     ) -> Result {
+        var snapshot = if source == target {
+            snapshot
+        } else if identityOptionEngines.contains(target) {
+            snapshot.droppingUnreadIdentityOptions()
+        } else {
+            snapshot.droppingIdentityOptions()
+        }
         let targetFamily = SQLTypeFamily.of(target)
         guard SQLTypeFamily.needsTranslation(from: source, to: target) else {
             let kinds = kinds(of: snapshot, family: targetFamily)
@@ -70,6 +80,8 @@ internal enum CrossEngineStructureTranslator {
             )
         }
 
+        let unreadable = snapshot.columns.filter { !$0.isReadable }
+        snapshot = snapshot.droppingUnreadableColumns()
         let sourceFamily = SQLTypeFamily.of(source)
         let jsonColumnType = PostgreSQLServerVersion.jsonColumnType(
             for: target, serverVersion: targetServerVersion
@@ -111,7 +123,7 @@ internal enum CrossEngineStructureTranslator {
             )
         }
 
-        var notes: [CrossEngineConversionNote] = []
+        var notes = unreadable.map { leftOutNote(for: $0, table: snapshot.name) }
         var sourceKindsByColumn: [String: CanonicalTypeKind] = [:]
         var kindsByColumn: [String: CanonicalTypeKind] = [:]
         var columns: [EditableColumnDefinition] = []
@@ -218,6 +230,7 @@ internal enum CrossEngineStructureTranslator {
         translated.dropCatalogSpellings()
         /// `ON UPDATE CURRENT_TIMESTAMP` is MySQL's alone; no other engine has a column-level one.
         translated.onUpdate = targetFamily == .mysql ? column.onUpdate : nil
+        translated.isInvisible = targetFamily == .mysql && column.isInvisible
 
         /// Named by the spelling the source was read from, which is the one carrying its length:
         /// `character varying(5000)` says why a key was cut where `CHARACTER VARYING` does not.
@@ -232,7 +245,7 @@ internal enum CrossEngineStructureTranslator {
             ))
         }
 
-        if let expression = column.generationExpression?.nilIfEmpty {
+        if column.isComputed {
             translated.generationExpression = nil
             translated.generationKind = nil
             notes.append(CrossEngineConversionNote(
@@ -241,11 +254,15 @@ internal enum CrossEngineStructureTranslator {
                 summary: String(
                     format: String(localized: "%@ stops being a computed column"), column.name
                 ),
-                reason: String(
-                    format: String(
-                        localized: "Its expression %@ is written in the source's own dialect, so the column is created as an ordinary one and its values are copied."
-                    ),
-                    expression
+                reason: column.generationExpression?.nilIfEmpty.map { expression in
+                    String(
+                        format: String(
+                            localized: "Its expression %@ is written in the source's own dialect, so the column is created as an ordinary one and its values are copied."
+                        ),
+                        expression
+                    )
+                } ?? String(
+                    localized: "Its expression could not be read, so the column is created as an ordinary one and its values are copied."
                 ),
                 fidelity: .approximated
             ))
@@ -274,6 +291,16 @@ internal enum CrossEngineStructureTranslator {
         }
 
         return ColumnOutcome(column: translated, notes: notes)
+    }
+
+    private static func leftOutNote(for column: EditableColumnDefinition, table: String) -> CrossEngineConversionNote {
+        CrossEngineConversionNote(
+            table: table,
+            subject: column.name,
+            summary: String(format: String(localized: "%@ is left out"), column.name),
+            reason: String(localized: "It only passes a value on while a row is written, so the table holds nothing to copy."),
+            fidelity: .approximated
+        )
     }
 
     /// SQL Server measures an `NVARCHAR(n)` in UTF-16 code units, and a character outside the Basic

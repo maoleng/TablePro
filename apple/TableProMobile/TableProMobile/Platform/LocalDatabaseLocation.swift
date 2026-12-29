@@ -32,6 +32,7 @@ nonisolated enum LocalDatabaseFileError: LocalizedError, Equatable, Sendable {
         case missing
         case notOnThisDevice
         case accessLost
+        case chosenForAnotherFile
     }
 
     case unavailable(fileName: String, reason: UnavailableReason)
@@ -59,7 +60,11 @@ nonisolated enum LocalDatabaseFileError: LocalizedError, Equatable, Sendable {
     }
 
     var recoverySuggestion: String? {
-        guard case .unavailable = self else { return nil }
-        return String(localized: "Edit the connection and choose the database file again.")
+        switch self {
+        case .unavailable:
+            return String(localized: "Edit the connection and choose the database file again.")
+        default:
+            return nil
+        }
     }
 }

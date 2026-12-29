@@ -59,9 +59,10 @@ final class DataTabGridAdapter: DataGridDataSource, DataGridActions {
         return coordinator.tabManager.tabs[index].pagination.currentOffset
     }
 
+    // A cut value holds only its first characters, so a find over it covers part of the page, as over a page of more.
     var gridHasUnloadedRows: Bool {
         guard let tab else { return false }
-        return tab.pagination.hasUnloadedRows(loadedRowCount: gridRows.rows.count)
+        return tab.pagination.hasUnloadedRows(loadedRowCount: gridRows.fetchedRowCount) || gridRows.hasUnloadedValues
     }
 
     var gridHighlightRules: [HighlightRule] {
@@ -156,6 +157,20 @@ final class DataTabGridAdapter: DataGridDataSource, DataGridActions {
         coordinator?.addFilterForColumn(column.name)
     }
 
+    func gridValueConditionTarget(for column: DataGridColumn) -> GridValueConditionTarget? {
+        guard ownsWindowState, let coordinator, coordinator.canFilterRows else { return nil }
+        let tabId = tabId
+        let columnName = column.name
+        return GridValueConditionTarget(
+            current: coordinator.selectedTabFilterState.valueCondition(onColumn: columnName),
+            columnType: column.type,
+            family: SQLTypeFamily.of(coordinator.connection.type),
+            apply: { [weak coordinator] condition in
+                coordinator?.applyValueCondition(condition, onColumn: columnName, forTab: tabId) ?? false
+            }
+        )
+    }
+
     func gridHideColumn(_ column: DataGridColumn) {
         guard ownsWindowState else { return }
         coordinator?.hideColumn(column.name)
@@ -168,8 +183,8 @@ final class DataTabGridAdapter: DataGridDataSource, DataGridActions {
 
     // MARK: - Navigation and results
 
-    func gridNavigateForeignKey(value: String, info: ForeignKeyInfo, intent: ReferenceOpenIntent) {
-        coordinator?.navigateToFKReference(value: value, fkInfo: info, intent: intent)
+    func gridNavigateForeignKey(value: String, reference: JSONForeignKeyRef, intent: ReferenceOpenIntent) {
+        coordinator?.navigateToFKReference(value: value, reference: reference, intent: intent)
     }
 
     // The inspector shows the selection, so rows the menu was opened on outside it become the selection.
@@ -196,6 +211,27 @@ final class DataTabGridAdapter: DataGridDataSource, DataGridActions {
         coordinator?.clearActiveQueryResults()
     }
 
+    func gridImportData() {
+        guard ownsWindowState, let coordinator, coordinator.admitsSheetCommand(), let tab else { return }
+        let target = tab.tableContext.tableName.map { ImportTableTarget(name: $0, scope: coordinator.scope(for: tab)) }
+        coordinator.openImportPanel(target: target)
+    }
+
+    // A key pattern search narrows the list the way a filter does, so Clear Filter lifts whichever of the two ran.
+    func gridClearFilter() {
+        guard ownsWindowState, let coordinator, let tab else { return }
+        if tab.filterState.activeBrowseSearch(isSupported: coordinator.filterCoordinator.usesBrowseSearch) != nil {
+            coordinator.clearBrowseSearchAndReload()
+        } else {
+            coordinator.filterCoordinator.clearFilters()
+        }
+    }
+
+    func gridEditFilter() {
+        guard ownsWindowState else { return }
+        coordinator?.filterCoordinator.showFilterPanel()
+    }
+
     func gridSearchAllRows(term: String) {
         coordinator?.findCoordinator.searchAllRows(term: term, tabID: tabId)
     }
@@ -208,12 +244,16 @@ final class DataTabGridAdapter: DataGridDataSource, DataGridActions {
 
     func gridColumnMenuItems(for column: DataGridColumn) -> [NSMenuItem] {
         guard gridRows.masks.isMasked(column.dataIndex) else { return [] }
-        let tabId = tabId
-        return [ClosureMenuTarget.item(title: String(localized: "Reveal Masked Values…")) { [weak coordinator] in
-            Task { @MainActor [weak coordinator] in
-                await coordinator?.revealMaskedValues(tabId: tabId)
-            }
+        return [ClosureMenuTarget.item(title: String(localized: "Reveal Masked Values…")) { [weak self] in
+            self?.gridRevealMaskedValues()
         }]
+    }
+
+    func gridRevealMaskedValues() {
+        let tabId = tabId
+        Task { @MainActor [weak coordinator] in
+            await coordinator?.revealMaskedValues(tabId: tabId)
+        }
     }
 
     func gridRowMenuItems(for rowIDs: [RowID], clickedRow: RowID) -> [NSMenuItem] {

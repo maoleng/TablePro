@@ -10,19 +10,12 @@ import TableProPluginKit
 nonisolated extension ClickHousePluginDriver {
     // MARK: - Schema Operations
 
-    /// Names the database rather than taking the session's, so a caller asking about another one is
-    /// answered about the one it asked about. The export tree asks for every database over the one
-    /// connection it holds, and answering all of them from `currentDatabase()` listed the same tables
-    /// under every name.
-    ///
-    /// The name is a literal, so it takes the driver's own escaper. A ClickHouse literal reads
-    /// backslash escapes as well as doubled quotes, and a name is free to hold either: measured on
-    /// 24.8.14.39, a database created as ``CREATE DATABASE `trail\\` `` ended the statement with
-    /// `Code 62 SYNTAX_ERROR` under quote-only escaping, and one created as ``q\\' OR 1=1 -- ``
-    /// closed the literal early and listed every table on the server.
-    static func tableListSQL(schema: String?) -> String {
+    // Names the database instead of using the session's: the export tree lists every database over one connection.
+    // The name goes through the driver's escaper, since a ClickHouse literal reads backslash escapes as well as doubled
+    // quotes (24.8.14.39 listed every table on the server for a database named `q\\' OR 1=1 -- `).
+    static func tableListSQL(schema: String?, readsComments: Bool) -> String {
         """
-        SELECT name, engine FROM system.tables
+        SELECT name, engine\(readsComments ? ", comment" : "") FROM system.tables
         WHERE database = \(databaseExpression(schema)) AND name NOT LIKE '.%'
         ORDER BY name
         """
@@ -39,13 +32,84 @@ nonisolated extension ClickHousePluginDriver {
     }
 
     func fetchTables(schema: String?) async throws -> [PluginTableInfo] {
-        let result = try await execute(query: Self.tableListSQL(schema: schema))
+        let sql = Self.tableListSQL(schema: schema, readsComments: serverProfile.hasTableComments)
+        let result = try await execute(query: sql)
         return result.rows.compactMap { row -> PluginTableInfo? in
             guard let name = row[safe: 0]?.asText else { return nil }
             let engine = row[safe: 1]?.asText
             let tableType = clickHouseTableType(forEngine: engine)
-            return PluginTableInfo(name: name, type: tableType)
+            return PluginTableInfo(name: name, type: tableType, comment: row[safe: 2]?.asText?.nilIfEmpty)
         }
+    }
+
+    /// An expression read from the catalog can stand in for a secret it does not show. Written into another column, it
+    /// would compute different values without an error.
+    func schemaOperationRefusal(_ operation: PluginSchemaOperation) -> String? {
+        let written: PluginColumnDefinition
+        switch operation {
+        case .addColumn(let column):
+            // A copy of a computed column keeps its kind, and a default typed on it would be left out.
+            if let kind = column.generationKind, column.defaultValue != nil {
+                return Self.defaultRefusal(on: column.name, kind: ClickHouseColumnValue.keyword(for: kind))
+            }
+            written = column
+        case .modifyColumn(let old, let new) where ClickHouseColumnValue(old) != ClickHouseColumnValue(new):
+            written = new
+        default:
+            return nil
+        }
+        guard ClickHouseColumnValue(written)?.hidesASecret == true else { return nil }
+        return String(
+            format: String(localized: """
+                ClickHouse hides a secret in the expression of %@, so the column cannot be written from it. Create the \
+                column in SQL instead.
+                """),
+            written.name
+        )
+    }
+
+    /// A MATERIALIZED, EPHEMERAL or ALIAS column has no default, so a statement that gives it one converts it, and its
+    /// values stop being computed. A definition with no kind can be older than the column, so the server is asked.
+    func reviewSchemaChange(
+        table: String,
+        schema: String?,
+        operations: [PluginSchemaOperation]
+    ) async throws -> PluginSchemaChangeReview {
+        // A column that already refuses NULL would start to allow it again by its type alone.
+        for case .modifyColumn(let old, let new) in operations
+        where !old.isNullable && !new.isNullable && new.dataType.lowercased().hasPrefix("nullable(") {
+            return PluginSchemaChangeReview(refusal: String(
+                format: String(localized: "The type of %@ allows NULL, but the column does not. Change one of them."), new.name
+            ))
+        }
+        var given: [String] = []
+        for case .modifyColumn(let old, let new) in operations {
+            guard let value = new.defaultValue, value != old.defaultValue else { continue }
+            if let kind = new.generationKind {
+                return PluginSchemaChangeReview(
+                    refusal: Self.defaultRefusal(on: old.name, kind: ClickHouseColumnValue.keyword(for: kind))
+                )
+            }
+            if old.generationKind == nil { given.append(old.name) }
+        }
+        guard !given.isEmpty else { return PluginSchemaChangeReview() }
+        let result = try await execute(query: """
+            SELECT name, default_kind
+            FROM system.columns
+            WHERE database = \(Self.databaseExpression(schema)) AND table = \(Self.stringLiteral(table))
+            AND default_kind NOT IN ('', 'DEFAULT')
+            """)
+        let computed = result.rows.first { row in given.contains(row[safe: 0]?.asText ?? "") }
+        guard let name = computed?[safe: 0]?.asText, let kind = computed?[safe: 1]?.asText else {
+            return PluginSchemaChangeReview()
+        }
+        return PluginSchemaChangeReview(refusal: Self.defaultRefusal(on: name, kind: kind))
+    }
+
+    private static func defaultRefusal(on column: String, kind: String) -> String {
+        String(
+            format: String(localized: "%1$@ is a column of the kind %2$@, so it cannot also have a default."), column, kind
+        )
     }
 
     func fetchColumns(table: String, schema: String?) async throws -> [PluginColumnInfo] {
@@ -70,11 +134,6 @@ nonisolated extension ClickHousePluginDriver {
             ORDER BY position
             """
         let result = try await execute(query: sql)
-        nonDefaultColumnKinds = Set(result.rows.compactMap { row -> String? in
-            guard let name = row[safe: 0]?.asText else { return nil }
-            guard let kind = row[safe: 2]?.asText, !kind.isEmpty, kind != "DEFAULT" else { return nil }
-            return name
-        })
         return result.rows.compactMap { row -> PluginColumnInfo? in
             guard let name = row[safe: 0]?.asText else { return nil }
             let dataType = (row[safe: 1]?.asText) ?? "String"
@@ -82,25 +141,9 @@ nonisolated extension ClickHousePluginDriver {
             let defaultExpr = row[safe: 3]?.asText
             let comment = row[safe: 4]?.asText
 
-            let isNullable = dataType.hasPrefix("Nullable(")
-
-            let defaultValue = clickhouseDefaultValue(kind: defaultKind, expression: defaultExpr)
-
-            var extra: String?
-            if let kind = defaultKind, !kind.isEmpty, kind != "DEFAULT" {
-                extra = kind
-            }
-
-            return PluginColumnInfo(
-                name: name,
-                dataType: dataType,
-                isNullable: isNullable,
-                isPrimaryKey: pkColumns.contains(Array(name.utf8)),
-                defaultValue: defaultValue,
-                extra: extra,
-                comment: (comment?.isEmpty == false) ? comment : nil,
-                isGenerated: clickhouseColumnIsGenerated(defaultKind: defaultKind),
-                allowedValues: EnumValueParser.parseClickHouseEnum(from: ClickHousePluginDriver.unwrapTypeWrappers(dataType))
+            return Self.columnInfo(
+                name: name, dataType: dataType, defaultKind: defaultKind, defaultExpression: defaultExpr, comment: comment,
+                isPrimaryKey: pkColumns.contains(Array(name.utf8))
             )
         }
     }
@@ -169,29 +212,39 @@ nonisolated extension ClickHousePluginDriver {
             let defaultExpr = row[safe: 4]?.asText
             let comment = row[safe: 5]?.asText
 
-            let isNullable = dataType.hasPrefix("Nullable(")
-
-            let defaultValue = clickhouseDefaultValue(kind: defaultKind, expression: defaultExpr)
-
-            var extra: String?
-            if let kind = defaultKind, !kind.isEmpty, kind != "DEFAULT" {
-                extra = kind
-            }
-
-            let colInfo = PluginColumnInfo(
-                name: colName,
-                dataType: dataType,
-                isNullable: isNullable,
-                isPrimaryKey: pkLookup[tableName]?.contains(Array(colName.utf8)) == true,
-                defaultValue: defaultValue,
-                extra: extra,
-                comment: (comment?.isEmpty == false) ? comment : nil,
-                isGenerated: clickhouseColumnIsGenerated(defaultKind: defaultKind),
-                allowedValues: EnumValueParser.parseClickHouseEnum(from: ClickHousePluginDriver.unwrapTypeWrappers(dataType))
-            )
-            columnsByTable[tableName, default: []].append(colInfo)
+            columnsByTable[tableName, default: []].append(Self.columnInfo(
+                name: colName, dataType: dataType, defaultKind: defaultKind, defaultExpression: defaultExpr, comment: comment,
+                isPrimaryKey: pkLookup[tableName]?.contains(Array(colName.utf8)) == true
+            ))
         }
         return columnsByTable
+    }
+
+    /// `default_expression` holds the expression of every kind, and only a DEFAULT's is a default: a MATERIALIZED one
+    /// reported as a default came back as `DEFAULT` on the next edit, and the column stopped being computed.
+    private static func columnInfo(
+        name: String,
+        dataType: String,
+        defaultKind: String?,
+        defaultExpression: String?,
+        comment: String?,
+        isPrimaryKey: Bool
+    ) -> PluginColumnInfo {
+        let expression = defaultExpression?.nilIfEmpty
+        let kind = ClickHouseColumnValue.kind(of: defaultKind)
+        return PluginColumnInfo(
+            name: name,
+            dataType: dataType,
+            isNullable: dataType.hasPrefix("Nullable("),
+            isPrimaryKey: isPrimaryKey,
+            defaultValue: defaultKind == "DEFAULT" ? expression : nil,
+            extra: kind == nil ? nil : defaultKind,
+            comment: comment?.nilIfEmpty,
+            isGenerated: clickhouseColumnIsGenerated(defaultKind: defaultKind),
+            allowedValues: EnumValueParser.parseClickHouseEnum(from: unwrapTypeWrappers(dataType)),
+            generationExpression: kind == nil ? nil : expression,
+            generationKind: kind
+        )
     }
 
     static func unwrapTypeWrappers(_ value: String) -> String {
@@ -279,6 +332,14 @@ nonisolated extension ClickHousePluginDriver {
     /// and engine clause. `as_select` is the `SELECT` alone and would describe it as an ordinary
     /// view, so the restore would build one and lose where the rows are actually kept.
     func fetchViewDefinition(view: String, schema: String?) async throws -> String {
+        try await viewDefinition(view: view, schema: schema, header: quoteIdentifier(view))
+    }
+
+    func fetchViewDefinitionForExport(view: String, schema: String?) async throws -> String {
+        try await viewDefinition(view: view, schema: schema, header: qualified(database: schema, name: view))
+    }
+
+    private func viewDefinition(view: String, schema: String?, header: String) async throws -> String {
         /// `system.tables` has no `as_select` on 21.8, and `SHOW CREATE TABLE` answers for a view
         /// with its whole `CREATE VIEW` statement.
         guard serverProfile.hasViewSelectText else {
@@ -291,7 +352,7 @@ nonisolated extension ClickHousePluginDriver {
         let result = try await execute(query: sql)
         guard let row = result.rows.first else {
             throw ClickHouseError(message: String(
-                format: String(localized: "ClickHouse returned no definition for view '%@'."), view))
+                format: String(localized: "ClickHouse returned no definition for view “%@”."), view))
         }
 
         if row[safe: 0]?.asText == "MaterializedView" {
@@ -301,11 +362,11 @@ nonisolated extension ClickHousePluginDriver {
         guard let body = row[safe: 1]?.asText,
               !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ClickHouseError(message: String(
-                format: String(localized: "ClickHouse returned no definition for view '%@'."), view))
+                format: String(localized: "ClickHouse returned no definition for view “%@”."), view))
         }
         /// `as_select` is the view's `SELECT` alone, so it needs the header a dump replays. Written
         /// bare it made the restore run a query and create no view.
-        return "CREATE VIEW \(quoteIdentifier(view)) AS\n\(body)"
+        return "CREATE VIEW \(header) AS\n\(body)"
     }
 
     func fetchTableMetadata(table: String, schema: String?) async throws -> PluginTableMetadata {
@@ -456,13 +517,4 @@ nonisolated extension ClickHousePluginDriver {
         ORDER BY name
         """
     }
-}
-
-/// MATERIALIZED, ALIAS and EPHEMERAL are column kinds that store their expression in the same
-/// catalog field a DEFAULT uses, and only a DEFAULT is a default. Reporting one of the others as
-/// one let an edit to an unrelated field restate it as `DEFAULT '<expression>'`, which stores the
-/// text of the expression in every row inserted afterwards.
-nonisolated internal func clickhouseDefaultValue(kind: String?, expression: String?) -> String? {
-    guard kind == "DEFAULT", let expression, !expression.isEmpty else { return nil }
-    return expression
 }

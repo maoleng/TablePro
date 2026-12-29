@@ -15,22 +15,15 @@ import TableProPluginKit
 internal struct CompareOptionsView: View {
     @ObservedObject internal var session: CompareSyncSession
 
-    @State private var savedProfiles: [CompareSyncProfile] = []
-    @State private var newProfileName = ""
-
     internal var body: some View {
         Form {
             objectKindsSection
             structureSection
             dataSection
             executionSection
-            savedComparisonsSection
         }
         .formStyle(.grouped)
         .disabled(!session.canChangeSetup)
-        .onAppear {
-            savedProfiles = session.savedProfiles
-        }
         .onChange(of: session.includedKinds) { _ in
             guard session.mode == .structure else { return }
             session.resetComparison(keepingTableScopes: true)
@@ -64,7 +57,7 @@ internal struct CompareOptionsView: View {
 
     private var objectKindsSection: some View {
         Section {
-            ForEach(CompareObjectKind.allCases, id: \.self) { kind in
+            ForEach(CompareObjectKind.compared, id: \.self) { kind in
                 Toggle(kind.displayName, isOn: kindBinding(kind))
                     .disabled(kind == .table)
                     .accessibilityIdentifier("compare.options.kind.\(kind.rawValue)")
@@ -72,10 +65,12 @@ internal struct CompareOptionsView: View {
         } header: {
             Text("Objects to Compare")
         } footer: {
-            if session.mode == .data {
-                Text("A data comparison reads tables only.")
-            } else {
-                Text("Tables always take part.")
+            FormFooter {
+                if session.mode == .data {
+                    Text("A data comparison reads tables only.")
+                } else {
+                    Text("Tables always take part.")
+                }
             }
         }
         .disabled(session.mode == .data)
@@ -108,7 +103,9 @@ internal struct CompareOptionsView: View {
         } header: {
             Text("Structure Comparison")
         } footer: {
-            Text("What is switched on here is ignored when two structures are compared. These drift between environments by design.")
+            FormFooter {
+                Text("What is switched on here is ignored when two structures are compared. These drift between environments by design.")
+            }
         }
     }
 
@@ -141,7 +138,9 @@ internal struct CompareOptionsView: View {
         } header: {
             Text("Data Comparison")
         } footer: {
-            Text("Delete is off by default, so a first run cannot remove a row from the target.")
+            FormFooter {
+                Text("Delete is off by default, so a first run cannot remove a row from the target.")
+            }
         }
     }
 
@@ -159,82 +158,11 @@ internal struct CompareOptionsView: View {
         } header: {
             Text("Execution")
         } footer: {
-            if session.executionSettings.errorHandling == .skipAndContinue {
-                Text("A transaction cannot be combined with skip and continue: together they would leave the target half applied.")
-            }
-        }
-    }
-
-    // MARK: - Saved comparisons
-
-    /// Every saved comparison, not only the ones matching the pair on screen. The list used to be
-    /// filtered by the current source and target, so a setup appeared only after both of its
-    /// endpoints had been chosen by hand, which is the work loading it exists to save.
-    private var savedComparisonsSection: some View {
-        Section {
-            if savedProfiles.isEmpty {
-                Text("Nothing saved yet.")
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(savedProfiles) { profile in
-                    profileRow(profile)
+            FormFooter {
+                if session.executionSettings.errorHandling == .skipAndContinue {
+                    Text("A transaction cannot be combined with skip and continue: together they would leave the target half applied.")
                 }
             }
-            HStack(spacing: 8) {
-                TextField(String(localized: "Name"), text: $newProfileName)
-                    .accessibilityIdentifier("compare.options.profileName")
-                Button("Save") {
-                    session.saveProfile(named: newProfileName)
-                    newProfileName = ""
-                    savedProfiles = session.savedProfiles
-                }
-                .disabled(!canSaveProfile)
-                .accessibilityIdentifier("compare.options.saveProfile")
-            }
-        } header: {
-            Text("Saved Comparisons")
-        } footer: {
-            Text("Loading one sets the source, the target, the mode and these options. The Comparisons button in the toolbar lists them too.")
         }
-    }
-
-    private func profileRow(_ profile: CompareSyncProfile) -> some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(profile.name)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(scope(of: profile))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 0)
-            Button("Load") {
-                session.apply(profile)
-            }
-            .disabled(!session.canLoadProfile)
-            .accessibilityIdentifier("compare.options.loadProfile.\(profile.id.uuidString)")
-            Button("Delete", role: .destructive) {
-                session.deleteProfile(profile)
-                savedProfiles = session.savedProfiles
-            }
-            .accessibilityIdentifier("compare.options.deleteProfile.\(profile.id.uuidString)")
-        }
-    }
-
-    /// The pair a saved comparison names, so a list of several can be told apart without loading
-    /// one to find out which it was.
-    private func scope(of profile: CompareSyncProfile) -> String {
-        String(
-            format: String(localized: "%1$@ → %2$@, %3$@"),
-            profile.source.database, profile.target.database, profile.mode.displayName
-        )
-    }
-
-    private var canSaveProfile: Bool {
-        guard !session.isBusy, session.source != nil, session.target != nil else { return false }
-        return !newProfileName.trimmingCharacters(in: .whitespaces).isEmpty
     }
 }

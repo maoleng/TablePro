@@ -17,9 +17,12 @@ nonisolated struct SQLImportStatements {
     let maxBindParameters: Int
     let maxRowsPerInsert: Int
     let rendersValuesAsLiterals: Bool
+    private let insertedValues: String
     private let columnTypeNames: [String: String]
     // BIT columns of a family that reads them as a number. Text bound to one is stored and compared as its bytes.
     private let numberBitColumns: Set<String>
+    // The driver's `literal(for:valueType:)`, for a value read with a type of its own.
+    private let typedLiteral: ((_ value: PluginCellValue, _ valueType: String) -> String?)?
     private let quoteIdentifier: (String) -> String
     private let rowUpdate: ((_ table: String, _ assignments: String, _ predicate: String) -> String?)?
     private let rowDelete: ((_ table: String, _ predicate: String?) -> String?)?
@@ -35,7 +38,9 @@ nonisolated struct SQLImportStatements {
         rowDeleteStatement: ((_ table: String, _ predicate: String?) -> String?)? = nil,
         maxBindParameters: Int? = nil,
         maxRowsPerInsert: Int? = nil,
-        rendersValuesAsLiterals: Bool? = nil
+        rendersValuesAsLiterals: Bool? = nil,
+        overridesSystemValue: Bool = false,
+        typedLiteral: ((_ value: PluginCellValue, _ valueType: String) -> String?)? = nil
     ) {
         self.databaseTypeId = databaseTypeId
         self.qualifiedTableName = qualifiedTableName
@@ -43,6 +48,7 @@ nonisolated struct SQLImportStatements {
         self.quoteIdentifier = quoteIdentifier
         self.columnTypeNames = columnTypeNames
         self.numberBitColumns = numberBitColumns
+        self.typedLiteral = typedLiteral
         self.rowUpdate = rowUpdateStatement
         self.rowDelete = rowDeleteStatement
         self.maxBindParameters = maxBindParameters ?? Self.maxBindParameters(forDatabaseTypeId: databaseTypeId)
@@ -50,6 +56,8 @@ nonisolated struct SQLImportStatements {
             ?? SQLMultiRowInsert.maximumRowsPerStatement(forDatabaseTypeId: databaseTypeId)
         self.rendersValuesAsLiterals = rendersValuesAsLiterals
             ?? SQLWriteBatchBudget.rendersValuesAsLiterals(databaseTypeId: databaseTypeId)
+        // PostgreSQL refuses a value for a `GENERATED ALWAYS` column without it, and ignores it where none is written.
+        self.insertedValues = overridesSystemValue ? "OVERRIDING SYSTEM VALUE VALUES" : "VALUES"
     }
 
     static func maxBindParameters(forDatabaseTypeId databaseTypeId: String) -> Int {
@@ -58,6 +66,16 @@ nonisolated struct SQLImportStatements {
         case "SQL Server": 2_100
         case "Cloudflare D1": 100
         default: 65_535
+        }
+    }
+
+    // How many rows' conditions one chain of ORs may join. SQLite nests a chain one level per term and stops at 1,000
+    // levels, D1 at 100. Half of that leaves room for the terms inside a row's own condition.
+    static func maxChainedRowConditions(forDatabaseTypeId databaseTypeId: String) -> Int {
+        switch databaseTypeId {
+        case "SQLite", "libSQL", "Turso": 500
+        case "Cloudflare D1": 50
+        default: .max
         }
     }
 
@@ -79,23 +97,29 @@ nonisolated struct SQLImportStatements {
             bind(value, toColumn: column, into: &bindParameters)
         }.joined(separator: ", ")
 
-        return statement("INSERT INTO \(qualifiedTableName) (\(columnList)) VALUES (\(placeholders))", bindParameters)
+        return statement("INSERT INTO \(qualifiedTableName) (\(columnList)) \(insertedValues) (\(placeholders))", bindParameters)
     }
 
-    func insertStatement(columns insertColumns: [String], rows: [[PluginCellValue]]) -> SQLImportStatement? {
+    // `valueTypes` gives, by row and column index, the types of values whose column does not name one.
+    func insertStatement(
+        columns insertColumns: [String],
+        rows: [[PluginCellValue]],
+        valueTypes: [[Int: String]] = []
+    ) -> SQLImportStatement? {
         guard !insertColumns.isEmpty, !rows.isEmpty,
               rows.allSatisfy({ $0.count == insertColumns.count }) else { return nil }
 
         var bindParameters = Bindings()
         let columnList = insertColumns.map(quoteIdentifier).joined(separator: ", ")
-        let rowTuples = rows.map { values -> String in
-            let placeholders = zip(insertColumns, values).map { column, value in
-                bind(value, toColumn: column, into: &bindParameters)
+        let rowTuples = rows.enumerated().map { row, values -> String in
+            let types = valueTypes.indices.contains(row) ? valueTypes[row] : [:]
+            let placeholders = zip(insertColumns, values).enumerated().map { index, cell in
+                bind(cell.1, toColumn: cell.0, valueType: types[index], into: &bindParameters)
             }.joined(separator: ", ")
             return "(\(placeholders))"
         }.joined(separator: ", ")
 
-        return statement("INSERT INTO \(qualifiedTableName) (\(columnList)) VALUES \(rowTuples)", bindParameters)
+        return statement("INSERT INTO \(qualifiedTableName) (\(columnList)) \(insertedValues) \(rowTuples)", bindParameters)
     }
 
     // The server compares, so its casting and collation decide a match, as they do for the UPDATE that follows.
@@ -138,6 +162,15 @@ nonisolated struct SQLImportStatements {
         rowDelete?(qualifiedTableName, nil) ?? "DELETE FROM \(qualifiedTableName)"
     }
 
+    // Only the rows that hold a value, so a table with nothing to clear costs a scan and no write.
+    func clearColumnsStatement(_ columns: [String]) -> String? {
+        guard !columns.isEmpty else { return nil }
+        let assignments = columns.map { "\(quoteIdentifier($0)) = NULL" }.joined(separator: ", ")
+        let conditions = columns.map { "\(quoteIdentifier($0)) IS NOT NULL" }.joined(separator: " OR ")
+        return rowUpdate?(qualifiedTableName, assignments, conditions)
+            ?? "UPDATE \(qualifiedTableName) SET \(assignments) WHERE \(conditions)"
+    }
+
     // MARK: - Binding
 
     nonisolated struct Bindings {
@@ -173,9 +206,21 @@ nonisolated struct SQLImportStatements {
         column.flatMap { columnTypeNames[$0] }
     }
 
+    // The integer 1 and the string N'1' are two sql_variant keys that a file holds as the same text.
+    func keyWithTypedValues(in keyColumns: [String]) -> String? {
+        guard databaseTypeId == "SQL Server" else { return nil }
+        return keyColumns.first { typeName(of: $0)?.lowercased() == "sql_variant" }
+    }
+
     // Blank text goes as '', which the server stores as 0: cast, strict mode refuses it as a truncated integer, and a
     // space bound as it is would be its byte, 32.
-    func bind(_ value: PluginCellValue, toColumn column: String?, into parameters: inout Bindings) -> String {
+    func bind(
+        _ value: PluginCellValue,
+        toColumn column: String?,
+        valueType: String? = nil,
+        into parameters: inout Bindings
+    ) -> String {
+        if let valueType, let literal = typedLiteral?(value, valueType) { return literal }
         guard let column, numberBitColumns.contains(column), case .text(let text) = value else {
             parameters.append(value, typeName: typeName(of: column))
             return placeholder(at: parameters.count - 1)

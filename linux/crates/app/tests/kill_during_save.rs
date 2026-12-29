@@ -7,6 +7,7 @@
 //! UPDATE running, so the kill lands after the first one. The fresh start
 //! is the `tablepro` binary.
 
+#![allow(clippy::disallowed_methods, reason = "a test runs the app in a child process")]
 #![expect(
     clippy::print_stderr,
     reason = "a harness-free test binary reports its own failures on stderr"
@@ -191,7 +192,7 @@ async fn click_save(window: &gtk4::Widget) -> Result<(), String> {
             .into_iter()
             .flat_map(|bar| descendants(&bar))
             .filter_map(|widget| widget.downcast::<gtk4::Button>().ok())
-            .find(|button| button.label().as_deref() == Some("Save") && button.is_sensitive())
+            .find(|button| button.label().as_deref() == Some("_Save") && button.is_sensitive())
     })
     .await?;
     save.emit_clicked();
@@ -691,7 +692,7 @@ impl Sandbox {
     }
 
     fn history(&self) -> PathBuf {
-        self.storage().join("history.db")
+        self.storage().join("history").join("history.db")
     }
 
     fn workspaces(&self) -> PathBuf {

@@ -14,19 +14,19 @@ struct AppearanceFacetView: View {
     }
 
     var body: some View {
-        Form {
-            if let facet = store.layout.facet(.appearance) {
-                ForEach(facet.sections) { section in
-                    Section {
-                        ForEach(section.rows, id: \.self) { row in
-                            rowView(row)
-                                .id(row)
-                        }
-                    } header: {
-                        if let title = section.title {
-                            Text(verbatim: title)
-                        }
-                    } footer: {
+        if let facet = store.layout.facet(.appearance) {
+            ForEach(facet.sections) { section in
+                Section {
+                    ForEach(section.rows, id: \.self) { row in
+                        rowView(row)
+                            .id(row)
+                    }
+                } header: {
+                    if let title = section.title {
+                        Text(verbatim: title)
+                    }
+                } footer: {
+                    FormFooter {
                         if let footer = section.footer {
                             Text(verbatim: footer)
                         }
@@ -34,8 +34,6 @@ struct AppearanceFacetView: View {
                 }
             }
         }
-        .formStyle(.grouped)
-        .scrollsToEditorFocus(.appearance, store: store)
     }
 
     @ViewBuilder
@@ -58,14 +56,21 @@ struct AppearanceFacetView: View {
         case .builtIn(.tags):
             // The editor names its tag menu `connection-form-tags` and confirms a delete that reaches every connection.
             LabeledContent {
-                ConnectionTagEditor(tagIds: store.tracking(store.binding(\.appearance.tagIds), row: row))
+                ConnectionTagEditor(
+                    tagIds: store.tracking(store.binding(\.appearance.tagIds), row: row),
+                    onRename: { store.renameTagAction?($0) }
+                )
             } label: {
                 EditorRowLabel(String(localized: "Tags"), row: row, store: store)
             }
             .editorRowFocus(row, store: store)
         case .builtIn(.group):
             LabeledContent {
-                ConnectionGroupPicker(selectedGroupId: store.tracking(store.binding(\.appearance.groupId), row: row))
+                ConnectionGroupPicker(
+                    selectedGroupId: store.tracking(store.binding(\.appearance.groupId), row: row),
+                    connectionId: store.connectionId,
+                    onNewGroup: store.newGroupAction.map { action in { action() } }
+                )
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier(BuiltInRow.group.accessibilityIdentifier)
             } label: {
@@ -85,30 +90,10 @@ struct AppearanceColorRow: View {
     @ObservedObject var store: ConnectionEditorStore
 
     var body: some View {
-        Picker(selection: store.tracking(store.binding(\.appearance.color), row: .builtIn(.color))) {
-            item(.none)
-            Divider()
-            ForEach(ConnectionColor.allCases.filter { !$0.isDefault }) { color in
-                item(color)
-            }
-        } label: {
+        ConnectionColorPicker(selection: store.tracking(store.binding(\.appearance.color), row: .builtIn(.color))) {
             EditorRowLabel(String(localized: "Color"), row: .builtIn(.color), store: store)
         }
         .accessibilityIdentifier(BuiltInRow.color.accessibilityIdentifier)
         .editorRowFocus(.builtIn(.color), store: store)
-    }
-
-    @ViewBuilder
-    private func item(_ color: ConnectionColor) -> some View {
-        if let image = ConnectionLibrarySymbols.image(systemName: color.isDefault ? "app.dashed" : "app.fill", color: color) {
-            Label {
-                Text(verbatim: color.displayName)
-            } icon: {
-                Image(nsImage: image)
-            }
-            .tag(color)
-        } else {
-            Text(verbatim: color.displayName).tag(color)
-        }
     }
 }

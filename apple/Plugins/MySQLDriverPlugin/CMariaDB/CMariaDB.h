@@ -19,6 +19,12 @@ static inline my_bool tablepro_mysql_set_io_timeout(MYSQL *mysql, unsigned int s
     return read_result || write_result;
 }
 
+// Connector/C 3.4.4 has no decoder for MySQL 9's VECTOR (242), and fetching a prepared row calls the missing one.
+// The server sends it as it sends a BLOB. The library fills this table as it starts, so call it after mysql_init.
+static inline void tablepro_mysql_decode_prepared_vectors(void) {
+    mysql_ps_fetch_functions[242] = mysql_ps_fetch_functions[MYSQL_TYPE_BLOB];
+}
+
 // The server name a tunneled connection's certificate is checked against, kept as handle user data.
 static const char *const tablepro_mysql_server_name_key = "com.TablePro.tls.serverName";
 
@@ -56,21 +62,29 @@ static int tablepro_mysql_verify_chain(MARIADB_TLS *ctls, unsigned int flags) {
     return tablepro_mysql_refuse_on_tunnel(ctls->pvio->mysql, failed);
 }
 
-// Runs the library's own check with the server's name in place of the tunnel's 127.0.0.1.
+// Runs the library's own check with the host check on every TCP dial. Connector/C leaves it out of a dial
+// to 127.0.0.1 or ::1, which can be a forward the user opened, and forgives what fails there, so a failure
+// is raised past that. Through a tunnel the name checked is the server's, in place of the forward's address.
+// A Unix socket keeps the library's own flags.
 static int tablepro_mysql_verify_identity(MARIADB_TLS *ctls, unsigned int flags) {
     if (ctls == NULL || ctls->pvio == NULL || ctls->pvio->mysql == NULL) {
         return 1;
     }
-    MYSQL *mysql = ctls->pvio->mysql;
-    const char *server_name = tablepro_mysql_server_name(mysql);
-    if (server_name == NULL) {
+    if (ctls->pvio->type != PVIO_TYPE_SOCKET) {
         return ma_pvio_tls_verify_server_cert(ctls, flags);
     }
+    MYSQL *mysql = ctls->pvio->mysql;
+    const char *server_name = tablepro_mysql_server_name(mysql);
     char *dialed = mysql->host;
-    mysql->host = (char *)server_name;
+    if (server_name != NULL) {
+        mysql->host = (char *)server_name;
+    }
     int failed = ma_pvio_tls_verify_server_cert(ctls, flags | MARIADB_TLS_VERIFY_HOST);
     mysql->host = dialed;
-    return tablepro_mysql_refuse_on_tunnel(mysql, failed);
+    if (failed) {
+        mysql->net.tls_verify_status |= MARIADB_TLS_VERIFY_ERROR;
+    }
+    return failed;
 }
 
 static inline void tablepro_mysql_verify_server_certificate(MYSQL *mysql, int (*callback)(MARIADB_TLS *, unsigned int)) {

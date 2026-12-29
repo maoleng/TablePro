@@ -69,6 +69,17 @@ public sealed class ResultSet : IDisposable
     // Each thread that reads windows opens its own.
     public ResultCursor OpenCursor() => new(_set.OpenCursor());
 
+    // rows and columns are result indices in the order the grid shows them. A copy of every row can stall a window,
+    // so the host calls this off the UI thread.
+    public GridCopy Copy(IReadOnlyList<long> rows, IReadOnlyList<int> columns, GridCopyFormat format)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        ArgumentNullException.ThrowIfNull(columns);
+        var nativeRows = Mapping.RowIndices(rows);
+        var nativeColumns = Mapping.ColumnIndices(columns);
+        return Mapping.GridCopy(CoreCall.Run(() => _set.Copy(nativeRows, nativeColumns, Mapping.CopyFormat(format))));
+    }
+
     // The share sheet's columns as it starts them, from the first visibleColumns columns and the first maxRows rows:
     // what the detectors saw in each column's name and values.
     public async Task<IReadOnlyList<ShareColumnMasking>> GetShareMaskingAsync(int visibleColumns, long maxRows)
@@ -113,11 +124,49 @@ public sealed class ResultSet : IDisposable
     }
 
     // For a statement that cannot run again: a new set over the rows held, sorted stably; this one keeps its order.
-    public Task<ResultSet> SortedAsync(int column, bool ascending)
+    public async Task<ResultSet> SortedAsync(
+        int column, bool ascending, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(column);
-        return CoreCall.RunAsync(() =>
-            Task.FromResult(new ResultSet(_set.Sorted(checked((uint)column), ascending), Index)));
+        var sorted = await CoreCall.RunAsync(
+                token => _set.Sorted(checked((uint)column), ascending, token),
+                cancellationToken)
+            .ConfigureAwait(false);
+        return new ResultSet(sorted, Index);
+    }
+
+    // Every row held, not only those on screen, with the overlay's pending values in place of the stored ones and its
+    // new rows after the data rows. columns are the set's columns in the order the grid shows them, hidden ones left
+    // out. A value with no text of its own (NULL, a blob, an unreadable value) never matches.
+    public Task<GridFind> FindAsync(
+        string query, IReadOnlyList<int> columns, PendingOverlay overlay, CancellationToken cancellationToken = default) =>
+        FindAsync(query, columns, overlay, GridDateFormat.Iso, cancellationToken);
+
+    // A date matches as a grid lays it out in dateFormat.
+    public async Task<GridFind> FindAsync(
+        string query,
+        IReadOnlyList<int> columns,
+        PendingOverlay overlay,
+        GridDateFormat dateFormat,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ArgumentNullException.ThrowIfNull(columns);
+        ArgumentNullException.ThrowIfNull(overlay);
+        uint[] shown = [.. columns.Select(column => checked((uint)column))];
+        var native = Mapping.Overlay(overlay);
+        var format = Mapping.DateFormat(dateFormat);
+        var found = await CoreCall.RunAsync(token => _set.Find(query, shown, native, format, token), cancellationToken)
+            .ConfigureAwait(false);
+        return new GridFind(found);
+    }
+
+    // The rules compiled against the set's columns; a rule naming a column the set lacks colours nothing.
+    public GridHighlighter Highlighter(IReadOnlyList<HighlightRule> rules)
+    {
+        ArgumentNullException.ThrowIfNull(rules);
+        Native.HighlightRuleRecord[] records = [.. rules.Select(Mapping.Rule)];
+        return new GridHighlighter(CoreCall.Run(() => _set.Highlighter(records)));
     }
 
     public void Dispose() => _set.Dispose();

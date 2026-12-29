@@ -12,6 +12,7 @@ import Foundation
 import os
 import OSLog
 import TableProCoreTypes
+import TableProGeometry
 import TableProKerberos
 import TableProPluginKit
 import TableProPostgreSQLCore
@@ -69,11 +70,16 @@ final class LibPQPluginConnection: @unchecked Sendable {
 
     private let stateLock = NSLock()
     let cancellationGate = PluginQueryCancellationGate()
+    private let statementTickets: PluginStatementTickets
+    // Queue-confined. The ticket of the user statement the running dispatch carries, spent by the first generation it
+    // opens, so the driver's own round trips after that are never held back.
+    private var admittingTicket: PluginStatementTickets.Ticket?
     let typeNames = LibPQTypeNameRegistry()
     private var _isConnected: Bool = false
     private var _isShuttingDown: Bool = false
     private var _cachedServerVersion: String?
     private var _cachedServerVersionNumber: Int32 = 0
+    private var _cachedServerVersionSetting: String?
     private var _backendProcessID: Int32 = 0
     private var _isConnectCancelled: Bool = false
     private var _lastTransactionState: LibPQTransactionState = .idle
@@ -81,6 +87,10 @@ final class LibPQPluginConnection: @unchecked Sendable {
     private var _interruptsBlockedCallOnDisconnect = false
     // A copy-in sends its own cancel request (LibPQCopyIn), so none outlives it.
     private var copyInRunning = false
+    private var hostCleanupRunning = false
+    // A cancel `stopRunningQuery()` agreed to, until it is out. The host's cleanup waits for it, so a cancel meant for
+    // the statement before lands while the session is idle, where the server drops it.
+    private let pendingStopCancels = DispatchGroup()
     private var serverMessages: Unmanaged<LibPQServerMessageSink>?
     private var _standardConformingStrings = true
     // Queue-confined. Non-nil until every schema/flavor/catalog bootstrap probe has completed.
@@ -142,7 +152,8 @@ final class LibPQPluginConnection: @unchecked Sendable {
         kerberos: LibPQKerberosSignIn? = nil,
         serverName: String? = nil,
         pinsCatalogSearchPath: Bool = true,
-        directTLS: LibPQDirectTLSMemory? = nil
+        directTLS: LibPQDirectTLSMemory? = nil,
+        statementTickets: PluginStatementTickets = PluginStatementTickets()
     ) {
         self.host = host
         self.port = port
@@ -158,6 +169,7 @@ final class LibPQPluginConnection: @unchecked Sendable {
         self.serverName = serverName
         self.pinsCatalogSearchPath = pinsCatalogSearchPath
         self.directTLS = directTLS
+        self.statementTickets = statementTickets
     }
 
     deinit {
@@ -468,6 +480,7 @@ final class LibPQPluginConnection: @unchecked Sendable {
 
         let version = PQserverVersion(connection)
         guard version > 0 else { return }
+        let setting = PQparameterStatus(connection, "server_version").map { String(cString: $0) }
 
         let major = version / 10_000
         let displayVersion: String
@@ -483,6 +496,7 @@ final class LibPQPluginConnection: @unchecked Sendable {
         stateLock.withLock {
             _cachedServerVersionNumber = version
             _cachedServerVersion = displayVersion
+            _cachedServerVersionSetting = setting
         }
     }
 
@@ -647,15 +661,21 @@ final class LibPQPluginConnection: @unchecked Sendable {
 
     // PQgetCancel copies what the request needs while the lock is held: disconnect() takes `conn` under that lock
     // before the PQfinish it queues can free the connection.
-    private func requestServerCancelOnCurrentConnection(evenWhenSuppressed: Bool = false) {
+    private func requestServerCancelOnCurrentConnection(
+        evenWhenSuppressed: Bool = false,
+        whenSent: @escaping @Sendable () -> Void = {}
+    ) {
         let request: LibPQCancelRequest? = stateLock.withLock {
             guard evenWhenSuppressed || !suppressServerSideCancel, let conn, let cancelObject = PQgetCancel(conn) else {
                 return nil
             }
             return LibPQCancelRequest(cancelObject)
         }
-        guard let request else { return }
-        Self.cancellationQueue.async { request.perform() }
+        guard let request else { return whenSent() }
+        Self.cancellationQueue.async {
+            request.perform()
+            whenSent()
+        }
     }
 
     private func requestServerCancel(on connection: OpaquePointer, evenWhenSuppressed: Bool = false) {
@@ -713,6 +733,7 @@ final class LibPQPluginConnection: @unchecked Sendable {
         serverMessages = nil
         _cachedServerVersion = nil
         _cachedServerVersionNumber = 0
+        _cachedServerVersionSetting = nil
         stateLock.unlock()
         // The descriptor stays this connection's until the PQfinish queued below runs.
         if interruptsBlockedCall, let handle {
@@ -774,21 +795,83 @@ final class LibPQPluginConnection: @unchecked Sendable {
     // MARK: - Query Cancellation
 
     func cancelCurrentQuery() {
-        guard cancellationGate.cancel() != nil, !stateLock.withLock({ copyInRunning }) else { return }
-        requestServerCancelOnCurrentConnection()
+        guard stopRunningQuery() else { return }
+        requestServerCancelForStop()
+    }
+
+    // The half of a Stop that runs under the driver's ticket lock. Whether a server cancel has to follow, which
+    // `requestServerCancelForStop()` sends once the lock is let go.
+    func stopRunningQuery() -> Bool {
+        stateLock.withLock {
+            guard !hostCleanupRunning, cancellationGate.cancel() != nil, !copyInRunning else { return false }
+            pendingStopCancels.enter()
+            return true
+        }
+    }
+
+    // The host's cleanup: the COMMIT or ROLLBACK that ends the transaction a Stop left open, and what it marks
+    // `isHostCleanup`. A cancel that lands while a COMMIT runs its deferred triggers rolls the whole transaction back
+    // (measured on PostgreSQL 18.7), and a Stop meant for the statement before can reach the driver only now. So no Stop
+    // reaches this one: its generation opens with the flag under `stateLock`, where a Stop reads it.
+    private func beginHostCleanup() -> Int {
+        stateLock.withLock {
+            hostCleanupRunning = true
+            return cancellationGate.beginQuery()
+        }
+    }
+
+    // Bounded as `sendServerCancelAndWait` is: a cancel connection that never answers must not hold the cleanup, or the
+    // disconnect queued behind it, for good. Its cancel can then still reach a COMMIT, which the server rolls back.
+    private func awaitPendingStopCancels() {
+        let deadline = DispatchTime.now() + .milliseconds(connectTimeout.milliseconds)
+        while pendingStopCancels.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
+            guard !isShuttingDown, DispatchTime.now() < deadline else { return }
+        }
+    }
+
+    private func endHostCleanup(_ generation: Int) {
+        stateLock.withLock {
+            cancellationGate.endQuery(generation)
+            hostCleanupRunning = false
+        }
+    }
+
+    func requestServerCancelForStop() {
+        requestServerCancelOnCurrentConnection { [pendingStopCancels] in pendingStopCancels.leave() }
+    }
+
+    private func beginGeneration() throws -> Int {
+        let ticket = admittingTicket
+        admittingTicket = nil
+        return try statementTickets.admit(ticket) { cancellationGate.beginQuery() }
+    }
+
+    private func admitting<T>(_ ticket: PluginStatementTickets.Ticket?, _ body: () throws -> T) rethrows -> T {
+        admittingTicket = ticket
+        defer { admittingTicket = nil }
+        return try body()
     }
 
     // MARK: - Query Execution
 
-    func executeQuery(_ query: String, probesBeforeBlock: Bool = false) async throws -> LibPQPluginQueryResult {
+    func executeQuery(
+        _ query: String,
+        probesBeforeBlock: Bool = false,
+        ticket: PluginStatementTickets.Ticket? = nil,
+        isHostCleanup: Bool = false
+    ) async throws -> LibPQPluginQueryResult {
         let queryToRun = String(query)
 
         return try await pluginDispatchAsync(on: queue) { [self] in
             guard !isShuttingDown else { throw LibPQPluginError.notConnected }
-            if let deadline = activeConnectDeadline {
-                return try executeConnectQuerySync(queryToRun, deadline: deadline)
+            return try admitting(ticket) {
+                if let deadline = activeConnectDeadline {
+                    return try executeConnectQuerySync(queryToRun, deadline: deadline)
+                }
+                return try executeQuerySync(
+                    queryToRun, probesBeforeBlock: probesBeforeBlock, isHostCleanup: isHostCleanup
+                )
             }
-            return try executeQuerySync(queryToRun, probesBeforeBlock: probesBeforeBlock)
         }
     }
 
@@ -796,13 +879,16 @@ final class LibPQPluginConnection: @unchecked Sendable {
     func executeSingleStatement(
         _ query: String,
         keeping: Int = PluginRowLimits.emergencyMax,
-        probesBeforeBlock: Bool = false
+        probesBeforeBlock: Bool = false,
+        ticket: PluginStatementTickets.Ticket? = nil
     ) async throws -> LibPQPluginQueryResult {
         let queryToRun = String(query)
 
         return try await pluginDispatchAsync(on: queue) { [self] in
             guard !isShuttingDown else { throw LibPQPluginError.notConnected }
-            return try singleRowReadSync(queryToRun, parameters: [], keeping: keeping, probesBeforeBlock: probesBeforeBlock)
+            return try admitting(ticket) {
+                try rowByRowReadSync(queryToRun, parameters: [], keeping: keeping, probesBeforeBlock: probesBeforeBlock)
+            }
         }
     }
 
@@ -890,10 +976,12 @@ final class LibPQPluginConnection: @unchecked Sendable {
     }
 
     // One dispatch for the state check, the transaction and the statement, as `executeTransactionScopedRead` does.
+    // The begin and the rollback go without a generation, so the statement is the first to spend the ticket.
     func executeReadOnlyStatement(
         _ statement: String,
         parameters: [PluginCellValue]?,
-        scope: LibPQReadOnlyTransaction.Scope
+        scope: LibPQReadOnlyTransaction.Scope,
+        ticket: PluginStatementTickets.Ticket? = nil
     ) async throws -> LibPQPluginQueryResult {
         let statementToRun = String(statement)
         let params = parameters
@@ -901,13 +989,15 @@ final class LibPQPluginConnection: @unchecked Sendable {
         return try await pluginDispatchAsync(on: queue) { [self] in
             guard !isShuttingDown, let conn = connectionHandle else { throw LibPQPluginError.notConnected }
             if let ended = sessionEndedBeforeSending(conn) { throw ended }
-            return try LibPQReadOnlyTransaction.run(
-                state: transactionStateOnQueue().sessionTransactionState,
-                scope: scope,
-                send: { try runReadOnlyControl($0, on: conn) }
-            ) {
-                guard let params else { return try executeQuerySync(statementToRun, singleStatement: true) }
-                return try singleRowReadSync(statementToRun, parameters: params)
+            return try admitting(ticket) {
+                try LibPQReadOnlyTransaction.run(
+                    state: transactionStateOnQueue().sessionTransactionState,
+                    scope: scope,
+                    send: { try runReadOnlyControl($0, on: conn) }
+                ) {
+                    guard let params else { return try executeQuerySync(statementToRun, singleStatement: true) }
+                    return try rowByRowReadSync(statementToRun, parameters: params)
+                }
             }
         }
     }
@@ -945,12 +1035,12 @@ final class LibPQPluginConnection: @unchecked Sendable {
             let state = transactionStateOnQueue()
             if requiresIdleSession, state != .idle { throw PostgreSQLSessionScopeError.sessionNotIdle }
             guard state == .inTransaction else {
-                return try singleRowReadSync(statementToRun, parameters: params)
+                return try rowByRowReadSync(statementToRun, parameters: params)
             }
             _ = try executeQuerySync(PostgreSQLSessionScopeSQL.settingSavepoint)
             let result: LibPQPluginQueryResult
             do {
-                result = try singleRowReadSync(statementToRun, parameters: params)
+                result = try rowByRowReadSync(statementToRun, parameters: params)
             } catch {
                 _ = try? executeQuerySync(PostgreSQLSessionScopeSQL.settingRollback)
                 throw error
@@ -1012,27 +1102,32 @@ final class LibPQPluginConnection: @unchecked Sendable {
         }
     }
 
-    func boundedQuery(_ query: String, rowCap: Int) async throws -> LibPQPluginQueryResult {
+    func boundedQuery(
+        _ query: String,
+        rowCap: Int,
+        ticket: PluginStatementTickets.Ticket? = nil
+    ) async throws -> LibPQPluginQueryResult {
         let queryToRun = String(query)
         let cap = max(rowCap, 1)
 
         return try await pluginDispatchAsync(on: queue) { [self] in
             guard !isShuttingDown else { throw LibPQPluginError.notConnected }
-            return try boundedQuerySync(queryToRun, rowCap: cap)
+            return try admitting(ticket) { try boundedQuerySync(queryToRun, rowCap: cap) }
         }
     }
 
     func executeParameterizedQuery(
         _ query: String,
         parameters: [PluginCellValue],
-        keeping: Int = PluginRowLimits.emergencyMax
+        keeping: Int = PluginRowLimits.emergencyMax,
+        ticket: PluginStatementTickets.Ticket? = nil
     ) async throws -> LibPQPluginQueryResult {
         let queryToRun = String(query)
         let params = parameters
 
         return try await pluginDispatchAsync(on: queue) { [self] in
             guard !isShuttingDown else { throw LibPQPluginError.notConnected }
-            return try singleRowReadSync(queryToRun, parameters: params, keeping: keeping)
+            return try admitting(ticket) { try rowByRowReadSync(queryToRun, parameters: params, keeping: keeping) }
         }
     }
 
@@ -1040,20 +1135,23 @@ final class LibPQPluginConnection: @unchecked Sendable {
     func copyFromStandardInput(
         _ statement: String,
         rows: PluginCopyData,
-        readOnly: LibPQReadOnlyTransaction.Reason?
+        readOnly: LibPQReadOnlyTransaction.Reason?,
+        ticket: PluginStatementTickets.Ticket? = nil
     ) async throws -> LibPQPluginQueryResult {
         let statementToRun = String(statement)
 
         return try await pluginDispatchAsync(on: queue) { [self] in
             guard !isShuttingDown, let conn = connectionHandle else { throw LibPQPluginError.notConnected }
-            guard let readOnly else { return try copyFromStandardInputSync(statementToRun, rows: rows, conn: conn) }
-            if let ended = sessionEndedBeforeSending(conn) { throw ended }
-            return try LibPQReadOnlyTransaction.run(
-                state: transactionStateOnQueue().sessionTransactionState,
-                reason: readOnly,
-                send: { try runReadOnlyControl($0, on: conn) }
-            ) {
-                try copyFromStandardInputSync(statementToRun, rows: rows, conn: conn)
+            return try admitting(ticket) {
+                guard let readOnly else { return try copyFromStandardInputSync(statementToRun, rows: rows, conn: conn) }
+                if let ended = sessionEndedBeforeSending(conn) { throw ended }
+                return try LibPQReadOnlyTransaction.run(
+                    state: transactionStateOnQueue().sessionTransactionState,
+                    reason: readOnly,
+                    send: { try runReadOnlyControl($0, on: conn) }
+                ) {
+                    try copyFromStandardInputSync(statementToRun, rows: rows, conn: conn)
+                }
             }
         }
     }
@@ -1066,6 +1164,11 @@ final class LibPQPluginConnection: @unchecked Sendable {
 
     func serverVersionNumber() -> Int32 {
         stateLock.withLock { _cachedServerVersionNumber }
+    }
+
+    // `server_version` as the server reported it at startup, with any packager's suffix.
+    func serverVersionSetting() -> String? {
+        stateLock.withLock { _cachedServerVersionSetting }
     }
 
     func currentDatabase() -> String {
@@ -1082,7 +1185,7 @@ final class LibPQPluginConnection: @unchecked Sendable {
             throw LibPQPluginError.notConnected
         }
 
-        let generation = cancellationGate.beginQuery()
+        let generation = try beginGeneration()
         defer { cancellationGate.endQuery(generation) }
         defer { refreshStandardConformingStrings(from: connection) }
 
@@ -1110,7 +1213,7 @@ final class LibPQPluginConnection: @unchecked Sendable {
             throw LibPQPluginError.notConnected
         }
 
-        let generation = cancellationGate.beginQuery()
+        let generation = try beginGeneration()
         defer { cancellationGate.endQuery(generation) }
         defer { refreshStandardConformingStrings(from: connection) }
 
@@ -1136,17 +1239,21 @@ final class LibPQPluginConnection: @unchecked Sendable {
     private func executeQuerySync(
         _ query: String,
         singleStatement: Bool = false,
-        probesBeforeBlock: Bool = false
+        probesBeforeBlock: Bool = false,
+        isHostCleanup: Bool = false
     ) throws -> LibPQPluginQueryResult {
-        if singleStatement { return try singleRowReadSync(query, parameters: [], probesBeforeBlock: probesBeforeBlock) }
+        if singleStatement { return try rowByRowReadSync(query, parameters: [], probesBeforeBlock: probesBeforeBlock) }
         let conn = connectionHandle
 
         guard !isShuttingDown, let conn else {
             throw LibPQPluginError.notConnected
         }
 
-        let generation = cancellationGate.beginQuery()
-        defer { cancellationGate.endQuery(generation) }
+        if isHostCleanup { awaitPendingStopCancels() }
+        let generation = isHostCleanup ? beginHostCleanup() : try beginGeneration()
+        defer {
+            if isHostCleanup { endHostCleanup(generation) } else { cancellationGate.endQuery(generation) }
+        }
         defer { refreshStandardConformingStrings(from: conn) }
 
         let cancelsOutput = cancelsAbandonedOutput(conn)
@@ -1180,7 +1287,13 @@ final class LibPQPluginConnection: @unchecked Sendable {
     ) throws -> LibPQPluginQueryResult {
         // Set around the whole generation, so no Stop finds it running without the flag.
         stateLock.withLock { copyInRunning = true }
-        let generation = cancellationGate.beginQuery()
+        let generation: Int
+        do {
+            generation = try beginGeneration()
+        } catch {
+            stateLock.withLock { copyInRunning = false }
+            throw error
+        }
         defer {
             cancellationGate.endQuery(generation)
             stateLock.withLock { copyInRunning = false }
@@ -1300,7 +1413,7 @@ final class LibPQPluginConnection: @unchecked Sendable {
             throw LibPQPluginError.notConnected
         }
 
-        let generation = cancellationGate.beginQuery()
+        let generation = try beginGeneration()
         defer { cancellationGate.endQuery(generation) }
         defer { refreshStandardConformingStrings(from: conn) }
 
@@ -1308,8 +1421,9 @@ final class LibPQPluginConnection: @unchecked Sendable {
         // first row rather than to this query's row transfer.
         let sentAt = Date()
 
-        // A cancel inside a transaction block aborts the block the user opened, so there the statement is read
-        // through a cursor, and where it cannot be the connection is drained instead.
+        // A cancel inside a transaction block aborts the block the user opened, and outside one it rolls back what the
+        // statement wrote through a function, so the statement is read through a cursor. Where it cannot be, a block is
+        // drained and a statement outside one is still cancelled.
         let cancelsOutput = cancelsAbandonedOutput(conn)
         let suppressCancel = !cancelsOutput
         finishAbandonedResults(conn, cancellingOutput: cancelsOutput)
@@ -1331,9 +1445,9 @@ final class LibPQPluginConnection: @unchecked Sendable {
             throw lostConnection(getError(from: conn), on: conn, sent: false)
         }
 
-        guard PQsetSingleRowMode(conn) != 0 else {
+        guard LibPQRowMode.enter(conn) else {
             _ = cancelAndDrain(conn, suppressCancel: suppressCancel)
-            throw LibPQPluginError(message: "Failed to enter single-row mode", sqlState: nil, detail: nil)
+            throw LibPQPluginError(message: "Failed to enter row-by-row mode", sqlState: nil, detail: nil)
         }
 
         var metadata: ColumnMetadata?
@@ -1350,22 +1464,15 @@ final class LibPQPluginConnection: @unchecked Sendable {
             let status = PQresultStatus(result)
             if firstRowTime == nil { firstRowTime = Date().timeIntervalSince(sentAt) }
 
-            if status == PGRES_SINGLE_TUPLE {
+            if LibPQRowMode.carriesRows(status) {
                 let columns = metadata ?? readColumnMetadata(from: result)
                 metadata = columns
 
-                var row: [PluginCellValue] = []
-                row.reserveCapacity(columns.columnOids.count)
-                for columnIndex in columns.columnOids.indices {
-                    row.append(Self.decodeCell(
-                        from: result,
-                        row: 0,
-                        column: Int32(columnIndex),
-                        oid: columns.columnOids[columnIndex]
-                    ))
+                // One past the cap tells "exactly `rowCap`" from "more"; the rest of the chunk is never decoded.
+                for rowIndex in 0..<PQntuples(result) where rows.count <= rowCap {
+                    rows.append(Self.row(rowIndex, of: result, oids: columns.columnOids))
                 }
                 PQclear(result)
-                rows.append(row)
 
                 if cancellationGate.isCancelled(generation) {
                     _ = cancelAndDrain(conn, suppressCancel: suppressCancel)
@@ -1485,7 +1592,7 @@ final class LibPQPluginConnection: @unchecked Sendable {
         switch PQtransactionStatus(conn) {
         case PQTRANS_INTRANS where takesSavepoints == true:
             scope = .insideTransaction
-        case PQTRANS_IDLE where suppressServerSideCancel:
+        case PQTRANS_IDLE:
             scope = .ownTransaction
         default:
             return nil
@@ -1525,10 +1632,10 @@ final class LibPQPluginConnection: @unchecked Sendable {
         guard sendOk != 0 else {
             throw lostConnection(getError(from: conn), on: conn, sent: false)
         }
-        guard PQsetSingleRowMode(conn) != 0 else {
+        guard LibPQRowMode.enter(conn) else {
             _ = finishPendingResults(conn, cancellingOutput: false)
             recordTransactionState(of: conn)
-            throw LibPQPluginError(message: "Failed to enter single-row mode", sqlState: nil, detail: nil)
+            throw LibPQPluginError(message: "Failed to enter row-by-row mode", sqlState: nil, detail: nil)
         }
 
         var metadata: ColumnMetadata?
@@ -1540,22 +1647,12 @@ final class LibPQPluginConnection: @unchecked Sendable {
 
         while let result = PQgetResult(conn) {
             let status = PQresultStatus(result)
-            if status == PGRES_SINGLE_TUPLE || status == PGRES_TUPLES_OK {
+            if LibPQRowMode.carriesRows(status) || status == PGRES_TUPLES_OK {
                 if firstRowTime == nil { firstRowTime = Date().timeIntervalSince(sentAt) }
                 let columns = metadata ?? readColumnMetadata(from: result)
                 metadata = columns
                 for rowIndex in 0..<PQntuples(result) {
-                    var row: [PluginCellValue] = []
-                    row.reserveCapacity(columns.columnOids.count)
-                    for columnIndex in columns.columnOids.indices {
-                        row.append(Self.decodeCell(
-                            from: result,
-                            row: rowIndex,
-                            column: Int32(columnIndex),
-                            oid: columns.columnOids[columnIndex]
-                        ))
-                    }
-                    rows.append(row)
+                    rows.append(Self.row(rowIndex, of: result, oids: columns.columnOids))
                 }
             } else if status == PGRES_COMMAND_OK {
                 if getCommandTag(from: result) == "DECLARE CURSOR" { declared = true }
@@ -1579,7 +1676,10 @@ final class LibPQPluginConnection: @unchecked Sendable {
         if let failure {
             guard PQstatus(conn) == CONNECTION_OK else { throw lostConnection(failure, on: conn, sent: true) }
             let cancelled = cancellationGate.isCancelled(generation)
-            if !declared, !cancelled {
+            // A DECLARE the server stopped, by statement_timeout, lock_timeout or an administrator's cancel, is not a
+            // refusal: running the statement again would wait out the same lock.
+            let stoppedByServer = failure.sqlState == "57014" || failure.sqlState == "55P03"
+            if !declared, !cancelled, !stoppedByServer {
                 guard undoCappedCursorRead(plan, conn: conn) else {
                     if cancellationGate.isCancelled(generation) { throw CancellationError() }
                     throw failure
@@ -1757,10 +1857,10 @@ final class LibPQPluginConnection: @unchecked Sendable {
         let cancelsOutput: Bool
     }
 
-    // In single-row mode a result with no rows arrives as one zero-row PGRES_TUPLES_OK, which carries the same row
-    // description every PGRES_SINGLE_TUPLE does.
+    // In row-by-row mode a result with no rows arrives as one zero-row PGRES_TUPLES_OK, which carries the same row
+    // description every chunk of rows does.
     static func carriesRowDescription(_ status: ExecStatusType) -> Bool {
-        status == PGRES_SINGLE_TUPLE || status == PGRES_TUPLES_OK
+        LibPQRowMode.carriesRows(status) || status == PGRES_TUPLES_OK
     }
 
     func streamHeader(from result: OpaquePointer) -> (header: PluginStreamHeader, columnOids: [UInt32]) {
@@ -1800,10 +1900,10 @@ final class LibPQPluginConnection: @unchecked Sendable {
             throw lostConnection(getError(from: conn), on: conn, sent: false)
         }
 
-        if PQsetSingleRowMode(conn) == 0 {
+        if !LibPQRowMode.enter(conn) {
             _ = cancelAndDrain(conn, suppressCancel: suppressCancel)
             if holdsSavepoint, let aborted = endStreamSavepoint(conn, undoing: true) { throw aborted }
-            throw LibPQPluginError(message: "Failed to enter single-row mode", sqlState: nil, detail: nil)
+            throw LibPQPluginError(message: "Failed to enter row-by-row mode", sqlState: nil, detail: nil)
         }
 
         var headerSent = false
@@ -1822,26 +1922,16 @@ final class LibPQPluginConnection: @unchecked Sendable {
                 headerSent = true
             }
 
-            if status == PGRES_SINGLE_TUPLE {
-                let numFields = Int(PQnfields(result))
-                var row: [PluginCellValue] = []
-                row.reserveCapacity(numFields)
-
-                for colIndex in 0..<numFields {
-                    row.append(Self.decodeCell(
-                        from: result,
-                        row: 0,
-                        column: Int32(colIndex),
-                        oid: columnOids[colIndex]
-                    ))
-                }
-
-                PQclear(result)
-                // A reader that left or a Stop is handled just below.
-                if batch.append(row),
-                   PluginRowStream.deliverBlocking(.rows(batch.rows), to: continuation, stops: stops) {
+            if LibPQRowMode.carriesRows(status) {
+                for rowIndex in 0..<PQntuples(result) {
+                    guard batch.append(Self.row(rowIndex, of: result, oids: columnOids)) else { continue }
+                    // A reader that left or a Stop is handled just below, so the rest of the chunk is dropped.
+                    guard PluginRowStream.deliverBlocking(.rows(batch.rows), to: continuation, stops: stops) else {
+                        break
+                    }
                     batch.removeAll()
                 }
+                PQclear(result)
 
                 if run.abort.isAborted || cancellationGate.isCancelled(generation) {
                     _ = cancelAndDrain(conn, suppressCancel: suppressCancel)
@@ -2072,7 +2162,8 @@ extension LibPQPluginConnection {
         _ statement: String,
         parameters: [PluginCellValue]?,
         bound: LibPQReadBound,
-        scope: LibPQReadOnlyTransaction.Scope
+        scope: LibPQReadOnlyTransaction.Scope,
+        ticket: PluginStatementTickets.Ticket? = nil
     ) async throws -> LibPQPluginQueryResult {
         let statementToRun = String(statement)
         let params = parameters ?? []
@@ -2086,10 +2177,16 @@ extension LibPQPluginConnection {
                 send: { try runReadOnlyControl($0, on: conn) }
             ) {
                 if suppressServerSideCancel,
-                   let cursorRead = try cursorBoundedReadSync(statementToRun, parameters: params, bound: bound, conn: conn) {
+                   let cursorRead = try admitting(ticket, {
+                       try cursorBoundedReadSync(statementToRun, parameters: params, bound: bound, conn: conn)
+                   }) {
                     return cursorRead
                 }
-                return try boundedReadSync(statementToRun, parameters: params, bound: bound, conn: conn)
+                // A DECLARE the server refused ran nothing, so the plain read is still the user's statement and takes
+                // the same ticket: a Stop during the savepoint rollback holds it back.
+                return try admitting(ticket) {
+                    try boundedReadSync(statementToRun, parameters: params, bound: bound, conn: conn)
+                }
             }
             let metadata = read.metadata.map { resolvingUnknownTypes($0, conn: conn) }
             var result = PostGISTypes.rendering(
@@ -2124,14 +2221,14 @@ extension LibPQPluginConnection {
     // the block is this read's own and ends in ROLLBACK, so the server is cancelled wherever it takes a cancel, which
     // `cancelsAbandonedOutput` would refuse inside a block the user opened. A server that takes none reaches this only
     // for a statement no cursor can hold or whose DECLARE it refused, and its rest is drained. The column sources come
-    // from the first row description, as every single-row result carries one.
+    // from the first row description, as every chunk of rows carries one.
     private func boundedReadSync(
         _ query: String,
         parameters: [PluginCellValue],
         bound: LibPQReadBound,
         conn: OpaquePointer
     ) throws -> BoundedRead {
-        let generation = cancellationGate.beginQuery()
+        let generation = try beginGeneration()
         defer { cancellationGate.endQuery(generation) }
         defer { refreshStandardConformingStrings(from: conn) }
 
@@ -2147,10 +2244,10 @@ extension LibPQPluginConnection {
         guard sent != 0 else {
             throw lostConnection(getError(from: conn), on: conn, sent: false)
         }
-        guard PQsetSingleRowMode(conn) != 0 else {
+        guard LibPQRowMode.enter(conn, chunked: bound.byteLimit == nil) else {
             _ = cancelAndDrain(conn, suppressCancel: suppressCancel)
             recordTransactionState(of: conn)
-            throw LibPQPluginError(message: "Failed to enter single-row mode", sqlState: nil, detail: nil)
+            throw LibPQPluginError(message: "Failed to enter row-by-row mode", sqlState: nil, detail: nil)
         }
 
         var read = BoundedRead()
@@ -2168,21 +2265,22 @@ extension LibPQPluginConnection {
                 read.columnSources = PostgreSQLColumnOrigins.sources(of: result)
             }
 
-            if status == PGRES_SINGLE_TUPLE {
-                let row = Self.singleRow(of: result, oids: read.metadata?.columnOids ?? [])
+            if LibPQRowMode.carriesRows(status) {
+                let oids = read.metadata?.columnOids ?? []
+                for rowIndex in 0..<PQntuples(result) where !stopped {
+                    let row = Self.row(rowIndex, of: result, oids: oids)
+                    bytes += LibPQReadBound.byteCount(of: row)
+                    read.rows.append(row)
+                    stopped = bound.isReached(rows: read.rows.count, bytes: bytes)
+                }
                 PQclear(result)
-                bytes += LibPQReadBound.byteCount(of: row)
-                read.rows.append(row)
 
                 if cancellationGate.isCancelled(generation) {
                     _ = cancelAndDrain(conn, suppressCancel: suppressCancel)
                     recordTransactionState(of: conn)
                     throw CancellationError()
                 }
-                if bound.isReached(rows: read.rows.count, bytes: bytes) {
-                    stopped = true
-                    break
-                }
+                if stopped { break }
                 continue
             }
 
@@ -2241,7 +2339,7 @@ extension LibPQPluginConnection {
         conn: OpaquePointer
     ) throws -> BoundedRead? {
         guard bound.rowCap < Int(Int32.max), let body = LibPQCappedCursorRead.cursorBody(of: query) else { return nil }
-        let generation = cancellationGate.beginQuery()
+        let generation = try beginGeneration()
         defer { cancellationGate.endQuery(generation) }
         defer { refreshStandardConformingStrings(from: conn) }
         let sentAt = Date()
@@ -2281,7 +2379,7 @@ extension LibPQPluginConnection {
         return read
     }
 
-    // One FETCH in single-row mode. A stop inside it drains only the rest of this batch, since the server takes no
+    // One FETCH read row by row. A stop inside it drains only the rest of this batch, since the server takes no
     // cancel; the cursor keeps everything after it unproduced.
     private func fetchCursorBatch(
         count: Int,
@@ -2294,10 +2392,10 @@ extension LibPQPluginConnection {
     ) throws -> (received: Int, stopped: Bool) {
         let sendOk = LibPQBoundedCursor.fetch(count).withCString { PQsendQuery(conn, $0) }
         guard sendOk != 0 else { throw lostConnection(getError(from: conn), on: conn, sent: false) }
-        guard PQsetSingleRowMode(conn) != 0 else {
+        guard LibPQRowMode.enter(conn, chunked: bound.byteLimit == nil) else {
             _ = finishPendingResults(conn, cancellingOutput: false)
             recordTransactionState(of: conn)
-            throw LibPQPluginError(message: "Failed to enter single-row mode", sqlState: nil, detail: nil)
+            throw LibPQPluginError(message: "Failed to enter row-by-row mode", sqlState: nil, detail: nil)
         }
 
         var received = 0
@@ -2310,17 +2408,17 @@ extension LibPQPluginConnection {
                 read.metadata = readColumnMetadata(from: result)
                 read.columnSources = PostgreSQLColumnOrigins.sources(of: result)
             }
-            if status == PGRES_SINGLE_TUPLE {
-                let row = Self.singleRow(of: result, oids: read.metadata?.columnOids ?? [])
-                PQclear(result)
-                received += 1
-                bytes += LibPQReadBound.byteCount(of: row)
-                read.rows.append(row)
-                if cancellationGate.isCancelled(generation) { break }
-                if bound.isReached(rows: read.rows.count, bytes: bytes) {
-                    stopped = true
-                    break
+            if LibPQRowMode.carriesRows(status) {
+                let oids = read.metadata?.columnOids ?? []
+                for rowIndex in 0..<PQntuples(result) where !stopped {
+                    let row = Self.row(rowIndex, of: result, oids: oids)
+                    received += 1
+                    bytes += LibPQReadBound.byteCount(of: row)
+                    read.rows.append(row)
+                    stopped = bound.isReached(rows: read.rows.count, bytes: bytes)
                 }
+                PQclear(result)
+                if stopped || cancellationGate.isCancelled(generation) { break }
                 continue
             }
             if status != PGRES_TUPLES_OK, status != PGRES_COMMAND_OK { failure = getResultError(from: result) }
@@ -2334,12 +2432,12 @@ extension LibPQPluginConnection {
     }
 }
 
-// MARK: - Single-Row Read
+// MARK: - Row-By-Row Read
 
-// Outside the class body, which is at its length limit. libpq hands each row over as it arrives, so an uncapped result
+// Outside the class body, which is at its length limit. libpq hands the rows over a chunk at a time, so an uncapped result
 // is never held twice, once in libpq's buffer and once decoded.
 extension LibPQPluginConnection {
-    private struct SingleRowRead {
+    private struct RowByRowRead {
         var metadata: ColumnMetadata?
         var columnSources: [PostgreSQLColumnOrigins.Source?] = []
         var rows: [[PluginCellValue]] = []
@@ -2351,7 +2449,7 @@ extension LibPQPluginConnection {
 
     // Every row counts toward the affected rows, and the ones past `keeping` are read and dropped without decoding: a
     // cancel would stop an `INSERT ... RETURNING` part way.
-    fileprivate func singleRowReadSync(
+    fileprivate func rowByRowReadSync(
         _ query: String,
         parameters: [PluginCellValue],
         keeping: Int = PluginRowLimits.emergencyMax,
@@ -2359,7 +2457,7 @@ extension LibPQPluginConnection {
     ) throws -> LibPQPluginQueryResult {
         guard !isShuttingDown, let conn = connectionHandle else { throw LibPQPluginError.notConnected }
 
-        let generation = cancellationGate.beginQuery()
+        let generation = try beginGeneration()
         defer { cancellationGate.endQuery(generation) }
         defer { refreshStandardConformingStrings(from: conn) }
 
@@ -2374,13 +2472,13 @@ extension LibPQPluginConnection {
             }
         }
         guard sent != 0 else { throw lostConnection(getError(from: conn), on: conn, sent: false) }
-        guard PQsetSingleRowMode(conn) != 0 else {
+        guard LibPQRowMode.enter(conn) else {
             _ = cancelAndDrain(conn, suppressCancel: !cancelsOutput)
             recordTransactionState(of: conn)
-            throw LibPQPluginError(message: "Failed to enter single-row mode", sqlState: nil, detail: nil)
+            throw LibPQPluginError(message: "Failed to enter row-by-row mode", sqlState: nil, detail: nil)
         }
 
-        var read = SingleRowRead()
+        var read = RowByRowRead()
         let maxRows = max(keeping, 0)
         var failure: LibPQPluginError?
 
@@ -2392,10 +2490,11 @@ extension LibPQPluginConnection {
                 read.columnSources = PostgreSQLColumnOrigins.sources(of: result)
             }
 
-            if status == PGRES_SINGLE_TUPLE {
-                read.rowCount += 1
-                if read.rowCount <= maxRows {
-                    read.rows.append(Self.singleRow(of: result, oids: read.metadata?.columnOids ?? []))
+            if LibPQRowMode.carriesRows(status) {
+                let oids = read.metadata?.columnOids ?? []
+                for rowIndex in 0..<PQntuples(result) {
+                    read.rowCount += 1
+                    if read.rowCount <= maxRows { read.rows.append(Self.row(rowIndex, of: result, oids: oids)) }
                 }
                 PQclear(result)
                 // Stop already sent the server its cancel, and a second one could land on the next statement.
@@ -2433,7 +2532,7 @@ extension LibPQPluginConnection {
         return finishedRead(read, maxRows: maxRows, conn: conn)
     }
 
-    private func finishedRead(_ read: SingleRowRead, maxRows: Int, conn: OpaquePointer) -> LibPQPluginQueryResult {
+    private func finishedRead(_ read: RowByRowRead, maxRows: Int, conn: OpaquePointer) -> LibPQPluginQueryResult {
         guard let rawMetadata = read.metadata else {
             noteCommandTag(read.commandTag, conn: conn)
             return LibPQPluginQueryResult(
@@ -2475,7 +2574,7 @@ extension LibPQPluginConnection {
     fileprivate func executeStatementsSync(_ statements: String) throws -> [Result<LibPQPluginQueryResult, Error>] {
         guard !isShuttingDown, let conn = connectionHandle else { throw LibPQPluginError.notConnected }
 
-        let generation = cancellationGate.beginQuery()
+        let generation = try beginGeneration()
         defer { cancellationGate.endQuery(generation) }
         defer { refreshStandardConformingStrings(from: conn) }
 
@@ -2532,13 +2631,16 @@ extension LibPQPluginConnection {
     // Inside a transaction block only: there an error aborts every statement after it until the Sync, as a caller
     // stopping at the failure would. Outside one the pipeline is one implicit transaction, and a failure would roll
     // back statements that, sent alone, commit. Nil also when libpq will not enter pipeline mode.
-    func executePipeline(_ statements: [LibPQPipelineStatement]) async throws -> [PluginBatchStatementOutcome]? {
+    func executePipeline(
+        _ statements: [LibPQPipelineStatement],
+        ticket: PluginStatementTickets.Ticket? = nil
+    ) async throws -> [PluginBatchStatementOutcome]? {
         try await pluginDispatchAsync(on: queue) { [self] () throws -> [PluginBatchStatementOutcome]? in
             guard !isShuttingDown, let conn = connectionHandle else { throw LibPQPluginError.notConnected }
             guard activeConnectDeadline == nil, !statements.isEmpty, transactionStateOnQueue() == .inTransaction else {
                 return nil
             }
-            return try pipelineSync(statements, conn: conn)
+            return try admitting(ticket) { try pipelineSync(statements, conn: conn) }
         }
     }
 
@@ -2546,7 +2648,7 @@ extension LibPQPluginConnection {
         _ statements: [LibPQPipelineStatement],
         conn: OpaquePointer
     ) throws -> [PluginBatchStatementOutcome]? {
-        let generation = cancellationGate.beginQuery()
+        let generation = try beginGeneration()
         defer { cancellationGate.endQuery(generation) }
         defer { refreshStandardConformingStrings(from: conn) }
 
@@ -2652,15 +2754,15 @@ extension LibPQPluginConnection {
     // For the statement whose replies come next, before any of them is read; libpq refuses once one has been, and an
     // aborted statement has none to read.
     private func readsRowByRow(_ conn: OpaquePointer) {
-        _ = PQsetSingleRowMode(conn)
+        _ = LibPQRowMode.enter(conn)
     }
 
     private func take(_ result: OpaquePointer, into tally: inout LibPQPipelineTally, conn: OpaquePointer, generation: Int) {
         defer { PQclear(result) }
         let status = PQresultStatus(result)
         switch status {
-        case PGRES_SINGLE_TUPLE:
-            tally.takeRow()
+        case PGRES_SINGLE_TUPLE, PGRES_TUPLES_CHUNK:
+            tally.takeRows(Int(PQntuples(result)))
         case PGRES_PIPELINE_SYNC:
             tally.takeSync()
         case PGRES_PIPELINE_ABORTED:
@@ -2675,6 +2777,267 @@ extension LibPQPluginConnection {
                 tally.take(.failed(CancellationError()))
             } else {
                 tally.take(.failed(lostConnection(error, on: conn, sent: true)))
+            }
+        }
+    }
+}
+
+// MARK: - Column-Batch Sink Read
+
+// The sink twin of the row-by-row read (#4523): each user SELECT's cells go straight from libpq's buffer into the core
+// store, with no `[[PluginCellValue]]`. Row-mode, cap, cancellation and PostGIS rendering match `rowByRowReadSync`.
+extension LibPQPluginConnection {
+    func executeSingleStatement(
+        _ query: String,
+        keeping: Int = PluginRowLimits.emergencyMax,
+        probesBeforeBlock: Bool = false,
+        ticket: PluginStatementTickets.Ticket? = nil,
+        into sink: PluginColumnBatchSink
+    ) async throws -> LibPQSinkedReadOutcome {
+        let queryToRun = String(query)
+
+        return try await pluginDispatchAsync(on: queue) { [self] in
+            guard !isShuttingDown else { throw LibPQPluginError.notConnected }
+            return try admitting(ticket) {
+                try rowByRowReadSync(
+                    queryToRun, parameters: [], keeping: keeping, probesBeforeBlock: probesBeforeBlock, into: sink
+                )
+            }
+        }
+    }
+
+    func executeParameterizedQuery(
+        _ query: String,
+        parameters: [PluginCellValue],
+        keeping: Int = PluginRowLimits.emergencyMax,
+        ticket: PluginStatementTickets.Ticket? = nil,
+        into sink: PluginColumnBatchSink
+    ) async throws -> LibPQSinkedReadOutcome {
+        let queryToRun = String(query)
+        let params = parameters
+
+        return try await pluginDispatchAsync(on: queue) { [self] in
+            guard !isShuttingDown else { throw LibPQPluginError.notConnected }
+            return try admitting(ticket) {
+                try rowByRowReadSync(queryToRun, parameters: params, keeping: keeping, into: sink)
+            }
+        }
+    }
+
+    // Read-only has no byte or row bound here: a bounded read-only read goes through the cursor, which the sink path does
+    // not twin. No params reads with an empty bind list, as `executeQuerySync(singleStatement:)` does.
+    func executeReadOnlyStatement(
+        _ statement: String,
+        parameters: [PluginCellValue]?,
+        scope: LibPQReadOnlyTransaction.Scope,
+        ticket: PluginStatementTickets.Ticket? = nil,
+        into sink: PluginColumnBatchSink
+    ) async throws -> LibPQSinkedReadOutcome {
+        let statementToRun = String(statement)
+        let params = parameters
+
+        return try await pluginDispatchAsync(on: queue) { [self] in
+            guard !isShuttingDown, let conn = connectionHandle else { throw LibPQPluginError.notConnected }
+            if let ended = sessionEndedBeforeSending(conn) { throw ended }
+            return try admitting(ticket) {
+                try LibPQReadOnlyTransaction.run(
+                    state: transactionStateOnQueue().sessionTransactionState,
+                    scope: scope,
+                    send: { try runReadOnlyControl($0, on: conn) }
+                ) {
+                    try rowByRowReadSync(statementToRun, parameters: params ?? [], into: sink)
+                }
+            }
+        }
+    }
+
+    private struct SinkRead {
+        var metadata: ColumnMetadata?
+        var columnSources: [PostgreSQLColumnOrigins.Source?] = []
+        var geometry: [Int: String] = [:]
+        var began = false
+        var rowCount = 0
+        var affectedRows = 0
+        var commandTag: String?
+        var firstRowTime: TimeInterval?
+    }
+
+    // The sink twin of `rowByRowReadSync`: the same send, row-mode, cap and Stop, each cell written into the sink from
+    // libpq's buffer. The driver owns truncation, so `endRow` / `endBatch` returns are ignored.
+    fileprivate func rowByRowReadSync(
+        _ query: String,
+        parameters: [PluginCellValue],
+        keeping: Int = PluginRowLimits.emergencyMax,
+        probesBeforeBlock: Bool = false,
+        into sink: PluginColumnBatchSink
+    ) throws -> LibPQSinkedReadOutcome {
+        guard !isShuttingDown, let conn = connectionHandle else { throw LibPQPluginError.notConnected }
+
+        let generation = try beginGeneration()
+        defer { cancellationGate.endQuery(generation) }
+        defer { refreshStandardConformingStrings(from: conn) }
+
+        let sentAt = Date()
+        let cancelsOutput = cancelsAbandonedOutput(conn)
+        finishAbandonedResults(conn, cancellingOutput: cancelsOutput)
+        if probesBeforeBlock { try probeSavepointsBeforeBlock(opening: query, conn: conn, generation: generation) }
+        let sent: Int32 = try LibPQParameterBuffers.with(parameters) { values, lengths, formats in
+            if let ended = sessionEndedBeforeSending(conn) { throw ended }
+            return query.withCString { queryPtr in
+                PQsendQueryParams(conn, queryPtr, Int32(parameters.count), nil, values, lengths, formats, 0)
+            }
+        }
+        guard sent != 0 else { throw lostConnection(getError(from: conn), on: conn, sent: false) }
+        guard LibPQRowMode.enter(conn) else {
+            _ = cancelAndDrain(conn, suppressCancel: !cancelsOutput)
+            recordTransactionState(of: conn)
+            throw LibPQPluginError(message: "Failed to enter row-by-row mode", sqlState: nil, detail: nil)
+        }
+
+        var state = SinkRead()
+        let maxRows = max(keeping, 0)
+        var failure: LibPQPluginError?
+
+        while let result = PQgetResult(conn) {
+            let status = PQresultStatus(result)
+            if state.firstRowTime == nil { state.firstRowTime = Date().timeIntervalSince(sentAt) }
+            if state.metadata == nil, Self.carriesRowDescription(status) {
+                let metadata = readColumnMetadata(from: result)
+                state.metadata = metadata
+                state.columnSources = PostgreSQLColumnOrigins.sources(of: result)
+                state.geometry = geometryColumns(oids: metadata.columnOids)
+                // Begin with the raw type names geometry-adjusted; unknown oids are resolved only after the drain, so a
+                // type created since connect shows its begin-time name in the store header. Cells stay byte-identical.
+                sink.begin(
+                    columns: metadata.columns,
+                    columnTypeNames: Self.geometryAdjusted(metadata.columnTypeNames, geometry: state.geometry),
+                    columnKinds: nil
+                )
+                state.began = true
+            }
+
+            if LibPQRowMode.carriesRows(status) {
+                let oids = state.metadata?.columnOids ?? []
+                for rowIndex in 0..<PQntuples(result) {
+                    state.rowCount += 1
+                    if state.rowCount <= maxRows {
+                        Self.writeRow(rowIndex, of: result, oids: oids, geometry: state.geometry, into: sink)
+                        _ = sink.endRow()
+                    }
+                }
+                PQclear(result)
+                if cancellationGate.isCancelled(generation) {
+                    _ = finishPendingResults(conn, cancellingOutput: false)
+                    recordTransactionState(of: conn)
+                    throw CancellationError()
+                }
+            } else if status == PGRES_TUPLES_OK {
+                state.commandTag = getCommandTag(from: result)
+                PQclear(result)
+            } else if status == PGRES_COMMAND_OK {
+                state.affectedRows = getAffectedRows(from: result)
+                state.commandTag = getCommandTag(from: result)
+                PQclear(result)
+            } else if let copy = LibPQCopyState.copy(of: result) {
+                PQclear(result)
+                let error = abandonedCopyError(copy, conn: conn, cancellingOutput: cancelsOutput, generation: generation)
+                recordTransactionState(of: conn)
+                throw error
+            } else {
+                failure = getResultError(from: result)
+                PQclear(result)
+                break
+            }
+        }
+
+        _ = finishPendingResults(conn, cancellingOutput: cancelsOutput)
+        recordTransactionState(of: conn)
+        if let failure {
+            if cancellationGate.isCancelled(generation) { throw CancellationError() }
+            throw lostConnection(failure, on: conn, sent: true)
+        }
+        return finishedSinkedRead(state, maxRows: maxRows, conn: conn, into: sink)
+    }
+
+    private func finishedSinkedRead(
+        _ state: SinkRead,
+        maxRows: Int,
+        conn: OpaquePointer,
+        into sink: PluginColumnBatchSink
+    ) -> LibPQSinkedReadOutcome {
+        guard let rawMetadata = state.metadata else {
+            if !state.began { sink.begin(columns: [], columnTypeNames: [], columnKinds: nil) }
+            _ = sink.endBatch()
+            noteCommandTag(state.commandTag, conn: conn)
+            return LibPQSinkedReadOutcome(
+                columns: [],
+                columnTypeNames: [],
+                affectedRows: state.affectedRows,
+                isTruncated: false,
+                firstRowTime: state.firstRowTime,
+                columnSources: []
+            )
+        }
+        _ = sink.endBatch()
+        if state.rowCount > maxRows, maxRows == PluginRowLimits.emergencyMax {
+            Self.logger.warning("Result set truncated at \(maxRows) rows")
+        }
+        // Resolving an unknown oid changes only its type name, never its oid, so the geometry columns are the same set.
+        let metadata = resolvingUnknownTypes(rawMetadata, conn: conn)
+        return LibPQSinkedReadOutcome(
+            columns: metadata.columns,
+            columnTypeNames: Self.geometryAdjusted(metadata.columnTypeNames, geometry: state.geometry),
+            affectedRows: state.rowCount,
+            isTruncated: state.rowCount > maxRows,
+            firstRowTime: state.firstRowTime,
+            columnSources: state.columnSources
+        )
+    }
+
+    // The columns whose oid is a postgis geometry/geography base type, each mapped to the type name to show, as
+    // `PostGISTypes.rendering` reads them. Empty when the session saw no postgis types.
+    private func geometryColumns(oids: [UInt32]) -> [Int: String] {
+        let types = typeNames.postgisTypes
+        guard !types.isEmpty else { return [:] }
+        var map: [Int: String] = [:]
+        for (index, oid) in oids.enumerated() where types[oid] != nil { map[index] = types[oid] }
+        return map
+    }
+
+    // The type names with the geometry columns' entry set to the postgis type name, as `PostGISTypes.rendering` sets it.
+    private static func geometryAdjusted(_ names: [String], geometry: [Int: String]) -> [String] {
+        guard !geometry.isEmpty else { return names }
+        var adjusted = names
+        for (index, name) in geometry where index < adjusted.count { adjusted[index] = name }
+        return adjusted
+    }
+
+    // One row's cells, each written from libpq's buffer: null first, then per `LibPQCellDecoding`, with geometry hex
+    // rewritten to EWKT inline, as `PostGISTypes.rendering` does over materialized rows. A geometry value that does not
+    // read as EWKB keeps its hex.
+    private static func writeRow(
+        _ index: Int32,
+        of result: OpaquePointer,
+        oids: [UInt32],
+        geometry: [Int: String],
+        into sink: PluginColumnBatchSink
+    ) {
+        for column in oids.indices {
+            let col = Int32(column)
+            guard PQgetisnull(result, index, col) != 1, let valuePtr = PQgetvalue(result, index, col) else {
+                sink.appendNull(column: column)
+                continue
+            }
+            let bytes = UnsafeRawBufferPointer(start: valuePtr, count: Int(PQgetlength(result, index, col)))
+            if geometry[column] != nil {
+                let hex = LibPQCellDecoding.text(from: bytes)
+                if let ewkt = EWKTWriter.string(fromHex: hex) {
+                    sink.appendText(column: column, utf8: ewkt)
+                } else {
+                    sink.appendText(column: column, bytes)
+                }
+            } else {
+                LibPQCellDecoding.write(bytes, oid: oids[column], column: column, into: sink)
             }
         }
     }

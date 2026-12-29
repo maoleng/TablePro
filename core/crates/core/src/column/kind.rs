@@ -1,4 +1,5 @@
 use super::{BoolStorage, FloatWidth, IntegerKind, NetworkFamily, TemporalZone, TextLength, TimeRange};
+use crate::value::IntervalText;
 
 /// What a column holds, independent of the engine's spelling for it.
 ///
@@ -42,7 +43,8 @@ pub enum ColumnKind {
         fractional_digits: Option<u8>,
         zone: TemporalZone,
     },
-    Interval,
+    /// With the way the engine writes one.
+    Interval(IntervalText),
     BitString {
         length: Option<u32>,
         varying: bool,
@@ -91,6 +93,33 @@ impl ColumnKind {
             // A set with no members is the empty string.
             Self::Enum { labels, multiple } => *multiple || labels.iter().any(String::is_empty),
             _ => false,
+        }
+    }
+
+    // Servers refuse the letters NULL in these types, coerce them or keep them as text, so typed here they mean NULL.
+    // `input` is what was typed, already known to spell NULL.
+    pub fn reads_null_word(&self, input: &str) -> bool {
+        match self {
+            Self::Bool(_)
+            | Self::Integer(_)
+            | Self::Float(_)
+            | Self::Decimal { .. }
+            | Self::Money { .. }
+            | Self::Uuid
+            | Self::Date
+            | Self::Time { .. }
+            | Self::Timestamp { .. }
+            | Self::Interval(_)
+            | Self::BitString { .. }
+            | Self::Network(_) => true,
+            Self::Enum { labels, .. } => !labels
+                .iter()
+                .any(|label| label == input || label.eq_ignore_ascii_case("null")),
+            // JSON's own `null` is a value, apart from SQL NULL.
+            Self::Json { .. } => input.trim() != "null",
+            Self::Text { .. } | Self::Bytes { .. } | Self::Xml | Self::Other => false,
+            // Not editable here: the parser refuses them whatever was typed.
+            Self::Spatial | Self::Array { .. } | Self::Variant | Self::Composite => false,
         }
     }
 
@@ -201,7 +230,7 @@ mod tests {
             (ColumnKind::Date, false, false, false, false),
             (time, false, false, false, false),
             (stamp, false, false, false, false),
-            (ColumnKind::Interval, false, false, false, false),
+            (ColumnKind::Interval(IntervalText::Iso), false, false, false, false),
             (
                 ColumnKind::BitString {
                     length: Some(8),

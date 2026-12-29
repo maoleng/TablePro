@@ -44,6 +44,7 @@ internal final class SettingsSplitViewController: NSSplitViewController, Setting
         model.onLocationChange = { [weak self] _ in self?.syncChrome() }
         model.onUserPick = { Self.persist($0) }
         sidebar.searchEntries = { titles.searchEntries }
+        sidebar.hiddenRows = { titles.hiddenRows }
         sidebar.onSelectPane = { [weak self] pane in
             self?.endEditing()
             self?.model.select(pane)
@@ -65,7 +66,7 @@ internal final class SettingsSplitViewController: NSSplitViewController, Setting
 
     internal static var persistedPane: SettingsPane {
         let stored = AppStorageEnvironment.shared.defaults.string(forKey: PreferenceKeys.selectedSettingsPane.name)
-        return stored.flatMap(SettingsPane.init(rawValue:)) ?? SettingsNavigation.defaultPane
+        return stored.flatMap(SettingsPane.init(storedValue:)) ?? SettingsNavigation.defaultPane
     }
 
     private static func persist(_ pane: SettingsPane) {
@@ -162,7 +163,8 @@ internal final class SettingsSplitViewController: NSSplitViewController, Setting
         guard isViewLoaded else { return }
         sidebar.reflect(location)
         guard !panesReleased else { return }
-        toolbarController.showFilter(for: location.pane, filter: filter(for: location.pane))
+        // A pane's filter searches its own list, so a page drilled into from it has none.
+        toolbarController.showFilter(for: location.pane, filter: location.isRoot ? filter(for: location.pane) : nil)
         detail.show(location.pane)
     }
 
@@ -190,6 +192,10 @@ internal final class SettingsSplitViewController: NSSplitViewController, Setting
             Self.logger.notice("Settings error not shown, the window is closed: \(title, privacy: .public)")
             return
         }
-        AlertHelper.showErrorSheet(title: title, message: message, window: window)
+        AlertHelper.showError(
+            title: title,
+            message: message,
+            window: window
+        )
     }
 }

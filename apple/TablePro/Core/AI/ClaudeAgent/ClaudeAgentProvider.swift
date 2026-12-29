@@ -28,7 +28,7 @@ final class ClaudeAgentProvider: ChatTransport {
                 do {
                     grant = try await toolBridge.makeGrant(connectionId: options.connectionId, mode: options.chatMode)
                     let prompt = AgentPromptRenderer.renderPrompt(turns: turns, includingSystemPrompt: nil)
-                    let lines = try cli.streamLines(
+                    let lines = try await cli.streamLines(
                         arguments: Self.inferenceArguments(
                             prompt: prompt,
                             model: model,
@@ -72,7 +72,7 @@ final class ClaudeAgentProvider: ChatTransport {
     }
 
     func fetchAvailableModels() async throws -> [AIModelInfo] {
-        ClaudeAgent.curatedModels.map { AIModelInfo(id: $0.id, displayName: $0.displayName) }
+        ClaudeAgent.models
     }
 
     func testConnection() async throws -> Bool {
@@ -118,7 +118,7 @@ final class ClaudeAgentProvider: ChatTransport {
         if let systemPrompt, !systemPrompt.isEmpty {
             arguments += ["--system-prompt", systemPrompt]
         }
-        if !model.isEmpty {
+        if !model.isEmpty, model != ClaudeAgent.defaultAlias {
             arguments += ["--model", model]
         }
         arguments += ["--", prompt]

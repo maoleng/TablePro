@@ -1,0 +1,310 @@
+// What a pass and a conflict's answer leave for Team Library: each team's last pull and the code it met, the edits
+// 0.88 left once their team is pulled, a team this sign-in no longer reaches, and what Keep Mine or Keep Theirs says of
+// this device's copy.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use serde_json::Value;
+use tablepro_records::Kind;
+use tablepro_records::record_id::library_ids_match;
+use tablepro_storage::{TeamLibraryCopy, TeamLibraryItem, TeamLibraryKind};
+
+use super::super::{PassReport, ServiceSync, Session, begin};
+use super::secrets::{connection_of, drop_kept};
+use super::{against_deletion, library_kind, over_removal, team_of};
+use crate::adapters::conflict::settled;
+use crate::api::control::{ConflictChoice, conflict_digest};
+use crate::api::error::SyncError;
+use crate::api::ids::{KindName, RecordKey, ScopeName};
+use crate::api::state::{ConflictRow, Row, RowKey, RowRange, Table};
+
+impl ServiceSync {
+    // A delete left unfinished is finished before anything reads the team scopes; until it is, they stay out. One that
+    // another database left owing the owner's file is finished here for this database too: the file goes once, and
+    // this database's rows of the owner with it.
+    pub(in crate::service) async fn before_team_pass(&self) {
+        if self.team_library.attached.get().is_none() || !self.team_library_off() {
+            return;
+        }
+        if let Err(error) = self.finish_delete().await {
+            tracing::warn!(code = error.code(), "the team library delete waits for the next pass");
+        }
+    }
+
+    // Never fails the pass: what it could not record waits for the next one.
+    pub(in crate::service) async fn after_team_pass(&self, session: &Session, outcome: &Result<PassReport, SyncError>) {
+        if self.team_library.attached.get().is_none() || self.team_library_off() {
+            return;
+        }
+        if let Err(error) = self.record_team_pass(session, outcome).await {
+            tracing::warn!(code = error.code(), "team library state after the pass");
+        }
+    }
+
+    async fn record_team_pass(
+        &self,
+        session: &Session,
+        outcome: &Result<PassReport, SyncError>,
+    ) -> Result<(), SyncError> {
+        let Some(body) = &session.body else {
+            return Ok(());
+        };
+        let teams: Vec<ScopeName> = body
+            .scopes
+            .iter()
+            .filter(|info| team_of(info.scope).is_some())
+            .map(|info| info.scope)
+            .collect();
+        let report = match outcome {
+            Ok(report) => report,
+            Err(error) => {
+                let code = error.code().to_owned();
+                self.set_problems(teams.iter().map(|scope| (*scope, code.clone())).collect());
+                return Ok(());
+            }
+        };
+        let skipped: HashMap<ScopeName, String> = report
+            .skipped
+            .iter()
+            .filter(|(scope, _)| team_of(*scope).is_some())
+            .map(|(scope, code)| (*scope, (*code).to_owned()))
+            .collect();
+        let now = self.clock.now_ms();
+        for scope in teams.iter().filter(|scope| !skipped.contains_key(scope)) {
+            self.update_local(*scope, move |local| local.synced_at_ms = Some(now))
+                .await?;
+            self.drop_uncontested(*scope).await?;
+            // An envelope a policy deleted stays here (0051), and nothing more is sent of it once its connection goes.
+            self.drop_removed_envelopes(*scope).await?;
+            self.apply_imports(session, *scope).await?;
+            self.settle_ownership(*scope).await?;
+        }
+        let pulled: Vec<ScopeName> = teams
+            .iter()
+            .filter(|scope| !skipped.contains_key(scope))
+            .copied()
+            .collect();
+        // Before a team the account lost goes: an item it never took is back in its source first.
+        if let Err(error) = self.settle_arrivals(session, &pulled).await {
+            tracing::warn!(code = error.code(), "a move waits for the next pass");
+        }
+        let mut problems = report.team_problems.clone();
+        problems.extend(skipped);
+        self.set_problems(problems);
+        self.drop_unreached(session, &teams).await
+    }
+
+    // A team the account lost its seat in goes with what this device held of it, once nothing of it is left unsent. Its
+    // scope row goes first, so a rejoin starts from a snapshot and never resumes a cursor past items no longer here.
+    async fn drop_unreached(&self, session: &Session, reached: &[ScopeName]) -> Result<(), SyncError> {
+        for scope in self.known_teams(session).await? {
+            if reached.contains(&scope) || !self.team_diff(scope).await?.is_empty() {
+                continue;
+            }
+            if !self.team_local(scope).await?.imports.is_empty() {
+                continue;
+            }
+            self.forget_scope(scope).await?;
+            self.check_stop()?;
+            self.drop_library_rows(&[scope]).await?;
+            let team = scope.wire();
+            self.store_write(move |store| store.remove_team_blocking(&team)).await?;
+        }
+        Ok(())
+    }
+
+    async fn forget_scope(&self, scope: ScopeName) -> Result<(), SyncError> {
+        let mut txn = begin(&self.state).await?;
+        txn.delete(&RowKey::Scope(scope)).await?;
+        txn.delete(&RowKey::Outbox(scope)).await?;
+        self.check_stop()?;
+        txn.commit().await?;
+        Ok(())
+    }
+
+    // A kept copy waits for the question over its connection, also once a teammate brought that back, or for the publish
+    // about to ask it. After Keep Mine it stays until the team has the connection again, and says which envelope is only
+    // a copy, and so on while that copy waits here. The value both sides last had of a password goes once nothing waits
+    // against the team's.
+    pub(super) async fn drop_uncontested(&self, scope: ScopeName) -> Result<(), SyncError> {
+        let local = self.team_local(scope).await?;
+        if local.kept_envelopes.is_empty() && local.agreed_envelopes.is_empty() && local.left_envelopes.is_empty() {
+            return Ok(());
+        }
+        let mut contested = self.asked_over_removal(scope).await?;
+        contested.extend(self.about_to_ask(scope).await?);
+        let connections = self.team_connections(scope).await?;
+        let waiting: HashSet<String> = self
+            .unsent_envelopes(scope)
+            .await?
+            .into_iter()
+            .map(|envelope| envelope.id)
+            .filter(|id| connection_of(id).is_some_and(|(connection, _)| connections.team_has(connection)))
+            .collect();
+        let here: HashSet<String> = self
+            .team_envelopes(scope)
+            .await?
+            .into_iter()
+            .map(|envelope| envelope.id)
+            .collect();
+        self.update_local(scope, move |local| {
+            local.agreed_envelopes.retain(|agreed| waiting.contains(&agreed.id));
+            local.left_envelopes.retain(|left| here.contains(&left.id));
+            local.kept_envelopes.retain(|copy| {
+                waiting.contains(&copy.id)
+                    || connection_of(&copy.id).is_some_and(|(connection, _)| {
+                        connections.comes_back(connection)
+                            || contested.iter().any(|id| library_ids_match(id, connection))
+                    })
+            });
+        })
+        .await
+    }
+
+    // The connections this device kept over a teammate's deletion, while the choice waits.
+    async fn asked_over_removal(&self, scope: ScopeName) -> Result<Vec<String>, SyncError> {
+        let connection = KindName::of(Kind::LibraryConnection);
+        Ok(begin(&self.state)
+            .await?
+            .scan(&RowRange::ScopeKind(Table::Conflicts, scope, connection))
+            .await?
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Conflict(row) if over_removal(&row) => Some(row.key.record_id),
+                _ => None,
+            })
+            .collect())
+    }
+
+    // The items this device keeps against the team's deletion, as it would send each.
+    pub(super) async fn asked_about(&self, scope: ScopeName) -> Result<Vec<TeamLibraryItem>, SyncError> {
+        Ok(begin(&self.state)
+            .await?
+            .scan(&RowRange::Scope(Table::Conflicts, scope))
+            .await?
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Conflict(ConflictRow {
+                    key,
+                    mine: Some(fields),
+                    theirs: None,
+                    ..
+                }) => Some(TeamLibraryItem {
+                    kind: key.kind.known().and_then(library_kind)?,
+                    id: key.record_id,
+                    fields,
+                }),
+                _ => None,
+            })
+            .collect())
+    }
+
+    // The device's side of a team library conflict, read before the answer removes it. None for any other record.
+    pub(in crate::service) async fn team_conflict_side(
+        &self,
+        key: &RecordKey,
+    ) -> Result<Option<Option<Value>>, SyncError> {
+        if self.team_library.attached.get().is_none() || key.kind.known().and_then(library_kind).is_none() {
+            return Ok(None);
+        }
+        Ok(
+            match begin(&self.state).await?.get(&RowKey::Conflict(key.clone())).await? {
+                Some(Row::Conflict(row)) => Some(row.mine),
+                _ => None,
+            },
+        )
+    }
+
+    // Keep Theirs leaves the team without what this device moved there, so the move ends before the choice lands and the
+    // source stays.
+    async fn turn_down_arrival(&self, scope: ScopeName, kind: TeamLibraryKind, id: &str) -> Result<(), SyncError> {
+        let (team, id) = (scope.wire(), id.to_owned());
+        self.update_local(scope, move |local| {
+            local
+                .arrivals
+                .retain(|arrival| arrival.to.as_deref() != Some(&team) || !arrival.names(kind, &id));
+        })
+        .await
+    }
+
+    // A choice over a connection settles its envelopes before the conflict goes, under the same session lock, so a
+    // failure leaves the conflict open, still holding this device's envelopes back, and the choice can be made again.
+    pub(in crate::service) async fn team_choosing(
+        &self,
+        key: &RecordKey,
+        seen: [u8; 32],
+        keep: ConflictChoice,
+        read: Option<&Arc<tablepro_account::PolicyRead>>,
+    ) -> Result<(), SyncError> {
+        let kind = key.kind.known().and_then(library_kind);
+        if kind != Some(TeamLibraryKind::Connection) && keep == ConflictChoice::KeepMine {
+            return Ok(());
+        }
+        let Some(Row::Conflict(row)) = begin(&self.state).await?.get(&RowKey::Conflict(key.clone())).await? else {
+            return Err(SyncError::Unknown { what: "conflict" });
+        };
+        if conflict_digest(row.base.as_ref(), row.mine.as_ref(), row.theirs.as_ref()) != seen {
+            return Err(SyncError::Changed { what: "conflict" });
+        }
+        if let Some(kind) = kind.filter(|kind| *kind != TeamLibraryKind::Connection) {
+            return self.turn_down_arrival(key.scope, kind, &key.record_id).await;
+        }
+        let kept = settled(&row, keep);
+        if let (ConflictChoice::KeepMine, Some(kept)) = (keep, &kept) {
+            if against_deletion(&row) {
+                self.restore_kept(key.scope, &key.record_id, kept, read).await?;
+            } else if over_removal(&row) {
+                self.replace_copies(key.scope, &key.record_id, kept, read).await?;
+            }
+        }
+        let turned_down = match keep {
+            ConflictChoice::KeepMine => ConflictChoice::KeepTheirs,
+            ConflictChoice::KeepTheirs => ConflictChoice::KeepMine,
+        };
+        let turned_down = settled(&row, turned_down);
+        let sides = (kept.as_ref(), turned_down.as_ref());
+        self.settle_envelopes(key.scope, &key.record_id, sides, keep, read)
+            .await
+    }
+
+    // Keep Theirs turns this device's copy down, so a later publish leaves the team's alone until the copy here changes,
+    // and a deletion the team kept is no longer this device's to make. Keep Mine undoes an earlier Keep Theirs.
+    pub(in crate::service) async fn team_resolved(
+        &self,
+        key: &RecordKey,
+        keep: ConflictChoice,
+        mine: Option<Value>,
+        read: Option<&Arc<tablepro_account::PolicyRead>>,
+    ) -> Result<(), SyncError> {
+        let Some(kind) = key.kind.known().and_then(library_kind) else {
+            return Ok(());
+        };
+        if keep == ConflictChoice::KeepMine {
+            self.team_commit_check()?;
+        }
+        let id = key.record_id.clone();
+        self.update_local_holding(key.scope, read, move |local| {
+            let named = |held_kind, held_id: &str| held_kind == kind && library_ids_match(held_id, &id);
+            if kind == TeamLibraryKind::Connection && keep == ConflictChoice::KeepTheirs {
+                drop_kept(&mut local.kept_envelopes, |connection| {
+                    !library_ids_match(connection, &id)
+                });
+            }
+            local.declined.retain(|copy| !named(copy.kind, &copy.id));
+            if keep == ConflictChoice::KeepMine {
+                return;
+            }
+            local.claims.retain(|claim| !named(claim.kind, &claim.id));
+            match mine {
+                Some(fields) => local.declined.push(TeamLibraryCopy {
+                    kind,
+                    id: id.clone(),
+                    fields,
+                }),
+                None => local.published.retain(|held| !named(held.kind, &held.id)),
+            }
+        })
+        .await
+    }
+}

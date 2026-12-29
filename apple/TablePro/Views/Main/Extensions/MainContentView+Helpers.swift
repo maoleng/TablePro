@@ -5,6 +5,7 @@
 
 import SwiftUI
 import TableProPluginKit
+import TableProUIModels
 
 extension MainContentView {
     // MARK: - Helper Methods
@@ -14,12 +15,14 @@ extension MainContentView {
         let tabId: UUID
         let table: TableTabIdentity?
         let hasRows: Bool
+        let showsStructure: Bool
         let isInspectorOnScreen: Bool
 
         init(tab: QueryTab, table: TableTabIdentity?, isInspectorOnScreen: Bool) {
             tabId = tab.id
             self.table = table
             hasRows = tab.execution.lastExecutedAt != nil
+            showsStructure = tab.display.resultsViewMode == .structure
             self.isInspectorOnScreen = isInspectorOnScreen
         }
     }
@@ -65,14 +68,21 @@ extension MainContentView {
     }
 
     func updateInspectorContext() {
+        let objectSource = currentTab.flatMap { coordinator.objectInspectorSource(for: $0) }
+        coordinator.routeCommentFocus(to: objectSource)
         trailingPaneState.inspector.context = RowInspectorContext(
             subject: inspectorSubject,
             hasRow: hasInspectableRow,
             isEditable: isSidebarEditable,
             isRowDeleted: isSelectedRowDeleted,
             tableMetadata: tableMetadataForCurrentTab,
+            tableInfoFailure: tableInfoFailureForCurrentTab,
             jsonRow: jsonRowSnapshotForSidebar,
-            structure: structureInspectorSource
+            structure: structureInspectorSource,
+            queryPlan: coordinator.activeQueryPlanSource,
+            object: objectSource,
+            chart: coordinator.activeChartInspectorSource,
+            liveMessage: coordinator.activeLiveMessageSource
         )
         updateAssistantContext()
     }
@@ -93,6 +103,10 @@ extension MainContentView {
         currentTab.flatMap { coordinator.currentTableMetadata(for: $0) }
     }
 
+    var tableInfoFailureForCurrentTab: ErrorPresentation? {
+        currentTab.flatMap { coordinator.currentTableMetadataFailure(for: $0) }
+    }
+
     private func cachedQueryResultsSummary() -> String? {
         guard let tab = currentTab else { return nil }
         if let cache = queryResultsSummaryCache,
@@ -108,23 +122,28 @@ extension MainContentView {
     private func buildQueryResultsSummary() -> String? {
         guard let tab = currentTab else { return nil }
         let tableRows = coordinator.tabSessionRegistry.tableRows(for: tab.id)
-        guard !tableRows.columns.isEmpty, !tableRows.rows.isEmpty else { return nil }
+        guard !tableRows.columns.isEmpty, !tableRows.isEmpty else { return nil }
         // The summary goes to the provider, so it is masked as an external caller's result is.
         let overlay = coordinator.externalOverlay(forTab: tab.id)
 
         let columns = tableRows.columns
-        let rows = tableRows.rows
         let maxRows = 10
-        let displayRows = Array(rows.prefix(maxRows))
+        let rowCount = tableRows.count
+        let displayCount = min(maxRows, rowCount)
 
         var lines: [String] = []
         lines.append(columns.joined(separator: " | "))
 
-        for row in displayRows {
+        for position in 0..<displayCount {
+            guard let row = tableRows.materializedRow(at: position) else { continue }
             let values = columns.indices.map { i -> String in
                 guard i < row.values.count else { return "NULL" }
                 if let byteCount = tableRows.unloadedByteCount(row.id, column: i) {
-                    return DataGridCellContent.unloadedSpokenText(byteCount: byteCount)
+                    // A cut text's first characters say more than its size, unless the summary masks the column.
+                    guard !overlay.isMasked(i), let head = tableRows.unloadedHead(row.id, column: i) else {
+                        return DataGridCellContent.unloadedSpokenText(byteCount: byteCount)
+                    }
+                    return String(head.prefix(200)) + "…"
                 }
                 let raw: String
                 switch overlay.value(row.values[i], column: i) {
@@ -141,8 +160,8 @@ extension MainContentView {
             lines.append(values.joined(separator: " | "))
         }
 
-        if rows.count > maxRows {
-            lines.append(String(format: String(localized: "(showing %d of %d rows)"), maxRows, rows.count))
+        if rowCount > maxRows {
+            lines.append(String.localizedStringWithFormat(String(localized: "(showing %d of %d rows)"), maxRows, rowCount))
         }
 
         return lines.joined(separator: "\n")

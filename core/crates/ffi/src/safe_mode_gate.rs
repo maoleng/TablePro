@@ -1,6 +1,6 @@
-use tablepro_core::sql_syntax::script::{LexicalSettings, ScriptPlan, ScriptTokenKind};
-use tablepro_core::sql_syntax::{SqlGrammar, StatementAccess, statement_access};
-use tablepro_core::{SafeModeLevel, WriteGate};
+use tablepro_core::SafeModeLevel;
+use tablepro_core::plan::{self, ExplainVariant};
+use tablepro_core::sql_syntax::SqlGrammar;
 
 // What Safe Mode lets an editor run do before it is sent. The editor sends its text whole, so one refused statement
 // keeps the whole run back.
@@ -13,76 +13,82 @@ pub struct RunGate {
     pub destructive: bool,
 }
 
-// Each batch is judged on its own, as the Linux app judges the batches it sends.
-pub(crate) fn gate(sql: &str, grammar: SqlGrammar, level: SafeModeLevel) -> RunGate {
-    let mut gate = RunGate::default();
-    let plan = ScriptPlan::build(sql, grammar, LexicalSettings::default_for(grammar));
-    let mut strictest = StatementAccess::Read;
-    for batch in plan.batches() {
-        let Some(text) = sql.get(batch.range.clone()) else {
-            continue;
-        };
-        // A Redis command's range is exact, and a blank Rust trims can be part of its last argument.
-        let text = if grammar.is_sql() { text.trim() } else { text };
-        if text.is_empty() {
-            continue;
-        }
-        let access = statement_access(text, grammar);
-        strictest = strictest.max(access);
-        match level.gate(access) {
-            WriteGate::Run => {}
-            WriteGate::Refuse => gate.refused = true,
-            WriteGate::Confirm => {
-                gate.destructive |= access == StatementAccess::Destructive;
-                // `GO 100` runs the batch a hundred times, which the question has to show.
-                gate.confirm.push(match batch.repeat.get() {
-                    1 => text.to_owned(),
-                    times => format!("{text}\nGO {times}"),
-                });
-            }
+impl From<plan::RunGate> for RunGate {
+    fn from(gate: plan::RunGate) -> Self {
+        Self {
+            refused: gate.refused,
+            confirm: gate.confirm,
+            destructive: gate.destructive,
         }
     }
-    if sent_in_batches(sql, grammar, &plan) {
-        return gate;
-    }
-    // The driver splits the text it gets with the session's own settings, so a reading of the whole that is stricter
-    // than every batch decides, and the question shows the text as it is sent.
-    let whole = statement_access(sql, grammar);
-    if whole > strictest {
-        match level.gate(whole) {
-            WriteGate::Run => {}
-            WriteGate::Refuse => gate.refused = true,
-            WriteGate::Confirm => {
-                gate.destructive |= whole == StatementAccess::Destructive;
-                gate.confirm = vec![sql.trim().to_owned()];
-            }
-        }
-    }
-    gate
 }
 
-// The MySQL driver sends a script with a DELIMITER line and nothing left open as these batches, one at a time, so
-// no server reads the text whole, DELIMITER lines and all.
-fn sent_in_batches(sql: &str, grammar: SqlGrammar, plan: &ScriptPlan) -> bool {
-    grammar == SqlGrammar::MySql
-        && plan.diagnostics().is_empty()
-        && plan
-            .tokens(0..sql.len())
-            .any(|token| token.kind == ScriptTokenKind::Directive)
+// Each batch is judged on its own, as the Linux app judges the batches it sends.
+pub(crate) fn gate(sql: &str, grammar: SqlGrammar, level: SafeModeLevel) -> RunGate {
+    plan::gate_sql(sql, grammar, level).into()
+}
+
+// A prefix variant is judged as the text it sends, a driver variant that runs the statement as the statement, and one
+// that only plans it reads, unless the server runs part of it while planning. An unknown variant is the statement.
+pub(crate) fn gate_explain(
+    statement: &str,
+    variant: Option<&ExplainVariant>,
+    grammar: SqlGrammar,
+    level: SafeModeLevel,
+) -> RunGate {
+    plan::gate_explain(statement, variant, grammar, level).into()
 }
 
 #[cfg(test)]
 mod tests {
+    use tablepro_core::plan::ExplainPlanFormat;
+
     use super::*;
+
+    #[test]
+    fn an_explain_is_judged_by_what_it_runs() {
+        let format = ExplainPlanFormat::PLAIN_TEXT;
+        let explain = ExplainVariant::prefix("e", "EXPLAIN", "EXPLAIN", format);
+        let analyze = ExplainVariant::prefix("a", "EXPLAIN ANALYZE", "EXPLAIN ANALYZE", format);
+        let estimated = ExplainVariant::driver("p", "Estimated", format, false);
+        let actual = ExplainVariant::driver("r", "Actual", format, true);
+        let delete = "DELETE FROM t WHERE id = 1";
+        let asks = |variant: Option<&ExplainVariant>, statement: &str, grammar| {
+            !gate_explain(statement, variant, grammar, SafeModeLevel::Alert)
+                .confirm
+                .is_empty()
+        };
+
+        assert!(!asks(Some(&explain), delete, SqlGrammar::PostgreSql));
+        assert!(asks(Some(&analyze), delete, SqlGrammar::PostgreSql));
+        assert!(!asks(Some(&estimated), delete, SqlGrammar::MsSql));
+        assert!(asks(
+            Some(&estimated),
+            "SET IMPLICIT_TRANSACTIONS ON",
+            SqlGrammar::MsSql
+        ));
+        assert!(asks(
+            Some(&estimated),
+            "SELECT 1\nSET IMPLICIT_TRANSACTIONS ON",
+            SqlGrammar::MsSql
+        ));
+        assert!(!asks(Some(&estimated), "UPDATE t SET a = 1", SqlGrammar::MsSql));
+        assert!(asks(Some(&actual), delete, SqlGrammar::MsSql));
+        assert!(asks(None, delete, SqlGrammar::MsSql));
+        assert!(
+            gate_explain(delete, Some(&analyze), SqlGrammar::PostgreSql, SafeModeLevel::ReadOnly).refused,
+            "read only refuses a plan that runs a write"
+        );
+    }
 
     #[test]
     fn confirm_writes_asks_about_an_update_and_runs_a_select_at_once() {
         let update = gate(
             "UPDATE t SET a = 1 WHERE id = 2",
             SqlGrammar::PostgreSql,
-            SafeModeLevel::ConfirmWrites,
+            SafeModeLevel::Alert,
         );
-        let select = gate("SELECT * FROM t", SqlGrammar::PostgreSql, SafeModeLevel::ConfirmWrites);
+        let select = gate("SELECT * FROM t", SqlGrammar::PostgreSql, SafeModeLevel::Alert);
 
         assert_eq!(update.confirm, ["UPDATE t SET a = 1 WHERE id = 2"]);
         assert!(!update.destructive);
@@ -95,7 +101,7 @@ mod tests {
         let run = gate(
             "SELECT 1; INSERT INTO t VALUES (1); SELECT 2; DELETE FROM t",
             SqlGrammar::MySql,
-            SafeModeLevel::ConfirmWrites,
+            SafeModeLevel::Alert,
         );
 
         assert_eq!(run.confirm.len(), 2);
@@ -106,8 +112,8 @@ mod tests {
 
     #[test]
     fn off_asks_only_before_a_destructive_statement() {
-        let write = gate("INSERT INTO t VALUES (1)", SqlGrammar::Sqlite, SafeModeLevel::Off);
-        let drop = gate("DROP TABLE t", SqlGrammar::Sqlite, SafeModeLevel::Off);
+        let write = gate("INSERT INTO t VALUES (1)", SqlGrammar::Sqlite, SafeModeLevel::Silent);
+        let drop = gate("DROP TABLE t", SqlGrammar::Sqlite, SafeModeLevel::Silent);
 
         assert_eq!(write, RunGate::default());
         assert_eq!(drop.confirm, ["DROP TABLE t"]);
@@ -116,7 +122,7 @@ mod tests {
 
     #[test]
     fn a_byte_order_mark_does_not_hide_a_sqlite_statement_from_the_question() {
-        let drop = gate("\u{feff}DROP TABLE t", SqlGrammar::Sqlite, SafeModeLevel::Off);
+        let drop = gate("\u{feff}DROP TABLE t", SqlGrammar::Sqlite, SafeModeLevel::Silent);
 
         assert_eq!(drop.confirm.len(), 1);
         assert!(drop.destructive);
@@ -127,7 +133,7 @@ mod tests {
         let run = gate(
             "UPDATE accounts SET balance = balance - 10 WHERE id = 1\nGO 100",
             SqlGrammar::MsSql,
-            SafeModeLevel::ConfirmWrites,
+            SafeModeLevel::Alert,
         );
 
         assert_eq!(
@@ -180,7 +186,7 @@ mod tests {
         // MySQL 8.0 skips the second comment past its nested `/* */` and runs the DROP after it.
         let script = "/*!40103 SET TIME_ZONE='+00:00' */;\nSELECT 1 /*!99999 /* */ ' */ ; DROP TABLE orders; -- '";
 
-        let off = gate(script, SqlGrammar::MySql, SafeModeLevel::Off);
+        let off = gate(script, SqlGrammar::MySql, SafeModeLevel::Silent);
         let read_only = gate(script, SqlGrammar::MySql, SafeModeLevel::ReadOnly);
 
         assert_eq!(off.confirm, ["SELECT 1 /*!99999 /* */ ' */ ; DROP TABLE orders; -- '"]);
@@ -193,18 +199,22 @@ mod tests {
         // A PostgreSQL session can turn backslash escapes on, and then the first string runs on and DROP is code.
         let sql = "SELECT 'x\\'; SELECT '; DROP TABLE t; --'";
 
-        let run = gate(sql, SqlGrammar::PostgreSql, SafeModeLevel::ConfirmWrites);
+        let run = gate(sql, SqlGrammar::PostgreSql, SafeModeLevel::Alert);
 
         assert_eq!(run.confirm, [sql]);
         assert!(run.destructive);
     }
 
     #[test]
-    fn a_mysql_read_script_with_delimiter_lines_runs_at_every_level() {
+    fn a_mysql_read_script_with_delimiter_lines_runs_at_every_level_that_lets_reads_through() {
         let script = "DELIMITER //\nSELECT 1//\nDELIMITER ;\nSELECT 2;";
 
         for level in SafeModeLevel::ALL {
-            assert_eq!(gate(script, SqlGrammar::MySql, level), RunGate::default(), "{level:?}");
+            let run = gate(script, SqlGrammar::MySql, level);
+            match level.confirms_reads() {
+                true => assert!(!run.confirm.is_empty() && !run.refused, "{level:?}"),
+                false => assert_eq!(run, RunGate::default(), "{level:?}"),
+            }
         }
     }
 }

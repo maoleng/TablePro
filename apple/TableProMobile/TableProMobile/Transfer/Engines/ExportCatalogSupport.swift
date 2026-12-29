@@ -28,12 +28,13 @@ nonisolated struct ExportCatalogScript: Sendable {
 // A list read once per container and matched back by name, as the Mac's `ExportObjectCache` keeps it: a driver
 // addresses a routine or trigger through the info object it handed out.
 nonisolated final class ExportCatalogListCache<Value: Sendable>: Sendable {
-    private let lists = OSAllocatedUnfairLock<[String: [Value]]>(initialState: [:])
+    private let lists = OSAllocatedUnfairLock<[[UInt8]: [Value]]>(initialState: [:])
 
     func values(for container: String, load: () async throws -> [Value]) async throws -> [Value] {
-        if let cached = lists.withLock({ $0[container] }) { return cached }
+        let key = PluginExportSpelling.key(container)
+        if let cached = lists.withLock({ $0[key] }) { return cached }
         let loaded = try await load()
-        lists.withLock { $0[container] = loaded }
+        lists.withLock { $0[key] = loaded }
         return loaded
     }
 }
@@ -98,8 +99,8 @@ nonisolated enum ExportCatalogItems {
     static func routine(matching object: PluginExportTable, in routines: [PluginRoutineInfo]) throws -> PluginRoutineInfo {
         let kind = PluginRoutineKind(rawValue: object.tableType.lowercased())
         guard let routine = routines.first(where: { candidate in
-            candidate.name == object.name
-                && (candidate.argumentSignature ?? "") == (object.identity ?? "")
+            CatalogName.same(candidate.name, object.name)
+                && CatalogName.same(candidate.argumentSignature ?? "", object.identity ?? "")
                 && (kind == nil || candidate.kind == kind)
         }) else {
             throw PluginObjectSourceError.unsupported(object.name)
@@ -108,10 +109,23 @@ nonisolated enum ExportCatalogItems {
     }
 
     static func trigger(matching object: PluginExportTable, in triggers: [PluginTriggerInfo]) throws -> PluginTriggerInfo {
-        guard let trigger = triggers.first(where: { $0.name == object.name && $0.table == object.parentTable }) else {
+        guard let trigger = triggers.first(where: {
+            CatalogName.same($0.name, object.name) && CatalogName.same($0.table, object.parentTable)
+        }) else {
             throw PluginObjectSourceError.unsupported(object.name)
         }
         return trigger
+    }
+
+    static func listed<Value>(
+        _ object: PluginExportTable,
+        in values: [Value],
+        name: KeyPath<Value, String>
+    ) throws -> Value {
+        guard let value = values.first(where: { CatalogName.same($0[keyPath: name], object.name) }) else {
+            throw PluginObjectSourceError.unsupported(object.name)
+        }
+        return value
     }
 
     // The engine renders its own GRANT text: only it knows how it spells a grantee and a privilege target.

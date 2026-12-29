@@ -2,9 +2,8 @@
 //  FilterRowViewTests.swift
 //  TableProTests
 //
-//  A row's first popup picks a column or the raw condition, and both modes show one text. The raw
-//  field and the value field are different AppKit fields, so the text has to survive the switch in
-//  the model the new field is seeded from.
+//  A data file row's first popup picks a column or Any Column, and both show one text: the switch
+//  rebuilds the row's controls, so the text has to survive in the model the new field is seeded from.
 //
 
 import AppKit
@@ -38,8 +37,9 @@ private final class FilterRowHost {
         hosting.rootView = AnyView(
             FilterRowView(
                 filter: binding,
-                columns: ["id", "name", "email"],
+                columnMenu: FilterColumnMenu.build(columns: ["id", "name", "email"], fieldPaths: [], order: .table),
                 completions: [],
+                offersAnyColumn: true,
                 onAdd: {},
                 onDuplicate: {},
                 onRemove: {},
@@ -78,30 +78,48 @@ private final class FilterRowHost {
 
 @MainActor
 struct FilterRowViewTests {
-    @Test("Text typed as Raw SQL is in the value field after picking a column")
-    func rawTextFollowsTheSwitchToAColumn() throws {
-        let host = FilterRowHost(TableFilter.rawCondition(""))
+    @Test("A menu that lists the rows names each one by its condition, on one short line")
+    func menuTitles() {
+        let anyColumn = String(localized: "Any Column")
+        let and = String(localized: "and")
+        #expect(FilterRowView.menuTitle(for: TableFilter(columnName: "status", value: "paid"))
+            == "status \(FilterOperator.equal.displayName) paid")
+        #expect(FilterRowView.menuTitle(for: TableFilter(columnName: "email", filterOperator: .isNull, value: "left over"))
+            == "email \(FilterOperator.isNull.displayName)")
+        #expect(FilterRowView.menuTitle(for: TableFilter(columnName: "id", filterOperator: .between, value: "1", secondValue: "5"))
+            == "id \(FilterOperator.between.displayName) 1 \(and) 5")
+        #expect(FilterRowView.menuTitle(for: TableFilter.anyColumnSearch("two\nlines"))
+            == "\(anyColumn) \(FilterOperator.contains.displayName) two lines")
+        #expect(FilterRowView.menuTitle(for: TableFilter(columnName: "note", value: String(repeating: "a", count: 60)))
+            == "note \(FilterOperator.equal.displayName) \(String(repeating: "a", count: 40))\u{2026}")
+    }
+
+    @Test("Text typed under Any Column is in the value field after picking a column")
+    func searchTextFollowsTheSwitchToAColumn() throws {
+        let host = FilterRowHost(TableFilter.anyColumnSearch(""))
         defer { host.window.orderOut(nil) }
 
-        try host.type("id = 1")
-        #expect(host.filter.value == "id = 1")
+        try host.type("paris")
+        #expect(host.filter.value == "paris")
 
         host.filter = host.filter.selectingColumn("name")
         host.render()
 
-        #expect(host.valueField?.stringValue == "id = 1")
+        #expect(!host.filter.matchesAnyColumn)
+        #expect(host.valueField?.stringValue == "paris")
     }
 
-    @Test("A value typed under a column is in the Raw SQL field after picking Raw SQL")
-    func valueFollowsTheSwitchToRawSQL() throws {
-        let host = FilterRowHost(TableFilter(columnName: "email", filterOperator: .contains))
+    @Test("A value typed under a column is searched over every column after picking Any Column")
+    func valueFollowsTheSwitchToAnyColumn() throws {
+        let host = FilterRowHost(TableFilter(columnName: "email", filterOperator: .startsWith))
         defer { host.window.orderOut(nil) }
 
         try host.type("gmail")
-        host.filter = host.filter.selectingRawCondition()
+        host.filter = host.filter.selectingAnyColumn()
         host.render()
 
-        #expect(host.filter.isRawSQL)
+        #expect(host.filter.matchesAnyColumn)
+        #expect(host.filter.filterOperator == .contains)
         #expect(host.valueField?.stringValue == "gmail")
     }
 }

@@ -1,3 +1,6 @@
+using TablePro.DataGrid.Model;
+using TablePro.Interop;
+
 namespace TablePro.App.Model.Tests;
 
 public sealed class StoreTests : IDisposable
@@ -7,6 +10,44 @@ public sealed class StoreTests : IDisposable
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
     private string File(string name) => Path.Combine(_directory, name);
+
+    [Fact]
+    public void TheActiveProjectIsKeptAndAFileWithoutOneShowsAllConnections()
+    {
+        var path = File("settings.json");
+        Assert.Null(new SettingsStore(path).Load().ActiveProjectId);
+        var project = Guid.NewGuid();
+
+        var store = new SettingsStore(path);
+        store.Save(new AppSettings { ActiveProjectId = project });
+
+        Assert.Equal(project, store.Load().ActiveProjectId);
+        Assert.Contains("\"activeProjectId\"", System.IO.File.ReadAllText(path), StringComparison.Ordinal);
+        store.Save(store.Load() with { ActiveProjectId = null });
+        Assert.Null(store.Load().ActiveProjectId);
+    }
+
+    [Fact]
+    public void ShortcutOverridesRoundTripAsAMapAndDropBadEntries()
+    {
+        var path = File("settings.json");
+        var store = new SettingsStore(path);
+        store.Save(new AppSettings
+        {
+            ShortcutOverrides = new ShortcutOverrideMap
+            {
+                ["newTab"] = "ctrl+shift+j",
+                ["refresh"] = string.Empty,
+                ["addRow"] = "ctrl+alt+x",
+            },
+        });
+
+        Assert.Contains("\"shortcutOverrides\"", System.IO.File.ReadAllText(path), StringComparison.Ordinal);
+        var loaded = store.Load().ShortcutOverrides;
+        Assert.Equal("ctrl+shift+j", loaded["newTab"]);
+        Assert.Equal(string.Empty, loaded["refresh"]);
+        Assert.False(loaded.ContainsKey("addRow"));
+    }
 
     [Fact]
     public void SettingsComeBackAsSaved()
@@ -51,6 +92,29 @@ public sealed class StoreTests : IDisposable
     }
 
     [Fact]
+    public void TheSetupGuideStartsUnseenOnTableProKeysAndBothComeBackAsSaved()
+    {
+        var path = File("settings.json");
+        System.IO.File.WriteAllText(path, """{ "theme": "Dark" }""");
+        var before = new SettingsStore(path).Load();
+        Assert.False(before.SetupGuideSeen);
+        Assert.Null(before.ShortcutPreset);
+
+        var store = new SettingsStore(path);
+        store.Save(new AppSettings { SetupGuideSeen = true, ShortcutPreset = " dbeaver " });
+        var after = store.Load();
+
+        Assert.True(after.SetupGuideSeen);
+        Assert.Equal("dbeaver", after.ShortcutPreset);
+        var json = System.IO.File.ReadAllText(path);
+        Assert.Contains("\"setupGuideSeen\": true", json, StringComparison.Ordinal);
+        Assert.Contains("\"shortcutPreset\": \"dbeaver\"", json, StringComparison.Ordinal);
+
+        System.IO.File.WriteAllText(path, """{ "shortcutPreset": "   " }""");
+        Assert.Null(new SettingsStore(path).Load().ShortcutPreset);
+    }
+
+    [Fact]
     public void AMissingOrBrokenSettingsFileGivesTheDefaults()
     {
         var path = File("settings.json");
@@ -89,6 +153,19 @@ public sealed class StoreTests : IDisposable
         Assert.Equal(36, settings.EditorFontSize);
         Assert.Equal(0, settings.QueryTimeoutSeconds);
         Assert.Equal(10, settings.PageSize);
+    }
+
+    [Fact]
+    public void ARowLimitPastAMillionIsKeptUpToTheCoresLargest()
+    {
+        var path = File("settings.json");
+        System.IO.File.WriteAllText(path, """{ "rowLimit": 5000000 }""");
+        var kept = new SettingsStore(path).Load();
+        System.IO.File.WriteAllText(path, """{ "rowLimit": 2147483647 }""");
+        var largest = new SettingsStore(path).Load();
+
+        Assert.Equal(5_000_000, kept.RowLimit);
+        Assert.Equal(AppSettings.MaxRowLimit, largest.RowLimit);
     }
 
     [Fact]
@@ -132,6 +209,72 @@ public sealed class StoreTests : IDisposable
         Assert.False(older.GridWrapText);
         Assert.True(store.Load().GridWrapText);
         Assert.False(store.Load().WordWrap);
+    }
+
+    [Fact]
+    public void TheGridsRowHeightDateFormatAndStripesStartAsMacOSStartsThemAndComeBackAsSaved()
+    {
+        var path = File("settings.json");
+        var store = new SettingsStore(path);
+        var fresh = new AppSettings();
+
+        store.Save(fresh with
+        {
+            GridRowHeight = GridRowHeight.Spacious,
+            GridDateFormat = GridDateFormat.EuShort,
+            GridAlternateRows = false,
+        });
+        var saved = store.Load();
+        var written = System.IO.File.ReadAllText(path);
+        System.IO.File.WriteAllText(path, """{ "gridRowHeight": 9, "gridDateFormat": 42 }""");
+        var unknown = store.Load();
+
+        Assert.Equal(
+            (GridRowHeight.Normal, GridDateFormat.Iso, true),
+            (fresh.GridRowHeight, fresh.GridDateFormat, fresh.GridAlternateRows));
+        Assert.Equal(
+            (GridRowHeight.Spacious, GridDateFormat.EuShort, false),
+            (saved.GridRowHeight, saved.GridDateFormat, saved.GridAlternateRows));
+        Assert.Contains("\"gridRowHeight\": \"Spacious\"", written, StringComparison.Ordinal);
+        Assert.Contains("\"gridDateFormat\": \"EuShort\"", written, StringComparison.Ordinal);
+        Assert.Equal(
+            (GridRowHeight.Normal, GridDateFormat.Iso, true),
+            (unknown.GridRowHeight, unknown.GridDateFormat, unknown.GridAlternateRows));
+    }
+
+    [Fact]
+    public void CsvExportOptionsStartAsTheCoresDefaultsAndComeBackAsSaved()
+    {
+        var path = File("settings.json");
+        var store = new SettingsStore(path);
+        var fresh = new AppSettings();
+        var saved = new AppSettings
+        {
+            CsvNullToEmpty = false,
+            CsvLineBreakToSpace = true,
+            CsvHeaderRow = false,
+            CsvSanitizeFormulas = true,
+            CsvDelimiter = CsvExportDelimiter.Pipe,
+            CsvQuote = CsvExportQuote.Always,
+            CsvLineBreak = CsvExportLineBreak.CrLf,
+            CsvDecimal = CsvExportDecimal.Comma,
+        };
+
+        store.Save(saved);
+        var loaded = store.Load();
+        var json = System.IO.File.ReadAllText(path);
+        var unknown = new AppSettings
+        {
+            CsvDelimiter = (CsvExportDelimiter)9,
+            CsvQuote = (CsvExportQuote)9,
+            CsvLineBreak = (CsvExportLineBreak)9,
+            CsvDecimal = (CsvExportDecimal)9,
+        }.Normalized();
+
+        Assert.Equal(CsvExportOptions.Default, fresh.CsvExport());
+        Assert.Equal(saved.CsvExport(), loaded.CsvExport());
+        Assert.Contains("\"csvDelimiter\": \"Pipe\"", json, StringComparison.Ordinal);
+        Assert.Equal(CsvExportOptions.Default, unknown.CsvExport());
     }
 
     [Fact]

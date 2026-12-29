@@ -16,10 +16,13 @@ extension MainContentCommandActions {
         for item in work { item.cancel() }
     }
 
-    // A cell still in its field editor is not in the change manager yet, so it lands before the window is read.
     func holdsWorkOnWindowClose() -> Bool {
-        coordinator?.commitActiveGridEdit()
-        return hasUnsavedWorkInWindow || !workInWindow.isEmpty
+        commitsEditsThenHasUnsavedWorkInWindow() || !workInWindow.isEmpty
+    }
+
+    // Every connection in the window, since closing it closes them all.
+    func commitsEditsThenHasUnsavedWorkInWindow() -> Bool {
+        MainContentCoordinator.commitsEditsThenHasUnsavedWork(in: coordinatorsInWindow)
     }
 
     // Every hosted connection, also one with no coordinator yet: an agent reply runs without one.
@@ -42,7 +45,7 @@ extension MainContentCommandActions {
         guard let coordinator else { return }
         // An open cell editor or the editor's pending text is unsaved work too, so it lands before the tab is read.
         if coordinator.tabManager.selectedTabId == id {
-            coordinator.commitActiveGridEdit()
+            coordinator.commitStageableEdit()
         }
         guard let tab = coordinator.tabManager.tabs.first(where: { $0.id == id }) else { return }
         let work = runningWork(.tabs([id]))
@@ -127,6 +130,9 @@ extension MainContentCommandActions {
         guard let coordinator = coordinator else { return true }
         let stillOnTab = { self.isShowing(tabId) }
         guard stillOnTab() else { return false }
+        // Whatever the commit leaves in a value window cannot be staged, so the save stops and the window keeps it.
+        guard coordinator.commitStageableEdit() else { return false }
+        if let tabId, coordinator.holdsUnstagedDraft(inTab: tabId) { return false }
 
         if isUsersRolesTab, coordinator.usersRolesActions?.hasChanges() == true {
             coordinator.usersRolesActions?.reviewAndApply()
@@ -152,7 +158,39 @@ extension MainContentCommandActions {
         guard isShowing(tabId) else { return false }
         // The grid save writes the inspector's edits too: they are staged in the same change manager.
         if hasDataWork {
-            guard coordinator.admitsSheetCommand() else { return false }
+            guard await saveDataWorkAwaiting(onTab: tabId) else { return false }
+        } else if trailingPaneState.inspector.editState.hasEdits {
+            guard await saveInspectorEditsAwaiting(), isShowing(tabId) else { return false }
+        }
+        guard coordinator.tabManager.selectedTab?.content.isFileDirty == true else { return true }
+        return await saveSelectedFileAwaiting()
+    }
+
+    // The grid's edits and the sidebar's staged table operations, the part an unsaved-changes prompt asks to save first.
+    // Only the grid's rows, for a prompt that counted and would discard only them: the sidebar's staged drops wait.
+    func saveRowEditsAwaiting(onTab tabId: UUID?) async -> Bool {
+        guard let coordinator, isShowing(tabId) else { return false }
+        guard coordinator.changeManager.hasChanges else { return true }
+        guard coordinator.admitsSheetCommand() else { return false }
+        let saved = await withCheckedContinuation { continuation in
+            coordinator.saveCompletionContinuation = continuation
+            var truncates: Set<DatabaseTreeTableRef> = []
+            var deletes: Set<DatabaseTreeTableRef> = []
+            var options: [DatabaseTreeTableRef: TableOperationOptions] = [:]
+            coordinator.saveChanges(pendingTruncates: &truncates, pendingDeletes: &deletes, tableOperationOptions: &options)
+            coordinator.takeSaveCompletion()?.resume(returning: false)
+        }
+        return saved && isShowing(tabId)
+    }
+
+    // Rows and tables first, then the staged object changes, so a failed row save leaves every drop staged.
+    // False while anything is left to save, so a close that asked to save stops rather than drop a late change.
+    func saveDataWorkAwaiting(onTab tabId: UUID?) async -> Bool {
+        guard let coordinator, isShowing(tabId) else { return false }
+        guard hasDataWork else { return true }
+        guard coordinator.admitsSheetCommand() else { return false }
+        let objectBatch = coordinator.stagedObjectEntries
+        if hasRowOrTableWork {
             let saved = await withCheckedContinuation { continuation in
                 coordinator.saveCompletionContinuation = continuation
                 saveDataWork()
@@ -160,10 +198,8 @@ extension MainContentCommandActions {
                 coordinator.takeSaveCompletion()?.resume(returning: false)
             }
             guard saved, isShowing(tabId) else { return false }
-        } else if trailingPaneState.inspector.editState.hasEdits {
-            guard await saveInspectorEditsAwaiting(), isShowing(tabId) else { return false }
         }
-        guard coordinator.tabManager.selectedTab?.content.isFileDirty == true else { return true }
-        return await saveSelectedFileAwaiting()
+        guard await coordinator.saveStagedObjectOperations(objectBatch) else { return false }
+        return !hasDataWork && isShowing(tabId)
     }
 }

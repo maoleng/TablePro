@@ -1,16 +1,31 @@
 import Foundation
 import TableProDatabase
 import TableProModels
-import TableProOracleCore
 import TableProPluginKit
 import TableProQuery
 
-// The Mac's Oracle plugin driver. Its plugin writes rows of its own, but edits here stay on SQLBuilder's Oracle SQL, as
-// they were before the plugin ran on this device.
-nonisolated final class OracleBackedDriver: PluginBackedDriver, @unchecked Sendable {
-    private let oracle: OraclePluginDriver
+// The release an Oracle login reported, nil before one: 11g has no row limiting clause, so SQLBuilder spells a row
+// limit for it.
+nonisolated protocol OracleReleaseReporting: DatabaseDriver {
+    var oracleServerRelease: OracleServerRelease? { get }
+}
 
-    init(oracle: OraclePluginDriver, dialedHosts: [String], queryTimeoutSeconds: Int? = nil) {
+// A driver that refuses the app's own statements once the session has left the container its objects were listed in, and
+// runs a file's anyway.
+nonisolated protocol FileStatementRunning: DatabaseDriver {
+    func executeFileStatement(_ statement: String) async throws
+}
+
+// Oracle on the shared core. The driver writes rows of its own, but edits here stay on SQLBuilder's Oracle SQL.
+nonisolated final class OracleBackedDriver: PluginBackedDriver, OracleReleaseReporting, FileStatementRunning,
+    @unchecked Sendable {
+    private let oracle: OracleEngineDriver
+
+    var oracleServerRelease: OracleServerRelease? {
+        oracle.serverRelease
+    }
+
+    init(oracle: OracleEngineDriver, dialedHosts: [String], queryTimeoutSeconds: Int? = nil) {
         self.oracle = oracle
         super.init(
             plugin: oracle,
@@ -24,14 +39,20 @@ nonisolated final class OracleBackedDriver: PluginBackedDriver, @unchecked Senda
     override func connect() async throws {
         do {
             try await super.connect()
-        } catch let error as OraclePluginError where error.core == .certificateAuthorityRequired {
+        } catch let error as OracleEngineError where error.failure == .certificateAuthorityRequired {
             throw DatabaseError(message: DriverSSLConfiguration.oracleVerifyCaUnavailableMessage)
         }
     }
 
-    // OracleNIO has no out-of-band cancel, so Stop closes the channel and the next statement dials again.
     override func cancelCurrentQuery() async throws {
-        oracle.core?.cancelCurrentQuery()
+        try oracle.cancelQuery()
+    }
+
+    func executeFileStatement(_ statement: String) async throws {
+        var context = statementContext(statement)
+        context.allowsServerCode = false
+        let fileContext = context
+        _ = try await exclusively { try await oracle.execute(query: statement, context: fileContext) }
     }
 
     // A read takes each row as the plugin reads it and cuts its values for display at once, so no row past the one in
@@ -64,7 +85,7 @@ nonisolated final class OracleBackedDriver: PluginBackedDriver, @unchecked Senda
                     }
                     continuation.finish()
                 } catch {
-                    // Stop closes the channel, so the read's error is the Stop itself.
+                    // Stop ends the read, so its error is the Stop itself.
                     if error is CancellationError || Task.isCancelled {
                         continuation.yield(.truncated(reason: .cancelled))
                         continuation.finish()
@@ -98,20 +119,18 @@ nonisolated final class OracleBackedDriver: PluginBackedDriver, @unchecked Senda
 
     // MARK: - Transfer
 
-    // The plugin's own export catalog, which lists each object under its owner (D14).
+    // Each object is listed under its owner (D14).
     override func makeExportCatalog(context: MobileTransferContext) async throws -> any MobileExportCatalog {
         OracleMobileExportCatalog(
-            catalog: try oracle.exportCatalog,
+            driver: oracle,
             script: ExportCatalogScript(databaseTypeId: DatabaseType.oracle.rawValue, session: settledLexicalFacts)
         )
     }
 
-    // An unknown release writes the identity, as on the Mac.
     override func makeWriteDialect(context: MobileTransferContext) async throws -> any MobileWriteDialect {
         OracleMobileWriteDialect(
             databaseTypeId: DatabaseType.oracle.rawValue,
-            createTableSchema: oracle.effectiveSchema(nil),
-            supportsIdentity: (try? oracle.serverRelease())?.hasIdentityColumns ?? true
+            driver: oracle
         )
     }
 }

@@ -19,11 +19,12 @@
 
 The maintainer does these once, in this order: a tag runs the workflow file at the tagged commit, so the rulesets come before any secret. The workflow's header names the same secrets and variables. Until steps 1 to 5 are done, a run builds and checks unsigned packages and publishes nothing.
 
-1. **Rulesets**: add `windows-v*` to the tag rulesets, so its tags never move and only admins create them (`.claude/rules/ci.md`, Required checks).
+1. **Rulesets**: add `windows-v*` to the tag rulesets, so its tags never move and only admins create them (`.claude/rules/ci.md`, Merging).
 2. **Artifact Signing**: an Azure Artifact Signing account, its identity validation, and a Public Trust certificate profile ([quickstart](https://learn.microsoft.com/azure/artifact-signing/quickstart)).
 3. **An app registration** with the Artifact Signing Certificate Profile Signer role on the account, and a federated credential for GitHub Actions: organization `TableProApp`, repository `TablePro`, entity Environment, name `windows-release` ([Authenticating with OpenID Connect](https://github.com/Azure/artifact-signing-action/blob/v2.0.0/docs/OIDC.md)).
 4. **Environment `windows-release`**, deploying from `windows-v*` tags only, with a required reviewer, and the secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID`.
 5. **Repository variables**:
+   - `POSTHOG_PROJECT_KEY`: PostHog's public project key, which the macOS and Linux releases use too. Every run needs it, a Store build and a dry run included. Only these packages carry it, so any other build sends no usage data (`docs/decisions/0062-usage-data.md`).
    - `WINDOWS_SIGNING_ENDPOINT`: the account's regional endpoint, such as `https://eus.codesigning.azure.net/`.
    - `WINDOWS_SIGNING_ACCOUNT` and `WINDOWS_SIGNING_PROFILE`: the account and its certificate profile.
    - `WINDOWS_PUBLISHER`: the certificate profile's subject, exactly as the certificate shows it, such as `CN=Name, O=Name, L=City, S=State, C=Country`. The package's Publisher has to match it, or signing fails. It also fixes the package family name, and Windows takes a package with another publisher for another app, so it never changes after the first release.
@@ -55,7 +56,8 @@ The maintainer does these once, in this order: a tag runs the workflow file at t
    ```
 
 3. **The workflow**, `gh run list --workflow release-windows.yml --limit 3`:
-   - Builds an MSIX per architecture: Release configuration, the core in Cargo's release profile, Native AOT. It fails when the package's version, architecture or Windows 10 1809 floor is wrong, when it depends on a framework package, when `TablePro.dll` is in it, or when a binary in it imports the VC++ redistributable.
+   - Builds an MSIX per architecture: Release configuration, the core in Cargo's release profile, Native AOT. libghostty-vt, which the terminal runs on, is built from the tarballs and Zig that `scripts/ghostty-vt/fetch.ps1` checks against `ghostty-vt.lock`, about 3.5 minutes per architecture, and linked into the core. It fails when the package's version, architecture or Windows 10 1809 floor is wrong, when it depends on a framework package, when `TablePro.dll` is in it, when a binary in it imports the VC++ redistributable, when `conpty.dll` or `<arch>\OpenConsole.exe` is missing, or when a ghostty-vt DLL is in it.
+   - The notices of libghostty-vt, what it carries, the ConPTY package and SQLCipher ship as `Licenses\*.txt` (`docs/decisions/0048-terminal-tabs.md`). The core's Rust crates have no notice file in the package yet.
    - Bundles both under the package version, signs the bundle, which signs the packages in it, and writes the channel's App Installer file for it. A reviewer approves the step.
    - Installs the bundle on Windows Server 2022 (x64, build 20348, the oldest Windows a hosted runner has) and Windows 11 (Arm64), and runs `TheInstalledPackageStartsAndKeepsItsFilesInLocalState` from the UI tests on each, in light and dark.
    - For a release, writes the winget manifest and runs `winget validate` on it.
@@ -63,6 +65,45 @@ The maintainer does these once, in this order: a tag runs the workflow file at t
    - Tries the channel files on a copy of `gh-pages` in a job with no write access, then the GitHub release job moves them on `gh-pages` itself, one release at a time, and Pages deploys them, so installs on that channel find the update.
    - For a release, opens the winget-pkgs pull request with wingetcreate, which a reviewer approves.
 4. **Afterwards**: check that `https://updates.tablepro.app/windows/TablePro.appinstaller` (or `TablePro-Beta.appinstaller`) names the new version, and watch the winget-pkgs pull request. Its bots validate and install the package, and a label such as `Needs-Author-Feedback` waits for an answer.
+
+## Notes
+
+- A user-visible change adds one towncrier fragment, `windows/changelog.d/<PR>.<type>.md` (`.claude/rules/changelog.md`). Only a `chore(release)` pull request edits `windows/CHANGELOG.md`; CI's Lint job refuses any other.
+- The release pull request assembles the fragments into a `CHANGELOG.md` section and curates them, as the macOS app does (`apple/RELEASING.md`, Notes). From a venv built on `scripts/release/requirements.txt`:
+
+  ```bash
+  towncrier build --dir windows --version X.Y.Z
+  ```
+
+  `[CRITICAL]` on the version heading marks a security or data-loss release, never a beta; later stables carry it forward.
+- A beta gets no `CHANGELOG.md` section: its notes are a towncrier draft of the fragments at the tag (`towncrier build --draft --dir windows --version X.Y.Z-beta.N`).
+- The GitHub release body the workflow writes is a fixed install line, not the changelog.
+
+## Microsoft Store
+
+The app also ships through the Microsoft Store. The Store re-signs the package, so no code-signing certificate is needed for this channel. [ADR 0005](docs/decisions/0005-distribution.md) has the rationale.
+
+### Setup
+
+1. **A Company account** on [Partner Center](https://partner.microsoft.com/dashboard). An Individual account cannot list an app that handles passwords (policy 10.8.3).
+2. **Reserve the app name** and note the product identity: Package/Identity/Name and Package/Identity/Publisher.
+3. **Repository variables**:
+   - `WINDOWS_STORE_NAME`: the Store's Package/Identity/Name, such as `TablePro.TablePro`.
+   - `WINDOWS_STORE_PUBLISHER`: the Store's Package/Identity/Publisher, a `CN=<GUID>` from Partner Center.
+
+### A Store release
+
+1. **Build the Store bundle.** The dispatch input `store=true` builds with the Store identity and skips signing, channel files, GitHub release and winget:
+
+   ```bash
+   gh workflow run release-windows.yml --ref main -f version=X.Y.Z -f store=true
+   ```
+
+2. **Download the bundle** from the workflow's `windows-bundle` artifact. The `.msixbundle` is what Partner Center accepts.
+3. **Upload to Partner Center**: Product release > Packages > upload the bundle.
+4. **Submit for certification.** Review takes about three business days.
+
+The first submission fills out Pricing, Properties, Age ratings and Store listings by hand. Later submissions update only the package, unless the release changes what the app collects or sends. Then update the privacy answers under Properties before you submit.
 
 ## When a run fails
 

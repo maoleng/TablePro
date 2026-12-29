@@ -1,3 +1,4 @@
+using System.Globalization;
 using TablePro.Interop;
 
 namespace TablePro.App.Model;
@@ -9,6 +10,9 @@ public enum LibraryNodeKind
     AllConnections,
     Group,
     Connection,
+    TeamLibrary,
+    TeamConnection,
+    TeamNotice,
 }
 
 // A connection can show in several sections, so a row's identity is its section plus its id.
@@ -34,28 +38,61 @@ public sealed class LibraryNode
 
     public ConnectionGroup? Group { get; init; }
 
+    // A team's copy, which the library does not hold: it opens from the team and takes none of the library's edits.
+    public TeamConnectionRow? TeamConnection { get; init; }
+
+    // Why a team's connections are missing here, or wait.
+    public TeamNoticeRow? TeamNotice { get; init; }
+
     public IReadOnlyList<ConnectionTag> Tags { get; init; } = [];
 
     public List<LibraryNode> Children { get; } = [];
 
-    public string Key => $"{Section}/{Kind}/{Id}";
+    public string Key => this switch
+    {
+        { TeamConnection: { } row } => $"{Section}/{Kind}/{row.Team}/{row.Id}",
+        { TeamNotice: { } notice } => $"{Section}/{Kind}/{notice.Team}",
+        _ => $"{Section}/{Kind}/{Id}",
+    };
 }
+
+// First is the key of the first row Reveal opened, for the page to scroll to.
+public sealed record LibraryReveal(string Query, IReadOnlySet<string> Collapsed, string? First);
 
 public static class LibraryTree
 {
     public const string FavoritesSection = "favorites";
     public const string RecentSection = "recent";
     public const string ConnectionsSection = "connections";
+    public const string TeamSection = "team";
 
-    // Sections in the macOS order; a search drops Favorites and Recent and keeps only the groups holding a match.
+    // Sections in the macOS order, Team Library's copies last; a search drops Favorites and Recent and keeps only the
+    // groups holding a match. Words nothing contains are read as abbreviations: Enter opens the first match, so a looser
+    // one never stands beside a connection that contains them. Notices say why a team lists nothing, search aside.
     public static IReadOnlyList<LibraryNode> Build(
         LibrarySnapshot snapshot,
         string? query,
-        Func<string, string> engineName)
+        Func<string, string> engineName,
+        IReadOnlyList<TeamConnectionRow>? team = null,
+        IReadOnlyList<TeamNoticeRow>? notices = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(engineName);
         var words = ConnectionSearch.Words(query);
+        var roots = Build(snapshot, words, engineName, team, words.Count == 0 ? notices : null, abbreviated: false);
+        return roots.Count > 0 || words.Count == 0
+            ? roots
+            : Build(snapshot, words, engineName, team, null, abbreviated: true);
+    }
+
+    private static List<LibraryNode> Build(
+        LibrarySnapshot snapshot,
+        IReadOnlyList<string> words,
+        Func<string, string> engineName,
+        IReadOnlyList<TeamConnectionRow>? team,
+        IReadOnlyList<TeamNoticeRow>? notices,
+        bool abbreviated)
+    {
         var groups = snapshot.Groups.ToDictionary(group => group.Id);
         var byId = snapshot.Connections
             .Where(connection => connection.Id is not null)
@@ -68,7 +105,8 @@ public static class LibraryTree
                 GroupPath(connection.GroupId, groups),
                 engineName(connection.EngineId),
                 words,
-                TagsOf(connection).Select(tag => tag.Name));
+                TagsOf(connection).Select(tag => tag.Name),
+                abbreviated);
         LibraryNode ConnectionNode(string section, SavedConnection connection) =>
             new(LibraryNodeKind.Connection, section, connection.Id, connection.Name)
             {
@@ -111,7 +149,90 @@ public static class LibraryTree
             roots.Add(all);
         }
 
+        var shared = new LibraryNode(LibraryNodeKind.TeamLibrary, TeamSection, null, string.Empty);
+        shared.Children.AddRange((notices ?? []).Select(notice =>
+            new LibraryNode(LibraryNodeKind.TeamNotice, TeamSection, null, notice.TeamName ?? string.Empty)
+            {
+                TeamNotice = notice,
+            }));
+        foreach (var row in team ?? [])
+        {
+            if (ConnectionSearch.Matches(row.Connection, null, engineName(row.Connection.EngineId), words, abbreviated: abbreviated))
+            {
+                shared.Children.Add(new LibraryNode(LibraryNodeKind.TeamConnection, TeamSection, null, row.Name)
+                {
+                    TeamConnection = row,
+                });
+            }
+        }
+
+        if (shared.Children.Count > 0)
+        {
+            roots.Add(shared);
+        }
+
         return roots;
+    }
+
+    // A search hiding one of these connections is cleared; the Connections section and each group holding one open. The
+    // team's copies count too: one that contains the words hides a connection that only abbreviates to them.
+    public static LibraryReveal Reveal(
+        LibrarySnapshot snapshot,
+        string? query,
+        IEnumerable<string> collapsed,
+        IReadOnlyCollection<Guid> ids,
+        Func<string, string> engineName,
+        IReadOnlyList<TeamConnectionRow>? team = null)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        ArgumentNullException.ThrowIfNull(collapsed);
+        ArgumentNullException.ThrowIfNull(ids);
+        ArgumentNullException.ThrowIfNull(engineName);
+        var wanted = ids.ToHashSet();
+        bool Wanted(LibraryNode node) =>
+            node is { Kind: LibraryNodeKind.Connection, Id: { } id } && wanted.Contains(id);
+
+        var search = query ?? string.Empty;
+        var shown = Flatten(Build(snapshot, search, engineName, team)).Where(Wanted).Select(node => node.Id!.Value);
+        if (!wanted.IsSubsetOf(shown))
+        {
+            search = string.Empty;
+        }
+
+        var open = new HashSet<string>(StringComparer.Ordinal);
+        string? first = null;
+        bool Open(LibraryNode node)
+        {
+            var holds = false;
+            foreach (var child in node.Children)
+            {
+                if (Wanted(child))
+                {
+                    first ??= child.Key;
+                    holds = true;
+                }
+
+                holds |= Open(child);
+            }
+
+            if (holds)
+            {
+                open.Add(node.Key);
+            }
+
+            return holds;
+        }
+
+        var roots = Build(snapshot, search, engineName, team);
+        foreach (var section in roots.Where(root => root.Kind == LibraryNodeKind.AllConnections))
+        {
+            Open(section);
+        }
+
+        return new LibraryReveal(
+            search,
+            collapsed.Where(key => !open.Contains(key)).ToHashSet(StringComparer.Ordinal),
+            first);
     }
 
     public static string? GroupPath(Guid? groupId, IReadOnlyDictionary<Guid, ConnectionGroup> groups)
@@ -150,6 +271,9 @@ public static class LibraryTree
             roots.Add(node);
         }
     }
+
+    private static IEnumerable<LibraryNode> Flatten(IEnumerable<LibraryNode> nodes) =>
+        nodes.SelectMany(node => Flatten(node.Children).Prepend(node));
 }
 
 public static class ConnectionSearch
@@ -159,24 +283,48 @@ public static class ConnectionSearch
             ? []
             : query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-    // Every word has to appear in one of the fields, in any case, as the Linux and macOS searches match.
+    // Every word has to appear in one of the fields, in any case, as the Linux and macOS searches match. An abbreviation
+    // is looked for only in short labels: in a host or a path, a few letters in order turn up by accident.
     public static bool Matches(
         SavedConnection connection,
         string? groupPath,
         string engineName,
         IReadOnlyList<string> words,
-        IEnumerable<string>? tags = null)
+        IEnumerable<string>? tags = null,
+        bool abbreviated = false)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(words);
-        string?[] fields =
-        [
-            connection.Name, connection.Host, connection.Database, connection.UserName, engineName, groupPath,
-            .. tags ?? [],
-        ];
-        return words.All(word => fields.Any(field =>
-            field is not null && field.Contains(word, StringComparison.CurrentCultureIgnoreCase)));
+        string[] labels = [connection.Name, engineName, .. tags ?? []];
+        string?[] fields = [.. labels, connection.Host, connection.Database, connection.UserName, groupPath];
+        return words.All(word =>
+            fields.Any(field => field is not null && field.Contains(word, StringComparison.CurrentCultureIgnoreCase))
+            || (abbreviated && labels.Any(label => Abbreviates(word, label))));
     }
+
+    // The first letter starts a word of the name and the rest follow in order: "pdb" for Production DB, "ch" for
+    // ClickHouse.
+    private static bool Abbreviates(string word, string name)
+    {
+        var matched = 0;
+        for (var at = 0; at < name.Length && matched < word.Length; at++)
+        {
+            if ((matched > 0 || StartsWord(name, at)) && Fold(name[at]) == Fold(word[matched]))
+            {
+                matched++;
+            }
+        }
+
+        return matched > 0 && matched == word.Length;
+    }
+
+    private static bool StartsWord(string name, int at) =>
+        char.IsLetterOrDigit(name[at])
+        && (at == 0
+            || !char.IsLetterOrDigit(name[at - 1])
+            || (char.IsLower(name[at - 1]) && char.IsUpper(name[at])));
+
+    private static char Fold(char letter) => char.ToUpper(letter, CultureInfo.CurrentCulture);
 
     public static string Describe(SavedConnection connection, bool isFileEngine)
     {

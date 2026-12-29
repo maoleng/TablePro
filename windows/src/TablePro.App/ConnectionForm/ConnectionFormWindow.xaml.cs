@@ -7,13 +7,19 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.Windows.Storage.Pickers;
 using TablePro.App.Model;
 using TablePro.App.Services;
+using TablePro.App.Views;
+using TablePro.Graphics;
 using TablePro.Interop;
 using Windows.Graphics;
 using Windows.System;
 
 namespace TablePro.App.ConnectionForm;
 
-internal sealed record FormResult(SavedConnection Saved, bool Connect, bool ChangesConnect);
+// FileKey: the key typed for a file, which its connect is given.
+internal sealed record FormResult(SavedConnection Saved, bool Connect, bool ChangesConnect, ConnectionSecrets? FileKey);
+
+// An edit of a team's copy went to the team: what the publish said.
+internal sealed record TeamEditResult(TeamConnectionRow Row, TeamPublishOutcome Outcome);
 
 // A separate window lets the form stay open while the workspace remains usable.
 public sealed partial class ConnectionFormWindow : Window
@@ -27,13 +33,27 @@ public sealed partial class ConnectionFormWindow : Window
     private readonly SavedConnection? _existing;
     private ConnectionDraft? _draft;
     private DatabaseEngine? _engine;
-    private bool _createFile;
+    // The path New file gave with nothing there yet; another path in the box opens what is there.
+    private string? _newFile;
     private IReadOnlyList<ConnectionGroup> _groups = [];
+    private int _groupsRead;
+    private bool _groupsShown;
     private readonly Guid? _groupToSelect;
+    // What the form opened with, read back from its fields, and the group it opened on.
+    private ConnectionDraft? _shown;
+    private Guid? _shownGroup;
     private CancellationTokenSource? _testing;
+    private Task _tested = Task.CompletedTask;
     private bool _busy;
+    private bool _askingToClose;
     private bool _fillingTls;
     private TlsRemedy? _remedy;
+    // A team's copy, which a save publishes to the team instead of the library, under the sign-in shown when it opened.
+    private readonly TeamConnectionRow? _teamCopy;
+    private readonly TeamDestination? _teamDestination;
+    // The team's secrets the form opened with, null when they could not be read; a secret changes only when its field
+    // no longer holds what it showed.
+    private readonly ConnectionSecrets? _teamShown;
 
     internal ConnectionFormWindow(
         Workbench workbench, Window owner, SavedConnection? existing, ConnectionDraft? draft = null)
@@ -44,6 +64,7 @@ public sealed partial class ConnectionFormWindow : Window
         Key = Keys(existing?.Id);
         InitializeComponent();
         EngineGrid.ContainerContentChanging += OnEngineContainerChanging;
+        EngineGrid.ChoosingGroupHeaderContainer += OnEngineHeaderChoosing;
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(FormTitleBar);
         Title = Strings.Get(_isNew ? "NewConnectionTitle" : "EditConnectionTitle");
@@ -51,7 +72,7 @@ public sealed partial class ConnectionFormWindow : Window
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
         if (MicaController.IsSupported())
         {
-            SystemBackdrop = new MicaBackdrop();
+            SystemBackdrop = new MicaBackdrop { Kind = MicaKind.BaseAlt };
         }
 
         WindowInterop.SetOwner(this, owner);
@@ -59,7 +80,19 @@ public sealed partial class ConnectionFormWindow : Window
         Themes.Apply(this, workbench.Settings.Theme);
         FillEngines(string.Empty);
         FillColors();
-        Closed += (_, _) => _testing?.Cancel();
+        SetBusy(false);
+        AppWindow.Closing += OnClosing;
+        Closed += (_, _) =>
+        {
+            _testing?.Cancel();
+            workbench.ScopeChanged -= OnScopeChanged;
+        };
+        // A new connection lands in the active project, so its groups follow a switch made in another window.
+        if (existing is null)
+        {
+            workbench.ScopeChanged += OnScopeChanged;
+        }
+
         _groupToSelect = existing?.GroupId;
         if (existing is not null && workbench.Engine(existing.EngineId) is { } engine)
         {
@@ -77,7 +110,34 @@ public sealed partial class ConnectionFormWindow : Window
         _ = LoadGroupsAsync();
     }
 
+    // An owner's, admin's or editor's edit of a team's copy (core ADR 0080), as the macOS app opens it: the copy's
+    // settings with the passwords the team uses, and the edit names only a password whose field changed.
+    internal ConnectionFormWindow(Workbench workbench, Window owner, TeamConnectionRow teamCopy, ConnectionSecrets? shown)
+        : this(workbench, owner, teamCopy.Connection)
+    {
+        _teamCopy = teamCopy;
+        _teamShown = shown;
+        if (workbench.Engine(teamCopy.Connection.EngineId) is { } engine)
+        {
+            var draft = ConnectionDraft.From(teamCopy.Connection, engine);
+            draft.Password = shown?.DatabasePassword ?? string.Empty;
+            draft.SshPassword = shown?.SshPassword ?? string.Empty;
+            ShowDetails(engine, draft);
+        }
+
+        _teamDestination = workbench.TeamLibrary.Destination(teamCopy.Team);
+        Key = TeamKeys(teamCopy);
+        Title = Strings.Get("EditTeamConnectionTitle");
+        FormTitleBar.Title = Title;
+        // The team's copy keeps no group of this computer, and a test would sign in with this computer's credentials.
+        GroupCard.Visibility = Visibility.Collapsed;
+        TestButton.Visibility = Visibility.Collapsed;
+        ConnectButton.Visibility = Visibility.Collapsed;
+    }
+
     internal event EventHandler<FormResult>? Completed;
+
+    internal event EventHandler<TeamEditResult>? TeamEditCompleted;
 
     // A URL pasted on the Connections page while this new connection's form is open replaces what it holds.
     internal void ShowDraft(ConnectionDraft draft)
@@ -91,6 +151,11 @@ public sealed partial class ConnectionFormWindow : Window
     internal string Key { get; }
 
     internal static string Keys(Guid? id) => id?.ToString() ?? "new";
+
+    internal static string FileAccessKeys(SessionConnection opened) =>
+        "file/" + (opened.TeamRow is { } row ? row.Team + "/" + row.Item : opened.FilePath)?.ToLowerInvariant();
+
+    internal static string TeamKeys(TeamConnectionRow row) => "team/" + row.Team + "/" + row.Id.ToLowerInvariant();
 
     private void Place(Window owner)
     {
@@ -138,18 +203,33 @@ public sealed partial class ConnectionFormWindow : Window
         }
     }
 
+    private async void OnScopeChanged(object? sender, EventArgs e) => await LoadGroupsAsync().ConfigureAwait(true);
+
     private async Task LoadGroupsAsync()
     {
+        var read = ++_groupsRead;
+        IReadOnlyList<ConnectionGroup> groups;
         try
         {
-            var snapshot = await _workbench.Library.GetSnapshotAsync().ConfigureAwait(true);
-            _groups = snapshot.Groups;
+            var scope = LibraryScope.FormScope(_existing, _workbench.ActiveProject);
+            var snapshot = await _workbench.Library.GetSnapshotAsync(scope).ConfigureAwait(true);
+            groups = snapshot.Groups;
         }
         catch (TableProException)
         {
-            _groups = [];
+            groups = [];
         }
 
+        // A later read is of the scope as it is now; this one would list another project's groups.
+        if (read != _groupsRead)
+        {
+            return;
+        }
+
+        // The group picked stays picked while the new scope still holds it.
+        var picked = PickedGroup;
+        var untouched = picked == _shownGroup;
+        _groups = groups;
         var byId = _groups.ToDictionary(group => group.Id);
         GroupBox.Items.Clear();
         GroupBox.Items.Add(new ComboBoxItem { Content = Strings.Get("GroupNone"), Tag = null });
@@ -158,16 +238,26 @@ public sealed partial class ConnectionFormWindow : Window
             GroupBox.Items.Add(new ComboBoxItem { Content = LibraryTree.GroupPath(group.Id, byId), Tag = group.Id });
         }
 
-        var selected = _draft?.GroupId ?? _groupToSelect;
+        var selected = _groupsShown ? picked : _draft?.GroupId ?? _groupToSelect;
+        _groupsShown = true;
         GroupBox.SelectedItem = GroupBox.Items.OfType<ComboBoxItem>().FirstOrDefault(item => item.Tag is Guid id && id == selected)
             ?? GroupBox.Items[0];
+        if (untouched)
+        {
+            _shownGroup = PickedGroup;
+        }
     }
+
+    private Guid? PickedGroup => GroupBox.SelectedItem is ComboBoxItem { Tag: Guid group } ? group : null;
 
     private void ShowChooser()
     {
+        // Its result would land under the next engine picked.
+        _testing?.Cancel();
         ChooserPage.Visibility = Visibility.Visible;
         DetailsPage.Visibility = Visibility.Collapsed;
         Footer.Visibility = Visibility.Collapsed;
+        HideFailure();
         FormTitleBar.IsBackButtonVisible = false;
         EngineSearch.Focus(FocusState.Programmatic);
     }
@@ -176,7 +266,7 @@ public sealed partial class ConnectionFormWindow : Window
     {
         _engine = engine;
         _draft = draft;
-        _createFile = false;
+        _newFile = null;
         ChooserPage.Visibility = Visibility.Collapsed;
         DetailsPage.Visibility = Visibility.Visible;
         Footer.Visibility = Visibility.Visible;
@@ -189,6 +279,7 @@ public sealed partial class ConnectionFormWindow : Window
 
         NetworkFields.Visibility = draft.IsFileEngine ? Visibility.Collapsed : Visibility.Visible;
         FileFields.Visibility = draft.IsFileEngine ? Visibility.Visible : Visibility.Collapsed;
+        FileKeyInput.Visibility = draft.OpensEncryptedFiles ? Visibility.Visible : Visibility.Collapsed;
         SshExpander.Visibility = draft.IsFileEngine ? Visibility.Collapsed : Visibility.Visible;
         TlsExpander.Visibility = draft.IsFileEngine ? Visibility.Collapsed : Visibility.Visible;
 
@@ -196,9 +287,23 @@ public sealed partial class ConnectionFormWindow : Window
         HostBox.Text = draft.Host;
         PortBox.Text = draft.Port;
         UserBox.Text = draft.UserName;
-        PasswordInput.Password = draft.Password;
-        PasswordInput.PlaceholderText = draft.IsNew ? string.Empty : Strings.Get("PasswordKeptPlaceholder");
+        PasswordInput.Password = draft.IsFileEngine ? string.Empty : draft.Password;
+        FileKeyInput.Password = draft.Key ?? string.Empty;
+        // A team's passwords fill the fields, so one of those left empty has nothing saved to keep.
+        var keepsSecrets = !draft.IsNew && _teamShown is null;
+        PasswordInput.PlaceholderText = keepsSecrets ? Strings.Get("PasswordKeptPlaceholder") : string.Empty;
+        FileKeyInput.PlaceholderText =
+            Strings.Get(keepsSecrets ? "FileKeyKeptPlaceholder" : "DatabaseOptionalPlaceholder");
+        var oracle = draft.OffersOracleLogin ? Visibility.Visible : Visibility.Collapsed;
+        OracleRoleButtons.Visibility = oracle;
+        OracleEncryptionBox.Visibility = oracle;
+        OracleTypeButtons.Visibility = oracle;
+        OracleRoleButtons.SelectedIndex = (int)draft.OracleRole;
+        OracleEncryptionBox.SelectedIndex = (int)draft.OracleEncryption;
+        OracleTypeButtons.SelectedIndex = draft.NamesSid ? 1 : 0;
+        UpdateDatabaseHeader();
         DatabaseBox.Text = draft.Database;
+        DatabaseBox.PlaceholderText = draft.DatabaseRequired ? string.Empty : Strings.Get("DatabaseOptionalPlaceholder");
         FileBox.Text = draft.IsFileEngine ? draft.Database : string.Empty;
         SshSwitch.IsOn = draft.UseSsh;
         SshHostBox.Text = draft.SshHost;
@@ -206,7 +311,10 @@ public sealed partial class ConnectionFormWindow : Window
         SshUserBox.Text = draft.SshUserName;
         SshAuthBox.SelectedIndex = (int)draft.SshAuth;
         SshKeyBox.Text = draft.SshKeyPath;
-        SshPasswordInput.Password = string.Empty;
+        SshPasswordInput.Password = draft.SshPassword;
+        SshPasswordInput.PlaceholderText = keepsSecrets && draft.KeepsSshPassword
+            ? Strings.Get("PasswordKeptPlaceholder")
+            : string.Empty;
         SshJumpHostsBox.Text = draft.JumpHosts;
         AuthBox.Visibility = engine.SupportsIntegratedAuth ? Visibility.Visible : Visibility.Collapsed;
         AuthBox.SelectedIndex = draft.IntegratedAuth ? 1 : 0;
@@ -219,6 +327,16 @@ public sealed partial class ConnectionFormWindow : Window
         AiPolicyBox.SelectedIndex = (int)draft.AiPolicy;
         ExternalAccessBox.SelectedIndex = (int)draft.ExternalAccess;
         TimeoutBox.Text = draft.Timeout;
+        ConnectTimeoutBox.Text = draft.ConnectTimeout;
+        LocalOnlyCard.Visibility = ConnectionDraft.OffersLocalOnly(_workbench.Settings.Sync.Provider, _teamCopy is not null)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        LocalOnlySwitch.IsOn = draft.LocalOnly;
+        // The choice stays on the person's own devices, so a team's copy never carries it.
+        FileAccessCard.Visibility = draft.OffersFileAccess && _teamCopy is null ? Visibility.Visible : Visibility.Collapsed;
+        FileAccessSwitch.IsOn = draft.AllowsFileAccess;
+        UpdateFileAccessSwitch();
+        OptionsExpander.IsExpanded |= draft.IsNew && draft.AllowsFileAccess;
         ColorBox.SelectedIndex = Math.Max(0, Array.IndexOf(Colors, draft.Color ?? string.Empty));
         NameBox.PlaceholderText = draft.SuggestedName();
         ClearErrors();
@@ -227,16 +345,26 @@ public sealed partial class ConnectionFormWindow : Window
         UpdateAuthentication();
         UpdateTls();
         UpdateSummaries();
+        _shown = Fill(BlankLike(draft));
         (draft.IsFileEngine ? (Control)FileBox : HostBox).Focus(FocusState.Programmatic);
     }
 
-    private ConnectionDraft ReadDraft()
+    private ConnectionDraft ReadDraft() => Fill(_draft!);
+
+    // Fill reads the fields its draft says the form shows.
+    private static ConnectionDraft BlankLike(ConnectionDraft shown) =>
+        new() { IsFileEngine = shown.IsFileEngine, OpensEncryptedFiles = shown.OpensEncryptedFiles };
+
+    private ConnectionDraft Fill(ConnectionDraft draft)
     {
-        var draft = _draft!;
         draft.Name = NameBox.Text;
         if (draft.IsFileEngine)
         {
             draft.Database = FileBox.Text;
+            if (draft.OpensEncryptedFiles)
+            {
+                draft.Password = FileKeyInput.Password;
+            }
         }
         else
         {
@@ -246,6 +374,9 @@ public sealed partial class ConnectionFormWindow : Window
             draft.IntegratedAuth = AuthBox.SelectedIndex == 1;
             draft.Password = PasswordInput.Password;
             draft.Database = DatabaseBox.Text;
+            draft.NamesSid = PicksSid;
+            draft.OracleRole = (OracleRole)Math.Max(0, OracleRoleButtons.SelectedIndex);
+            draft.OracleEncryption = (OracleEncryption)Math.Max(0, OracleEncryptionBox.SelectedIndex);
             draft.UseSsh = SshSwitch.IsOn;
             draft.SshHost = SshHostBox.Text;
             draft.SshPort = SshPortBox.Text;
@@ -267,9 +398,27 @@ public sealed partial class ConnectionFormWindow : Window
             ? ExternalAccess.ReadOnly
             : (ExternalAccess)ExternalAccessBox.SelectedIndex;
         draft.Timeout = TimeoutBox.Text;
+        draft.ConnectTimeout = ConnectTimeoutBox.Text;
+        draft.LocalOnly = LocalOnlySwitch.IsOn;
+        draft.AllowsFileAccess = FileAccessSwitch.IsOn;
         draft.Color = ColorBox.SelectedItem is ComboBoxItem { Tag: string color } && color.Length > 0 ? color : null;
-        draft.GroupId = GroupBox.SelectedItem is ComboBoxItem { Tag: Guid group } ? group : null;
+        draft.GroupId = PickedGroup;
         return draft;
+    }
+
+    private bool PicksSid => OracleTypeButtons.SelectedIndex == 1;
+
+    private void OnOracleTypeChanged(object sender, SelectionChangedEventArgs e) => UpdateDatabaseHeader();
+
+    // Oracle opens a service or a SID, which takes the Database field.
+    private void UpdateDatabaseHeader()
+    {
+        if (_draft is { } draft)
+        {
+            DatabaseBox.Header = Strings.Get(!draft.OffersOracleLogin
+                ? "DatabaseBox/Header"
+                : PicksSid ? "OracleSidHeader" : "OracleServiceNameHeader");
+        }
     }
 
     private bool Validate()
@@ -304,11 +453,11 @@ public sealed partial class ConnectionFormWindow : Window
             {
                 SshExpander.IsExpanded = true;
             }
-            else if (error.Field is FormField.ClientKey)
+            else if (error.Field is FormField.CaFile or FormField.ClientCertificate or FormField.ClientKey)
             {
                 TlsExpander.IsExpanded = true;
             }
-            else if (error.Field is FormField.Timeout)
+            else if (error.Field is FormField.Timeout or FormField.ConnectTimeout)
             {
                 OptionsExpander.IsExpanded = true;
             }
@@ -323,23 +472,29 @@ public sealed partial class ConnectionFormWindow : Window
     {
         FormField.Host => HostBox,
         FormField.Port => PortBox,
+        FormField.Database => DatabaseBox,
         FormField.File => FileBox,
         FormField.SshHost => SshHostBox,
         FormField.SshPort => SshPortBox,
         FormField.SshKey => SshKeyBox,
         FormField.JumpHosts => SshJumpHostsBox,
+        FormField.CaFile => CaFileBox,
+        FormField.ClientCertificate => ClientCertificateBox,
         FormField.ClientKey => ClientKeyBox,
+        FormField.ConnectTimeout => ConnectTimeoutBox,
         _ => TimeoutBox,
     };
 
-    private static string Message(FieldError error) => (error.Field, error.Problem) switch
+    private string Message(FieldError error) => (error.Field, error.Problem) switch
     {
+        (_, FieldProblem.NotText) => Strings.Format("PathNotText", Field(error.Field).Text),
         (FormField.ClientKey, _) => Strings.Get("FieldClientPair"),
         (FormField.JumpHosts, _) => Strings.Get("FieldJumpHosts"),
         (_, FieldProblem.Required) => Strings.Get("FieldRequired"),
         (_, FieldProblem.NotANumber) => Strings.Get("FieldNotANumber"),
         (_, FieldProblem.NotAbsolute) => Strings.Get("FieldNotAbsolute"),
         (FormField.Timeout, FieldProblem.OutOfRange) => Strings.Get("FieldTimeoutRange"),
+        (FormField.ConnectTimeout, FieldProblem.OutOfRange) => Strings.Get("FieldConnectTimeoutRange"),
         _ => Strings.Get("FieldPortRange"),
     };
 
@@ -369,7 +524,9 @@ public sealed partial class ConnectionFormWindow : Window
 
     private void ClearErrors()
     {
-        TextBox[] boxes = [HostBox, PortBox, FileBox, SshHostBox, SshPortBox, SshKeyBox, SshJumpHostsBox, ClientKeyBox, TimeoutBox];
+        TextBox[] boxes =
+            [HostBox, PortBox, DatabaseBox, FileBox, SshHostBox, SshPortBox, SshKeyBox, SshJumpHostsBox, CaFileBox,
+                ClientCertificateBox, ClientKeyBox, TimeoutBox, ConnectTimeoutBox];
         foreach (var box in boxes)
         {
             box.Description = null;
@@ -379,8 +536,7 @@ public sealed partial class ConnectionFormWindow : Window
 
     private void SetStatus(string text, bool? success)
     {
-        _remedy = null;
-        TlsRemedyButton.Visibility = Visibility.Collapsed;
+        HideFailure();
         StatusText.Text = text;
         StatusText.Style = (Style)Root.Resources[success switch
         {
@@ -391,19 +547,64 @@ public sealed partial class ConnectionFormWindow : Window
         ToolTipService.SetToolTip(StatusText, string.IsNullOrEmpty(text) ? null : text);
     }
 
+    private void OnFooterSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        var beside = AdaptiveLayout.FormStatusBeside(e.NewSize.Width);
+        Grid.SetRow(StatusText, beside ? 1 : 0);
+        Grid.SetColumn(StatusText, beside ? 2 : 0);
+        Grid.SetColumnSpan(StatusText, beside ? 1 : 4);
+        StatusText.Margin = new Thickness(0, 0, 0, beside ? 0 : 12);
+        StatusText.TextWrapping = beside ? TextWrapping.NoWrap : TextWrapping.Wrap;
+    }
+
     private void SetFailure(CoreError error)
     {
         var message = error.TlsFailure is { } failure
             ? Strings.Get("TlsFailure_" + failure)
             : string.Empty;
-        SetStatus(string.IsNullOrEmpty(message) ? Strings.Error(error) : message, false);
-        _remedy = error.TlsFailure is { } tlsFailure
+        var remedy = error.TlsFailure is { } tlsFailure
             ? TlsRemedies.For(tlsFailure, _engine?.ShowsServerName(SshSwitch.IsOn) == true)
             : null;
-        if (_remedy is { } remedy)
+        ShowFailure(string.IsNullOrEmpty(message) ? Strings.Error(error) : message, remedy);
+    }
+
+    private void ShowFailure(string message, TlsRemedy? remedy = null) =>
+        ShowBar(InfoBarSeverity.Error, message, remedy);
+
+    private void ShowBar(InfoBarSeverity severity, string message, TlsRemedy? remedy = null)
+    {
+        SetStatus(string.Empty, null);
+        FailureBar.Severity = severity;
+        _remedy = remedy;
+        TlsRemedyButton.Content = remedy is { } offered ? Strings.Get("TlsRemedy_" + offered) : null;
+        TlsRemedyButton.Visibility = remedy is null ? Visibility.Collapsed : Visibility.Visible;
+        FailureBar.Message = message;
+        FailureBar.IsOpen = true;
+        FailurePanel.Visibility = Visibility.Visible;
+        // The bar has no template to look in until its first layout.
+        FailureBar.UpdateLayout();
+        LetMessageBeSelected(FailureBar);
+    }
+
+    private void HideFailure()
+    {
+        FailureBar.IsOpen = false;
+        FailurePanel.Visibility = Visibility.Collapsed;
+    }
+
+    // InfoBar draws its message in its template and has no setting to let people select it.
+    private static void LetMessageBeSelected(DependencyObject root)
+    {
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
         {
-            TlsRemedyButton.Content = Strings.Get("TlsRemedy_" + remedy);
-            TlsRemedyButton.Visibility = Visibility.Visible;
+            var child = VisualTreeHelper.GetChild(root, index);
+            if (child is TextBlock { Name: "Message" } message)
+            {
+                message.IsTextSelectionEnabled = true;
+                return;
+            }
+
+            LetMessageBeSelected(child);
         }
     }
 
@@ -424,10 +625,16 @@ public sealed partial class ConnectionFormWindow : Window
     private void SetBusy(bool busy)
     {
         _busy = busy;
-        TestButton.IsEnabled = !busy;
+        // A running test turns its button into the one that stops it.
+        TestButton.IsEnabled = !busy || _testing is not null;
+        TestButton.Content = Strings.Get(_testing is null ? "TestStart" : "TestCancel");
         ConnectButton.IsEnabled = !busy;
         SaveButton.IsEnabled = !busy;
         TestRing.IsActive = busy;
+        if (!busy)
+        {
+            FollowFile();
+        }
     }
 
     private TlsMode SelectedTlsMode => TlsModeBox.SelectedItem is ComboBoxItem { Tag: TlsMode mode }
@@ -438,6 +645,12 @@ public sealed partial class ConnectionFormWindow : Window
     {
         _fillingTls = true;
         TlsModeBox.Items.Clear();
+        // A stored mode the engine does not offer shows as the one it rounds up to, never the weakest in the list.
+        if (!engine.SupportedTlsModes.Contains(selected))
+        {
+            selected = TlsModes.AtLeastIn(selected, engine.SupportedTlsModes);
+        }
+
         foreach (var mode in engine.SupportedTlsModes)
         {
             var item = new ComboBoxItem { Content = Strings.Get("TlsMode_" + mode), Tag = mode };
@@ -482,7 +695,7 @@ public sealed partial class ConnectionFormWindow : Window
 
     private void UpdateTls()
     {
-        var verifies = SelectedTlsMode is TlsMode.VerifyFull or TlsMode.Strict;
+        var verifies = SelectedTlsMode is TlsMode.VerifyCa or TlsMode.VerifyFull or TlsMode.Strict;
         CaFileCard.Visibility = verifies ? Visibility.Visible : Visibility.Collapsed;
         var serverName = verifies && _engine?.ShowsServerName(SshSwitch.IsOn) == true;
         ServerNameCard.Visibility = serverName ? Visibility.Visible : Visibility.Collapsed;
@@ -528,9 +741,23 @@ public sealed partial class ConnectionFormWindow : Window
             : Strings.Get(SshSwitch.IsOn ? "SshOnSummary" : "SshOffSummary");
         TlsExpander.Description = (TlsModeBox.SelectedItem as ComboBoxItem)?.Content as string ?? string.Empty;
         var safeMode = (SafeModeBox.SelectedItem as ComboBoxItem)?.Content as string ?? string.Empty;
-        OptionsExpander.Description = string.IsNullOrWhiteSpace(TimeoutBox.Text)
-            ? Strings.Format("OptionsSummary", safeMode)
-            : Strings.Format("OptionsSummaryTimeout", safeMode, TimeoutBox.Text.Trim());
+        List<string> options = [Strings.Format("OptionsSummary", safeMode)];
+        if (!string.IsNullOrWhiteSpace(ConnectTimeoutBox.Text))
+        {
+            options.Add(Strings.Format("OptionsSummaryConnectTimeout", ConnectTimeoutBox.Text.Trim()));
+        }
+
+        if (!string.IsNullOrWhiteSpace(TimeoutBox.Text))
+        {
+            options.Add(Strings.Format("OptionsSummaryTimeout", TimeoutBox.Text.Trim()));
+        }
+
+        if (FileAccessCard.Visibility == Visibility.Visible && FileAccessSwitch.IsOn)
+        {
+            options.Add(Strings.Get("OptionsSummaryFileAccess"));
+        }
+
+        OptionsExpander.Description = Strings.List(options);
         var color = (ColorBox.SelectedItem as ComboBoxItem)?.Content as string ?? string.Empty;
         var group = (GroupBox.SelectedItem as ComboBoxItem)?.Content as string ?? string.Empty;
         AppearanceExpander.Description = Strings.Format("AppearanceSummary", color, group);
@@ -573,6 +800,49 @@ public sealed partial class ConnectionFormWindow : Window
 
     private void OnSshAuthChanged(object sender, SelectionChangedEventArgs e) => UpdateSsh();
 
+    private void OnTimeoutChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_draft is not null)
+        {
+            UpdateSummaries();
+        }
+    }
+
+    private void OnFileChanged(object sender, TextChangedEventArgs e) => FollowFile();
+
+    // Access was given to another file, so the switch shows as it goes off. A save under way keeps the draft it checked.
+    private void FollowFile()
+    {
+        if (_busy || _draft is not { IsFileEngine: true } draft)
+        {
+            return;
+        }
+
+        draft.Database = FileBox.Text;
+        UpdateFileAccessSwitch();
+        if (FileAccessSwitch.IsOn && !draft.AllowsFileAccess)
+        {
+            FileAccessSwitch.IsOn = false;
+            OptionsExpander.IsExpanded = true;
+        }
+    }
+
+    // Access is for a file, so there is none to give before one is chosen.
+    private void UpdateFileAccessSwitch() => FileAccessSwitch.IsEnabled = !string.IsNullOrWhiteSpace(FileBox.Text);
+
+    private void OnFileAccessToggled(object sender, RoutedEventArgs e)
+    {
+        if (_draft is { } draft)
+        {
+            if (!_busy)
+            {
+                draft.AllowsFileAccess = FileAccessSwitch.IsOn;
+            }
+
+            UpdateSummaries();
+        }
+    }
+
     private void OnSshSummaryChanged(object sender, TextChangedEventArgs e)
     {
         if (_draft is not null)
@@ -591,6 +861,22 @@ public sealed partial class ConnectionFormWindow : Window
         {
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(args.ItemContainer, choice.AccessibleName);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(args.ItemContainer, "Engine_" + choice.Engine.Id);
+        }
+    }
+
+    // A header otherwise reads its group's type name, the same for every group.
+    private static void OnEngineHeaderChoosing(ListViewBase sender, ChoosingGroupHeaderContainerEventArgs args)
+    {
+        var group = args.Group switch
+        {
+            EngineGroup own => own,
+            Microsoft.UI.Xaml.Data.ICollectionViewGroup { Group: EngineGroup inner } => inner,
+            _ => null,
+        };
+        if (group is not null)
+        {
+            args.GroupHeaderContainer ??= new GridViewHeaderItem();
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(args.GroupHeaderContainer, group.Title);
         }
     }
 
@@ -631,6 +917,14 @@ public sealed partial class ConnectionFormWindow : Window
                 return;
             }
 
+            // The core parses a lone surrogate as U+FFFD, so a path the URL names, a file engine's database or a
+            // server's TLS file, would come back as another file. The URL is not shown, as it can hold a password.
+            if (!Utf8Text.CanEncode(UrlBox.Text))
+            {
+                UrlBox.Description = Strings.Get("UrlNotText");
+                return;
+            }
+
             UrlFlyout.Hide();
             ShowDetails(engine, ConnectionDraft.FromUrl(parsed, engine));
         }
@@ -644,18 +938,73 @@ public sealed partial class ConnectionFormWindow : Window
 
     private void OnBack(TitleBar sender, object args) => ShowChooser();
 
-    private void OnEscape(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    private async void OnEscape(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
-        if (UrlFlyout.IsOpen)
+        if (UrlFlyout.IsOpen || WindowDialogs.IsOpen(Root.XamlRoot))
         {
             return;
         }
 
         args.Handled = true;
-        Close();
+        await CloseAsync().ConfigureAwait(true);
     }
 
-    private void OnCancel(object sender, RoutedEventArgs e) => Close();
+    private async void OnCancel(object sender, RoutedEventArgs e) => await CloseAsync().ConfigureAwait(true);
+
+    // The title bar's X. Window.Close raises no AppWindow.Closing, so a save and the app's own exit pass.
+    private void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (_askingToClose || LosesEdits)
+        {
+            args.Cancel = true;
+            DispatcherQueue.TryEnqueueUi(async () => await CloseAsync().ConfigureAwait(true));
+        }
+    }
+
+    // A save under way has what was typed, and going back to the engine list gave it up.
+    private bool LosesEdits =>
+        DetailsPage.Visibility == Visibility.Visible
+        && (!_busy || _testing is not null)
+        && _shown is { } shown
+        && (PickedGroup != _shownGroup || !shown.HoldsTheSameAs(Fill(BlankLike(shown))));
+
+    // Asks as a tab with unsaved edits does.
+    private async Task CloseAsync()
+    {
+        if (_askingToClose)
+        {
+            return;
+        }
+
+        if (!LosesEdits)
+        {
+            Close();
+            return;
+        }
+
+        SaveBeforeClose answer;
+        _askingToClose = true;
+        try
+        {
+            // A running test may ask for a password of its own, and a save waits for it to end.
+            _testing?.Cancel();
+            await _tested.ConfigureAwait(true);
+            answer = await RowEditDialogs.AskSaveBeforeCloseAsync(Root, ReadDraft().SavedName, offerSave: true).ConfigureAwait(true);
+        }
+        finally
+        {
+            _askingToClose = false;
+        }
+
+        if (answer == SaveBeforeClose.Save)
+        {
+            await SaveAsync(connect: false).ConfigureAwait(true);
+        }
+        else if (answer == SaveBeforeClose.DontSave)
+        {
+            Close();
+        }
+    }
 
     private async void OnBrowseFile(object sender, RoutedEventArgs e)
     {
@@ -670,10 +1019,12 @@ public sealed partial class ConnectionFormWindow : Window
         if (result is not null)
         {
             FileBox.Text = result.Path;
-            _createFile = false;
+            _newFile = null;
             SetStatus(string.Empty, null);
         }
     }
+
+    private bool CreatesFile => _newFile is { } path && FileBox.Text == path;
 
     private async void OnNewFile(object sender, RoutedEventArgs e)
     {
@@ -694,8 +1045,8 @@ public sealed partial class ConnectionFormWindow : Window
         if (result is not null)
         {
             FileBox.Text = result.Path;
-            _createFile = !File.Exists(result.Path);
-            SetStatus(Strings.Get(_createFile ? "NewFileOnConnect" : "NewFileExists"), null);
+            _newFile = File.Exists(result.Path) ? null : result.Path;
+            SetStatus(Strings.Get(CreatesFile ? "NewFileOnConnect" : "NewFileExists"), null);
         }
     }
 
@@ -727,13 +1078,21 @@ public sealed partial class ConnectionFormWindow : Window
 
     private async void OnTest(object sender, RoutedEventArgs e)
     {
-        if (_busy || !Validate())
+        if (_testing is { } running)
         {
-            return;
+            running.Cancel();
         }
+        else if (!_busy && Validate())
+        {
+            _tested = TestAsync();
+            await _tested.ConfigureAwait(true);
+        }
+    }
 
+    private async Task TestAsync()
+    {
         var draft = ReadDraft();
-        if (_createFile)
+        if (CreatesFile)
         {
             SetStatus(Strings.Get("NewFileOnConnect"), null);
             return;
@@ -747,12 +1106,24 @@ public sealed partial class ConnectionFormWindow : Window
         {
             var prompter = new CredentialDialogs(Root);
             var record = draft.ToConnection();
+            IReadOnlyList<ConnectionWarning> warnings = [];
+            var asked = false;
             var replaced = new HashSet<string>(StringComparer.Ordinal);
             while (true)
             {
                 try
                 {
-                    await _workbench.Core.TestConnectionAsync(record, draft.Secrets(), prompter, testing.Token).ConfigureAwait(true);
+                    if (_teamCopy is { } team)
+                    {
+                        await _workbench.Core.TestSharedRowAsync(team.Copy, record, draft.Secrets(), prompter, testing.Token)
+                            .ConfigureAwait(true);
+                    }
+                    else
+                    {
+                        warnings = await _workbench.Core
+                            .TestConnectionAsync(record, draft.Secrets(), prompter, testing.Token).ConfigureAwait(true);
+                    }
+
                     break;
                 }
                 catch (TableProException exception) when (exception.Error.HostKey is { TrustAllowed: true } key && replaced.Add(key.Host))
@@ -763,9 +1134,31 @@ public sealed partial class ConnectionFormWindow : Window
                         throw;
                     }
                 }
+                catch (TableProException exception) when (FileKeys.Question(exception.Error) is { } question)
+                {
+                    // The answer stays in the form, which a save stores as if it had been typed there.
+                    var answer = await prompter
+                        .AskFileKeyAsync(question, draft.SavedName, offerSave: false, testing.Token).ConfigureAwait(true)
+                        ?? throw new OperationCanceledException(testing.Token);
+                    draft.Password = answer.Secret;
+                    asked = true;
+                }
             }
 
-            SetStatus(Strings.Get("TestSucceeded"), true);
+            if (asked)
+            {
+                FileKeyInput.Password = draft.Password;
+            }
+
+            if (warnings.Count > 0)
+            {
+                var found = warnings.Select(ConnectionWarningText.For);
+                ShowBar(InfoBarSeverity.Warning, Strings.Sentences([Strings.Get("TestWarned"), .. found]));
+            }
+            else
+            {
+                SetStatus(Strings.Get("TestSucceeded"), true);
+            }
         }
         catch (TableProException exception)
         {
@@ -797,18 +1190,27 @@ public sealed partial class ConnectionFormWindow : Window
         SetBusy(true);
         try
         {
-            if (_createFile && draft.IsFileEngine)
+            if (CreatesFile && draft.IsFileEngine)
             {
                 await CreateFileAsync(draft).ConfigureAwait(true);
             }
 
             var secrets = draft.Secrets();
+            if (_teamCopy is { } row && _teamDestination is { } destination)
+            {
+                await PublishTeamEditAsync(row, destination, draft).ConfigureAwait(true);
+                return;
+            }
+
+            // A new connection lands in the project the Connections page shows; an edit keeps its own.
+            draft.ProjectId = _existing is null ? _workbench.ActiveProject : null;
             var saved = await _workbench.Library.SaveAsync(draft.ToConnection(), secrets).ConfigureAwait(true);
             _workbench.NotifyLibraryChanged();
             var changesConnect = _existing is null
                 || secrets != ConnectionSecrets.None
                 || ConnectionDraft.ChangesConnect(_existing, saved);
-            Completed?.Invoke(this, new FormResult(saved, connect, changesConnect));
+            Completed?.Invoke(this, new FormResult(
+                saved, connect, changesConnect, draft.Key is { } key ? new ConnectionSecrets(key) : null));
             Close();
         }
         catch (TableProException exception)
@@ -818,12 +1220,61 @@ public sealed partial class ConnectionFormWindow : Window
         }
     }
 
+    // A publish the team refused keeps the form open with why; one the team took, queued or holds in conflict closes it.
+    private async Task PublishTeamEditAsync(TeamConnectionRow row, TeamDestination destination, ConnectionDraft draft)
+    {
+        draft.GroupId = row.Connection.GroupId;
+        draft.ProjectId = row.Connection.ProjectId;
+        var outcome = await _workbench.TeamLibrary
+            .PublishConnectionEditAsync(destination, row, draft.ToConnection(), TeamSecretChanges(draft))
+            .ConfigureAwait(true);
+        if (outcome is TeamPublishOutcome.Cancelled)
+        {
+            SetBusy(false);
+            return;
+        }
+
+        if (outcome is TeamPublishOutcome.Failed or TeamPublishOutcome.NotWritable or TeamPublishOutcome.SignedOut
+            or TeamPublishOutcome.NeedsEncryption)
+        {
+            ShowFailure(TeamText.Outcome(outcome));
+            SetBusy(false);
+            return;
+        }
+
+        TeamEditCompleted?.Invoke(this, new TeamEditResult(row, outcome));
+        Close();
+    }
+
+    // A field that still holds what it opened with keeps the team's secret; an emptied one clears it. A field the
+    // team's secrets could not fill names nothing until something is typed.
+    private List<TeamSecretChange> TeamSecretChanges(ConnectionDraft draft)
+    {
+        var changes = new List<TeamSecretChange>();
+        void Compare(SecretKind kind, bool used, string typed, string? shown)
+        {
+            if (used && !string.Equals(typed, shown ?? string.Empty, StringComparison.Ordinal))
+            {
+                changes.Add(new TeamSecretChange(kind, typed));
+            }
+        }
+
+        Compare(SecretKind.DatabasePassword, !draft.IntegratedAuth, draft.Password, _teamShown?.DatabasePassword);
+        Compare(
+            SecretKind.SshPassword,
+            draft.UseSsh && draft.SshAuth == SshAuthMethod.Password,
+            draft.SshPassword,
+            _teamShown?.SshPassword);
+        return changes;
+    }
+
     private async Task CreateFileAsync(ConnectionDraft draft)
     {
-        var path = draft.Database.Trim();
+        var path = draft.Database;
         try
         {
-            var session = await _workbench.Core.OpenFileAsync(new FileOpenOptions(path, draft.EngineId, Create: true)).ConfigureAwait(true);
+            var session = await _workbench.Core
+                .OpenFileAsync(new FileOpenOptions(path, draft.EngineId, Create: true, Key: draft.Key)).ConfigureAwait(true);
             await session.DisposeAsync().ConfigureAwait(true);
             SetStatus(Strings.Format("FileCreated", Path.GetFileName(path)), true);
         }
@@ -833,6 +1284,6 @@ public sealed partial class ConnectionFormWindow : Window
             SetStatus(Strings.Get("NewFileExists"), null);
         }
 
-        _createFile = false;
+        _newFile = null;
     }
 }

@@ -120,6 +120,20 @@ struct DataGridModelTests {
 
     // MARK: - Selection by identity
 
+    @Test("A value filter hides rows and keeps each shown row's number")
+    func valueFilterKeepsRowNumbers() {
+        let owner = FakeGridOwner(Self.people)
+        let (model, _) = mount(owner)
+        #expect((0..<5).compactMap { model.rowNumber(atDisplayRow: $0) } == [1, 2, 3, 4, 5])
+
+        model.setValueFilter(nameFilter(["bob", "dee"]))
+
+        #expect(model.rowNumber(atDisplayRow: 0) == 2)
+        #expect(model.rowNumber(atDisplayRow: 1) == 4)
+        #expect(model.rowNumber(atDisplayRow: 2) == nil)
+        #expect(model.rowNumberCeiling == 5)
+    }
+
     @Test("The selection follows its row through a value filter and back")
     func selectionFollowsRowThroughFilter() {
         let owner = FakeGridOwner(Self.people)
@@ -427,7 +441,7 @@ struct DataGridModelTests {
         #expect(view.changes == [.reload])
     }
 
-    @Test("A new display format without a filter repaints that column only")
+    @Test("A new display format without a filter reformats that column's band, not the rows")
     func displayFormatRepaintsColumn() throws {
         let owner = FakeGridOwner(TableRows.from(
             queryRows: [["0", "0"], ["1", "5"]],
@@ -439,6 +453,8 @@ struct DataGridModelTests {
 
         model.setDisplayFormat(.unixTimestamp, for: column)
 
-        #expect(view.changes == [.rowsUpdated(IndexSet(integersIn: 0..<2), columns: IndexSet(integer: 1))])
+        // A band reformat repaints the visible rows' column band and leaves RowVisualIndex alone, so it names
+        // only the column, never a row set like .rowsUpdated would.
+        #expect(view.changes == [.columnBandReformatted(IndexSet(integer: 1))])
     }
 }

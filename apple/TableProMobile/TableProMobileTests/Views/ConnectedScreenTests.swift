@@ -14,22 +14,15 @@ struct ConnectedScreenTests {
 
     private func screen(
         _ phase: ConnectionCoordinator.ConnectionPhase,
-        isReconnecting: Bool = false,
         isHeldByEditor: Bool = false
     ) -> ConnectedScreen {
-        ConnectedScreen.resolve(phase: phase, isReconnecting: isReconnecting, isHeldByEditor: isHeldByEditor)
+        ConnectedScreen.resolve(phase: phase, isHeldByEditor: isHeldByEditor)
     }
 
-    private func showsTabs(_ screen: ConnectedScreen) -> Bool {
-        guard case .tabs = screen else { return false }
-        return true
-    }
-
-    @Test("A connected session shows the tabs whether or not an editor holds them")
-    func connectedShowsTabs() {
-        #expect(showsTabs(screen(.connected)))
-        #expect(showsTabs(screen(.connected, isHeldByEditor: true)))
-        #expect(showsTabs(screen(.connected, isReconnecting: true)))
+    @Test("A connected session shows the navigators whether or not an editor holds them")
+    func connectedShowsNavigators() {
+        #expect(screen(.connected).showsNavigators)
+        #expect(screen(.connected, isHeldByEditor: true).showsNavigators)
     }
 
     @Test("A failure with no unsaved edits shows the error")
@@ -42,18 +35,17 @@ struct ConnectedScreenTests {
         #expect(error.title == failure.title)
     }
 
-    @Test("A lost session with no unsaved edits shows the lost screen, and its redial shows progress")
-    func lostShowsLostThenProgress() {
-        let resolved = screen(.lost(failure))
-        guard case .lost(let error) = resolved else {
-            Issue.record("Expected the lost screen, got \(resolved)")
-            return
-        }
-        #expect(error.message == failure.message)
+    @Test("A lost session keeps the navigators and what was read, whether or not an editor holds them")
+    func lostKeepsNavigators() {
+        #expect(screen(.lost(failure)).showsNavigators)
+        #expect(screen(.lost(failure), isHeldByEditor: true).showsNavigators)
+    }
 
-        let redialing = screen(.lost(failure), isReconnecting: true)
-        guard case .connecting = redialing else {
-            Issue.record("Expected the connecting screen, got \(redialing)")
+    @Test("A connection whose open has not started yet shows the connecting screen")
+    func unopenedShowsProgress() {
+        let resolved = ConnectedScreen.resolve(nil, isHeldByEditor: false)
+        guard case .connecting = resolved else {
+            Issue.record("Expected the connecting screen, got \(resolved)")
             return
         }
     }
@@ -67,12 +59,11 @@ struct ConnectedScreenTests {
         }
     }
 
-    @Test("A failed or lost session under unsaved edits keeps the tabs and the editor on screen")
-    func failureUnderEditsKeepsTabs() {
-        #expect(showsTabs(screen(.failed(failure), isHeldByEditor: true)))
-        #expect(showsTabs(screen(.lost(failure), isHeldByEditor: true)))
-        #expect(showsTabs(screen(.connecting, isHeldByEditor: true)))
-        #expect(showsTabs(screen(.notConnected, isHeldByEditor: true)))
+    @Test("A session that failed, or is opening again, under unsaved edits keeps the navigators and the editor on screen")
+    func failureUnderEditsKeepsNavigators() {
+        #expect(screen(.failed(failure), isHeldByEditor: true).showsNavigators)
+        #expect(screen(.connecting, isHeldByEditor: true).showsNavigators)
+        #expect(screen(.notConnected, isHeldByEditor: true).showsNavigators)
     }
 
     @Test("Connecting with no unsaved edits shows the connecting screen")

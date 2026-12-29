@@ -41,11 +41,11 @@ extension DataGridViewController {
             columnItems.append(menuItem(String(localized: "Fill Column…"), #selector(fillColumnFromMenu(_:)), columnID))
         }
         if commands.offers(.filterWithColumn) {
-            columnItems.append(menuItem(String(localized: "Filter with column"), #selector(filterWithColumnFromMenu(_:)), columnID))
+            columnItems.append(menuItem(String(localized: "Filter with Column"), #selector(filterWithColumnFromMenu(_:)), columnID))
         }
         if offersValueFilter {
             let filter = model.store.valueFilter
-            columnItems.append(menuItem(String(localized: "Filter Values…"), #selector(filterValuesFromMenu(_:)), columnID))
+            columnItems.append(menuItem(String(localized: "Filter by Value…"), #selector(filterValuesFromMenu(_:)), columnID))
             if filter.isActive(column: column.dataIndex) {
                 columnItems.append(menuItem(String(localized: "Clear Value Filter"), #selector(clearValueFilterFromMenu(_:)), columnID))
             }
@@ -61,28 +61,26 @@ extension DataGridViewController {
         }
         groups.append(columnItems)
 
-        groups.append([
+        // Size, wrap, visibility and freezing all lay the columns out, so they are one group (HIG Context menus).
+        var layout = [
             menuItem(String(localized: "Size to Fit"), #selector(sizeColumnToFitFromMenu(_:)), columnID),
             menuItem(String(localized: "Size All Columns to Fit"), #selector(sizeAllColumnsToFitFromMenu(_:)), nil),
-        ])
-
+        ]
         if commands.offers(.wrapText) {
             let wrap = menuItem(String(localized: "Wrap Text"), #selector(toggleWrapText(_:)), nil)
             wrap.state = model.wrapsText ? .on : .off
-            groups.append([wrap])
+            layout.append(wrap)
         }
-
         if commands.offers(.hideColumns) {
-            var visibility = [menuItem(String(localized: "Hide Column"), #selector(hideColumnFromMenu(_:)), columnID)]
+            layout.append(menuItem(String(localized: "Hide Column"), #selector(hideColumnFromMenu(_:)), columnID))
             if !model.store.columnLayout.hiddenColumns.isEmpty {
-                visibility.append(menuItem(String(localized: "Show All Columns"), #selector(showAllColumnsFromMenu(_:)), nil))
+                layout.append(menuItem(String(localized: "Show All Columns"), #selector(showAllColumnsFromMenu(_:)), nil))
             }
-            groups.append(visibility)
         }
-
         if commands.offers(.freezeColumns) {
-            groups.append(freezeItems(position: position, columnID: columnID))
+            layout += freezeItems(position: position, columnID: columnID)
         }
+        groups.append(layout)
 
         groups.append(model.actions?.gridColumnMenuItems(for: column) ?? [])
         return Self.menu(groups: groups)
@@ -92,7 +90,7 @@ extension DataGridViewController {
         gridCommands.offers(.valueFilter) && model.configuration.supportsValueFilter
     }
 
-    private func displayAsItem(for column: DataGridColumn) -> NSMenuItem? {
+    func displayAsItem(for column: DataGridColumn) -> NSMenuItem? {
         let databaseType = model.configuration.traits.databaseType
         let formats = ValueDisplayFormat.applicableFormats(for: column.type, databaseType: databaseType)
         guard formats.count > 1 || schemaRegistryFormat?.isApplicable(to: column.type, databaseType: databaseType) == true else {
@@ -153,26 +151,60 @@ extension DataGridViewController {
         return .schemaRegistry(connectionID: connectionID)
     }
 
-    // Refused, with the reason, when the frozen run would leave too little of the grid to scroll.
+    // Left out when the frozen run would leave too little of the grid to scroll (HIG Context menus: hide, don't dim).
     private func freezeItems(position: Int, columnID: DataGridColumnID) -> [NSMenuItem] {
         var items: [NSMenuItem] = []
         let frozenCount = model.columns.frozenCount
-        if frozenCount != position + 1 {
-            let fits = canFreezeColumns(throughDisplayPosition: position)
-            let item = menuItem(
-                String(localized: "Freeze Up to This Column"),
-                fits ? #selector(freezeColumnsFromMenu(_:)) : nil,
-                columnID
-            )
-            if !fits {
-                item.toolTip = String(localized: "These columns would leave too little room to scroll the rest.")
-            }
-            items.append(item)
+        if offersFreeze(throughDisplayPosition: position) {
+            items.append(menuItem(String(localized: "Freeze Up to This Column"), #selector(freezeColumnsFromMenu(_:)), columnID))
         }
         if frozenCount > 0 {
             items.append(menuItem(String(localized: "Unfreeze Columns"), #selector(unfreezeColumnsFromMenu(_:)), nil))
         }
         return items
+    }
+
+    private func offersFreeze(throughDisplayPosition position: Int) -> Bool {
+        model.columns.frozenCount != position + 1 && canFreezeColumns(throughDisplayPosition: position)
+    }
+
+    // MARK: - Data > Column
+
+    // The menu bar's items name no column, so they answer for the active cell's. The header's own items are built only
+    // where they apply, and get nil here.
+    func validateColumnCommand(_ item: NSValidatedUserInterfaceItem) -> Bool? {
+        guard let action = item.action, (item as? NSMenuItem)?.representedObject == nil else { return nil }
+        let commands = gridCommands
+        switch action {
+        case #selector(selectColumnFromMenu(_:)), #selector(copyColumnValuesFromMenu(_:)):
+            return activeColumn != nil && model.rowCount > 0
+        case #selector(copyColumnNameFromMenu(_:)), #selector(sizeColumnToFitFromMenu(_:)):
+            return activeColumn != nil
+        case #selector(fillColumnFromMenu(_:)):
+            return activeColumn.map { commands.canFillColumn($0) } ?? false
+        case #selector(filterWithColumnFromMenu(_:)):
+            return activeColumn != nil && commands.offers(.filterWithColumn)
+        case #selector(filterValuesFromMenu(_:)):
+            return activeColumn != nil && offersValueFilter
+        case #selector(clearValueFilterFromMenu(_:)):
+            return offersValueFilter && activeColumn.map { model.store.valueFilter.isActive(column: $0.dataIndex) } ?? false
+        case #selector(clearAllValueFiltersFromMenu(_:)):
+            return offersValueFilter && model.store.valueFilter.isActive
+        case #selector(sizeAllColumnsToFitFromMenu(_:)):
+            return !model.columns.columns.isEmpty
+        case #selector(hideColumnFromMenu(_:)):
+            return activeColumn != nil && commands.offers(.hideColumns)
+        case #selector(freezeColumnsFromMenu(_:)):
+            guard commands.offers(.freezeColumns), let column = activeColumn,
+                  let position = model.columns.displayPosition(of: column.id) else { return false }
+            return offersFreeze(throughDisplayPosition: position)
+        case #selector(unfreezeColumnsFromMenu(_:)):
+            return commands.offers(.freezeColumns) && model.columns.frozenCount > 0
+        case #selector(revealMaskedValuesFromMenu(_:)):
+            return activeColumn.map { model.rows.masks.isMasked($0.dataIndex) } ?? false
+        default:
+            return nil
+        }
     }
 
     // MARK: - Actions
@@ -201,10 +233,10 @@ extension DataGridViewController {
         #selector(DataGridViewController.unfreezeColumnsFromMenu(_:)),
     ]
 
-    // The column the item was built for, if the result still presents it.
+    // The column the item was built for, if the result still presents it; the active cell's for the menu bar.
     private func menuColumn(_ sender: Any?) -> DataGridColumn? {
-        guard let id = (sender as? NSMenuItem)?.representedObject as? DataGridColumnID else { return nil }
-        return model.columns.column(id: id)
+        guard let represented = (sender as? NSMenuItem)?.representedObject else { return activeColumn }
+        return (represented as? DataGridColumnID).flatMap { model.columns.column(id: $0) }
     }
 
     @objc func sortAscendingFromMenu(_ sender: Any?) {
@@ -216,7 +248,7 @@ extension DataGridViewController {
     }
 
     // Replaces the whole sort, stamped as the user's so the app default never writes over it.
-    private func sort(_ column: DataGridColumn?, direction: SortDirection) {
+    func sort(_ column: DataGridColumn?, direction: SortDirection) {
         guard let column, model.configuration.supportsColumnSort else { return }
         model.setSort(SortState(
             columns: [SortColumn(columnIndex: column.dataIndex, direction: direction, columnName: column.name)],
@@ -281,8 +313,9 @@ extension DataGridViewController {
 
     private func setDisplayFormat(_ format: ValueDisplayFormat, columnID: DataGridColumnID) {
         guard model.columns.column(id: columnID) != nil else { return }
+        let epoch = adoptionEpoch
         let apply: @MainActor () -> Void = { [weak self] in
-            guard let self, let column = self.model.columns.column(id: columnID) else { return }
+            guard let self, self.isCurrentAdoption(epoch), let column = self.model.columns.column(id: columnID) else { return }
             self.model.setDisplayFormat(format, for: column)
         }
         guard model.store.valueFilter.isActive, let actions = model.actions else {
@@ -295,25 +328,29 @@ extension DataGridViewController {
     // The schema is copied in, so the column still decodes after the file moves.
     @objc func chooseAvroSchemaFromMenu(_ sender: Any?) {
         guard let columnID = menuColumn(sender)?.id, let window = view.window else { return }
+        let epoch = adoptionEpoch
         Task { @MainActor [weak self] in
             guard let text = await AvroSchemaFilePanel.chooseSchemaText(in: window) else { return }
+            guard let self, self.isCurrentAdoption(epoch) else { return }
             do {
-                self?.setDisplayFormat(.avro(schemaID: try AvroSchemaStore.shared.add(text)), columnID: columnID)
+                self.setDisplayFormat(.avro(schemaID: try AvroSchemaStore.shared.add(text)), columnID: columnID)
             } catch {
-                NSAlert(error: error).beginSheetModal(for: window, completionHandler: nil)
+                AlertHelper.showError(error, title: String(localized: "Couldn't Use the Avro Schema"), window: window)
             }
         }
     }
 
     @objc func chooseProtobufSchemaFromMenu(_ sender: Any?) {
         guard let columnID = menuColumn(sender)?.id, let window = view.window else { return }
+        let epoch = adoptionEpoch
         Task { @MainActor [weak self] in
             guard let choice = await ProtobufSchemaFilePanel.chooseSchema(in: window) else { return }
+            guard let self, self.isCurrentAdoption(epoch) else { return }
             do {
                 let schemaID = try ProtobufSchemaStore.shared.add(choice.contents)
-                self?.setDisplayFormat(.protobufSchema(schemaID: schemaID, message: choice.message), columnID: columnID)
+                self.setDisplayFormat(.protobufSchema(schemaID: schemaID, message: choice.message), columnID: columnID)
             } catch {
-                NSAlert(error: error).beginSheetModal(for: window, completionHandler: nil)
+                AlertHelper.showError(error, title: String(localized: "Couldn't Use the Protobuf Schema"), window: window)
             }
         }
     }
@@ -345,5 +382,10 @@ extension DataGridViewController {
 
     @objc func unfreezeColumnsFromMenu(_ sender: Any?) {
         model.updateColumnLayout { $0.frozenColumnCount = 0 }
+    }
+
+    // Data > Column's; the header's own item comes from the owner, which alone knows the tab.
+    @objc func revealMaskedValuesFromMenu(_ sender: Any?) {
+        model.actions?.gridRevealMaskedValues()
     }
 }

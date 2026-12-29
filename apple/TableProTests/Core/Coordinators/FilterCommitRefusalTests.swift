@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import TableProUIModels
 import Testing
 
 @testable import TablePro
@@ -38,7 +39,7 @@ struct FilterCommitRefusalTests {
         #expect(refused.filterState.filters.count == 1)
     }
 
-    @Test("A raw condition the boundary check refuses is reported with its reason and never runs")
+    @Test("A SQL clause the boundary check refuses is reported with its reason and never runs")
     func refusedRawConditionNamesTheReason() throws {
         let tabManager = QueryTabManager()
         let coordinator = MainContentCoordinator(
@@ -48,6 +49,7 @@ struct FilterCommitRefusalTests {
         )
         var tab = QueryTab(title: "users", query: "unfiltered", tabType: .table, tableName: "users")
         tab.filterState.filters = [TableFilter.rawCondition("status = 'a' -- temp")]
+        tab.filterState.mode = .raw
         tabManager.tabs.append(tab)
         tabManager.selectedTabId = tab.id
 
@@ -63,7 +65,33 @@ struct FilterCommitRefusalTests {
         #expect(refused.filterState.filters.count == 1)
     }
 
-    @Test("A refused Apply keeps the filters that were running")
+    // The menu does not offer it here, but a saved filter, a link and an older version's tab can still carry one.
+    @Test("A regex on an engine without one says so and never runs as contains")
+    func refusedRegexNamesTheReason() throws {
+        let tabManager = QueryTabManager()
+        let coordinator = MainContentCoordinator(
+            connection: TestFixtures.makeConnection(type: .sqlite),
+            tabManager: tabManager,
+            toolbarState: ConnectionToolbarState()
+        )
+        defer { coordinator.teardown() }
+        var tab = QueryTab(title: "users", query: "unfiltered", tabType: .table, tableName: "users")
+        tab.filterState.filters = [TestFixtures.makeTableFilter(column: "name", op: .regex, value: "^a.c$")]
+        tabManager.tabs.append(tab)
+        tabManager.selectedTabId = tab.id
+
+        coordinator.filterCoordinator.applyCheckedFilters()
+
+        let refused = try #require(tabManager.tabs.first)
+        let message = try #require(refused.execution.errorMessage)
+        #expect(message.contains("SQLite"))
+        #expect(message.contains("(regex)"))
+        #expect(refused.content.query == "unfiltered")
+        #expect(refused.filterState.applied == nil)
+        #expect(coordinator.filterCoordinator.generateFilterPreviewSQL(databaseType: .sqlite) == "-- \(message)")
+    }
+
+    @Test("A refused SQL clause keeps the conditions that were running")
     func refusedApplyKeepsWhatRan() throws {
         let tabManager = QueryTabManager()
         let coordinator = MainContentCoordinator(
@@ -76,6 +104,7 @@ struct FilterCommitRefusalTests {
         var tab = QueryTab(title: "users", query: "filtered by status", tabType: .table, tableName: "users")
         tab.filterState.filters = [running, TableFilter.rawCondition("status = 'a' -- temp")]
         tab.filterState.applied = .checkedRows(of: [running], logicMode: .and)
+        tab.filterState.mode = .raw
         tabManager.tabs.append(tab)
         tabManager.selectedTabId = tab.id
 

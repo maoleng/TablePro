@@ -1,0 +1,107 @@
+[
+  {
+    "name": "a connection password through an SSH route with a jump host",
+    "parent": "connection",
+    "secret": "password",
+    "fields": {
+      "name": "Shop", "type": "PostgreSQL", "host": "db.internal", "port": 5432, "database": "shop", "username": "app",
+      "color": "Blue", "sort_order": 2, "tag_ids": ["84BC7D00-A144-4C18-80C0-A11C6070D4F9"],
+      "ssl_config": {"mode": "Verify Identity", "ca_certificate_path": "~/certs/ca.pem", "client_certificate_path": "", "client_key_path": "~/k.pem"},
+      "ssh_config": {"enabled": true, "host": "bastion", "port": 22, "username": "ops", "auth_method": "Private Key",
+        "private_key_path": "~/.ssh/id", "agent_socket_path": "", "totp_mode": "none",
+        "jump_hosts": [{"id": "9E5B6C0B-1C11-4C5B-9C8B-8E3C2C1A0B01", "host": "edge", "port": 2222, "username": "a", "auth_method": "SSH Agent", "private_key_path": ""}]}
+    },
+    "dest": {
+      "type": "PostgreSQL", "host": "db.internal", "port": 5432, "database": "shop", "username": "app",
+      "ssl_config": {"mode": "Verify Identity", "ca_certificate_path": "~/certs/ca.pem", "client_certificate_path": ""},
+      "ssh_config": {"enabled": true, "host": "bastion", "port": 22, "username": "ops", "private_key_path": "~/.ssh/id",
+        "jump_hosts": [{"host": "edge", "port": 2222, "username": "a", "private_key_path": ""}]}
+    }
+  },
+  {
+    "name": "a driver's secure field is sealed as the password is",
+    "parent": "connection",
+    "secret": "plugin.serviceAccountKey",
+    "fields": {"type": "BigQuery", "host": "", "database": "analytics", "ssh_profile_id": "3FD0B191-5CF8-4760-84A9-92779983F3CF"},
+    "dest": {"type": "BigQuery", "host": "", "database": "analytics", "ssh_profile_id": "3FD0B191-5CF8-4760-84A9-92779983F3CF"}
+  },
+  {
+    "name": "an SSH key passphrase on a connection",
+    "parent": "connection",
+    "secret": "ssh_key_passphrase",
+    "fields": {"host": "db", "ssh_config": {"enabled": true, "host": "bastion", "port": 22, "username": "ops", "private_key_path": "~/.ssh/id", "jump_hosts": []}},
+    "dest": {"ssh_config": {"host": "bastion", "port": 22, "username": "ops", "private_key_path": "~/.ssh/id"}}
+  },
+  {
+    "name": "a team connection's password, in the bundle's names",
+    "parent": "library_connection",
+    "secret": "password",
+    "fields": {"name": "Shared", "type": "MySQL", "host": "db.team", "port": 3306, "database": "app", "username": "ro",
+      "sslConfig": {"mode": "Required", "caCertificatePath": "", "clientCertificatePath": "", "clientKeyPath": ""},
+      "sshConfig": {"enabled": false, "host": "", "username": "", "authMethod": "Password", "privateKeyPath": "", "agentSocketPath": ""}},
+    "dest": {"type": "MySQL", "host": "db.team", "port": 3306, "database": "app", "username": "ro",
+      "sslConfig": {"mode": "Required", "caCertificatePath": "", "clientCertificatePath": ""},
+      "sshConfig": {"enabled": false, "host": "", "username": "", "privateKeyPath": ""}}
+  },
+  {
+    "name": "a team connection's password through an AWS SSM tag preset, the command and executable left out",
+    "parent": "library_connection",
+    "secret": "password",
+    "fields": {"name": "Orders", "type": "PostgreSQL", "host": "orders.internal", "port": 5432, "database": "orders", "username": "ro",
+      "tunnelCommand": {"method": "awsSSM", "awsTargetKind": "tag", "awsTagKey": "Name", "awsTagValue": "bastion",
+        "awsTarget": "i-0123456789abcdef0", "awsProfile": "prod", "awsRegion": "eu-west-1",
+        "command": "nc db 5432", "executablePath": "/opt/homebrew/bin/aws"}},
+    "dest": {"type": "PostgreSQL", "host": "orders.internal", "port": 5432, "database": "orders", "username": "ro",
+      "tunnelCommand": {"method": "awsSSM", "awsTargetKind": "tag", "awsTagKey": "Name", "awsTagValue": "bastion",
+        "awsProfile": "prod", "awsRegion": "eu-west-1"}}
+  },
+  {
+    "name": "a team connection's password through an SSM instance an earlier build published with no target kind",
+    "parent": "library_connection",
+    "secret": "password",
+    "fields": {"name": "Orders", "type": "MySQL", "host": "orders.internal", "port": 3306, "username": "ro",
+      "tunnelCommand": {"method": "awsSSM", "awsTarget": "i-0123456789abcdef0", "executablePath": "/usr/local/bin/aws"}},
+    "dest": {"type": "MySQL", "host": "orders.internal", "port": 3306, "username": "ro",
+      "tunnelCommand": {"method": "awsSSM", "awsTargetKind": "instance", "awsTarget": "i-0123456789abcdef0"}}
+  },
+  {
+    "name": "a team connection's password through kubectl, its host this device's localhost",
+    "parent": "library_connection",
+    "secret": "password",
+    "fields": {"name": "Cluster", "type": "PostgreSQL", "host": "localhost", "port": 5432, "username": "app",
+      "tunnelCommand": {"method": "kubectl", "kubernetesResource": "svc/postgres", "kubernetesNamespace": "db", "kubernetesContext": "prod"}},
+    "dest": {"type": "PostgreSQL", "host": "localhost", "port": 5432, "username": "app",
+      "tunnelCommand": {"method": "kubectl", "kubernetesResource": "svc/postgres", "kubernetesNamespace": "db", "kubernetesContext": "prod"}}
+  },
+  {
+    "name": "a team connection's password over a custom command an earlier build published, sealed as with no tunnel",
+    "parent": "library_connection",
+    "secret": "password",
+    "fields": {"name": "Legacy", "type": "MySQL", "host": "db.team", "port": 3306, "username": "ro",
+      "tunnelCommand": {"method": "custom", "command": "/usr/bin/env TOKEN=x nc db ${LOCAL_PORT}"}},
+    "dest": {"type": "MySQL", "host": "db.team", "port": 3306, "username": "ro"}
+  },
+  {
+    "name": "an SSH profile's TOTP secret",
+    "parent": "ssh_profile",
+    "secret": "ssh_totp_secret",
+    "fields": {"name": "Bastion", "host": "bastion", "port": 22, "username": "ops", "auth_method": "Password", "totp_mode": "prompt_at_connect"},
+    "dest": {"host": "bastion", "port": 22, "username": "ops"}
+  },
+  {
+    "name": "a credential profile's password",
+    "parent": "credential_profile",
+    "secret": "password",
+    "fields": {"name": "DBA", "username": "dba", "password_mode": "stored", "sort_order": 0},
+    "dest": {"username": "dba"}
+  },
+  {
+    "name": "an AI provider's key",
+    "parent": "macos_settings",
+    "secret": "ai_key.7C1A2B3D-0000-4000-8000-000000000001",
+    "fields": {"category": "ai", "options": {"enabled": true, "providers": [
+      {"id": "7C1A2B3D-0000-4000-8000-000000000001", "type": "openAI", "name": "Work", "model": "x", "endpoint": "https://api.openai.com/v1"}
+    ]}},
+    "dest": {"type": "openAI", "endpoint": "https://api.openai.com/v1"}
+  }
+]

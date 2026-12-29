@@ -5,7 +5,7 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use tablepro_storage::{ConnectionColor, ConnectionGroup, ConnectionIcon, ConnectionTag, GroupIcon, SavedConnection};
+use tablepro_storage::{ConnectionColor, ConnectionGroup, ConnectionIcon, ConnectionTag, LibraryIcon, SavedConnection};
 use uuid::Uuid;
 
 use crate::services::connection_search::ConnectionSearch;
@@ -44,6 +44,7 @@ mod imp {
         pub(super) place: OnceCell<(LibrarySection, LibraryItem)>,
         pub(super) children: OnceCell<gio::ListStore>,
         pub(super) saved: RefCell<Option<SavedConnection>>,
+        pub(super) engine: RefCell<String>,
         pub(super) path: RefCell<Option<String>>,
         pub(super) color: Cell<Option<ConnectionColor>>,
         pub(super) tags: RefCell<Vec<ConnectionTag>>,
@@ -115,11 +116,14 @@ impl LibraryNode {
         self.imp().tags.borrow().clone()
     }
 
-    // The entry and group path the search reads.
-    pub(crate) fn set_source(&self, saved: &SavedConnection, path: Option<&str>) {
+    // The entry, engine name and group path the search reads.
+    pub(crate) fn set_source(&self, saved: &SavedConnection, engine: &str, path: Option<&str>) {
         let imp = self.imp();
         if imp.saved.borrow().as_ref() != Some(saved) {
             imp.saved.replace(Some(saved.clone()));
+        }
+        if *imp.engine.borrow() != engine {
+            imp.engine.replace(engine.to_owned());
         }
         if imp.path.borrow().as_deref() != path {
             imp.path.replace(path.map(str::to_owned));
@@ -131,7 +135,15 @@ impl LibraryNode {
         let (saved, path) = (imp.saved.borrow(), imp.path.borrow());
         saved
             .as_ref()
-            .is_some_and(|saved| search.matches(saved, path.as_deref(), tags))
+            .is_some_and(|saved| search.matches(saved, &imp.engine.borrow(), path.as_deref(), tags))
+    }
+
+    pub(crate) fn matches_abbreviated(&self, search: &ConnectionSearch, tags: &[ConnectionTag]) -> bool {
+        let imp = self.imp();
+        let (saved, path) = (imp.saved.borrow(), imp.path.borrow());
+        saved
+            .as_ref()
+            .is_some_and(|saved| search.matches_abbreviated(saved, &imp.engine.borrow(), path.as_deref(), tags))
     }
 
     // Notifies only what changed, then the revision once, so a bound row redraws once.
@@ -204,9 +216,10 @@ pub(crate) fn connection_look(saved: &SavedConnection, section: LibrarySection, 
         None => subtitle.clone(),
     };
     NodeLook {
-        title: saved.name.clone(),
+        // A stored name another app wrote shows as a typed one would, so none passes for another.
+        title: tablepro_storage::shown_name(&saved.name),
         subtitle,
-        icon_name: connection_icon(saved.icon, seen.file_based).to_owned(),
+        icon_name: connection_icon(saved.icon.as_ref().and_then(LibraryIcon::named), seen.file_based).to_owned(),
         color: saved.color,
         description,
         favourite: seen.favourite,
@@ -218,12 +231,12 @@ pub(crate) fn connection_look(saved: &SavedConnection, section: LibrarySection, 
 pub(crate) fn group_look(group: &ConnectionGroup, count: u32) -> NodeLook {
     let shown = count.to_string();
     let icon = match &group.icon {
-        Some(GroupIcon::Named(icon)) => icons::connection_icon(*icon),
+        Some(LibraryIcon::Named(icon)) => icons::connection_icon(*icon),
         // A macOS symbol has no Linux icon.
-        Some(GroupIcon::Symbol(_)) | None => icons::FOLDER,
+        Some(LibraryIcon::Symbol(_)) | None => icons::FOLDER,
     };
     NodeLook {
-        title: group.name.as_str().to_owned(),
+        title: group.name.shown(),
         subtitle: String::new(),
         icon_name: icon.to_owned(),
         color: group.color,
@@ -307,7 +320,7 @@ mod tests {
     #[test]
     fn a_connection_shows_its_icon_or_its_engines() {
         let picked = SavedConnection {
-            icon: Some(ConnectionIcon::Cloud),
+            icon: Some(tablepro_storage::LibraryIcon::Named(ConnectionIcon::Cloud)),
             ..saved_connection("cloud")
         };
         let plain = saved_connection("plain");
@@ -338,7 +351,7 @@ mod tests {
         assert_eq!(group_look(&group, 3).description, "Group, 3 connections");
         assert_eq!(group_look(&group, 0).icon_name, icons::FOLDER);
         let named = ConnectionGroup {
-            icon: Some(GroupIcon::Named(ConnectionIcon::Star)),
+            icon: Some(LibraryIcon::Named(ConnectionIcon::Star)),
             ..group
         };
         assert_eq!(
@@ -370,11 +383,11 @@ mod tests {
     #[gtk4::test]
     fn a_node_finds_by_a_word_of_its_groups_path() {
         let node = LibraryNode::connection(LibrarySection::Recent, Uuid::new_v4());
-        node.set_source(&saved_connection("api"), Some("Clients / Acme"));
+        node.set_source(&saved_connection("api"), "PostgreSQL", Some("Clients / Acme"));
 
         assert!(node.matches(&ConnectionSearch::new("acme"), &[]));
         assert!(!node.matches(&ConnectionSearch::new("globex"), &[]));
-        node.set_source(&saved_connection("api"), None);
+        node.set_source(&saved_connection("api"), "PostgreSQL", None);
         assert!(!node.matches(&ConnectionSearch::new("acme"), &[]));
     }
 }

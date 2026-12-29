@@ -15,9 +15,11 @@ use russh::keys::ssh_key::private::Ed25519Keypair;
 use secrecy::{ExposeSecret, SecretString};
 use tablepro_ffi::{
     ConnectionRecord, ConnectionSecrets, Core, CoreError, FileOpenRequest, HostConfig, HostPrompter, HostSecretError,
-    HostSecrets, ObjectScopeArg, PromptAnswer, PromptPurposeTag, PromptRequest, RunOutcome, RunSettings, SafeModeTag,
-    SecretItemTag, SecretKindTag, SshAuthTag, SshSettings, TableName, TlsModeTag, TlsSettings,
+    HostSecrets, ObjectScopeArg, ProfileKindTag, PromptAnswer, PromptPurposeTag, PromptReasonTag, PromptRequest,
+    RunOutcome, RunSettings, SafeModeTag, SecretDeletionTag, SecretItemTag, SecretKindTag, SshAuthTag, SshSettings,
+    TableName, TlsModeTag, TlsSettings,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 type Stored = Arc<Mutex<HashMap<(String, SecretKindTag), SecretString>>>;
@@ -53,6 +55,10 @@ impl HostSecrets for MemorySecrets {
     fn delete_connection(&self, connection_id: String) -> Result<(), HostSecretError> {
         self.0.lock().unwrap().retain(|(id, _), _| *id != connection_id);
         Ok(())
+    }
+
+    fn delete_profile(&self, _: String, _: ProfileKindTag) -> Result<SecretDeletionTag, HostSecretError> {
+        Ok(SecretDeletionTag::Deleted)
     }
 
     fn load_item(&self, _: SecretItemTag) -> Result<Option<SecretString>, HostSecretError> {
@@ -140,6 +146,10 @@ impl HostSecrets for RefusingSecrets {
         self.memory.delete_connection(connection_id)
     }
 
+    fn delete_profile(&self, _: String, _: ProfileKindTag) -> Result<SecretDeletionTag, HostSecretError> {
+        Ok(SecretDeletionTag::Deleted)
+    }
+
     fn load_item(&self, item: SecretItemTag) -> Result<Option<SecretString>, HostSecretError> {
         self.memory.load_item(item)
     }
@@ -182,7 +192,7 @@ fn record(name: &str, driver_id: &str, database: &str) -> ConnectionRecord {
             server_name: None,
         },
         ssh: None,
-        safe_mode: SafeModeTag::Off,
+        safe_mode: SafeModeTag::Silent,
         query_timeout_secs: None,
         color: None,
         group_id: None,
@@ -190,6 +200,14 @@ fn record(name: &str, driver_id: &str, database: &str) -> ConnectionRecord {
         tags: Vec::new(),
         ai_policy: None,
         external_access: None,
+        project_id: None,
+        icon: None,
+        order: 0,
+        local_only: None,
+        connect_timeout_secs: None,
+        allows_file_access: None,
+        edited_from: None,
+        oracle: None,
     }
 }
 
@@ -201,6 +219,7 @@ async fn sqlite_file(core: &Core, path: &Path) {
                 driver_id: None,
                 read_only: false,
                 create: true,
+                key: None,
             },
             None,
         )
@@ -227,9 +246,9 @@ async fn a_saved_connection_comes_back_in_its_group_and_among_the_favourites() {
     let core = core(dir.path(), MemorySecrets::default());
     let library = core.library().unwrap();
 
-    let group = library.create_group("Work".to_owned(), None).await.unwrap();
+    let group = library.create_group("Work".to_owned(), None, None).await.unwrap();
     let nested = library
-        .create_group("Staging".to_owned(), Some(group.id.clone()))
+        .create_group("Staging".to_owned(), Some(group.id.clone()), None)
         .await
         .unwrap();
     let mut shop = record("shop", "postgres", "shop");
@@ -252,7 +271,7 @@ async fn a_groups_colour_is_set_taken_off_and_an_unknown_one_refused() {
     let dir = tempfile::tempdir().unwrap();
     let core = core(dir.path(), MemorySecrets::default());
     let library = core.library().unwrap();
-    let group = library.create_group("Work".to_owned(), None).await.unwrap();
+    let group = library.create_group("Work".to_owned(), None, None).await.unwrap();
 
     library
         .set_group_color(group.id.clone(), Some("red".to_owned()))
@@ -269,6 +288,149 @@ async fn a_groups_colour_is_set_taken_off_and_an_unknown_one_refused() {
     assert_eq!(red.as_deref(), Some("red"));
     assert_eq!(refused.code(), "library.unknown_color");
     assert_eq!(none, None);
+}
+
+#[tokio::test]
+async fn local_only_is_kept_by_a_save_that_leaves_it_listed_and_set_from_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = core(dir.path(), MemorySecrets::default());
+    let library = core.library().unwrap();
+
+    let added = library
+        .save(
+            ConnectionRecord {
+                local_only: Some(true),
+                ..record("one", "sqlite", "C:/data/one.db")
+            },
+            ConnectionSecrets::default(),
+        )
+        .await
+        .unwrap();
+    let renamed = library
+        .save(
+            ConnectionRecord {
+                name: "renamed".to_owned(),
+                local_only: None,
+                ..added.clone()
+            },
+            ConnectionSecrets::default(),
+        )
+        .await
+        .unwrap();
+    let plain = library
+        .save(record("two", "sqlite", "C:/data/two.db"), ConnectionSecrets::default())
+        .await
+        .unwrap();
+    let kept = library.snapshot().await.unwrap();
+    library
+        .set_local_only(vec![added.id.clone(), plain.id.clone()], false)
+        .await
+        .unwrap();
+    let listed = library.snapshot().await.unwrap();
+    let unknown = library
+        .set_local_only(vec![uuid::Uuid::new_v4().to_string()], true)
+        .await
+        .unwrap_err();
+
+    assert_eq!(kept.local_only, vec![added.id.clone()]);
+    assert_eq!(renamed.local_only, None);
+    assert!(listed.local_only.is_empty());
+    assert_eq!(unknown.code(), "storage.connection_not_found");
+}
+
+// Holds a store until released, then refuses it, as a keychain that times out does.
+#[derive(Clone)]
+struct HeldSecrets {
+    memory: MemorySecrets,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl HostSecrets for HeldSecrets {
+    fn load(&self, connection_id: String, kind: SecretKindTag) -> Result<Option<SecretString>, HostSecretError> {
+        self.memory.load(connection_id, kind)
+    }
+
+    fn store(&self, _: String, _: SecretKindTag, _: SecretString, _: String) -> Result<(), HostSecretError> {
+        self.entered.notify_one();
+        let (released, wake) = &*self.release;
+        let mut released = released.lock().unwrap();
+        while !*released {
+            released = wake.wait(released).unwrap();
+        }
+        Err(HostSecretError::Locked)
+    }
+
+    fn relabel(&self, connection_id: String, kind: SecretKindTag, label: String) -> Result<(), HostSecretError> {
+        self.memory.relabel(connection_id, kind, label)
+    }
+
+    fn delete(&self, connection_id: String, kind: SecretKindTag) -> Result<(), HostSecretError> {
+        self.memory.delete(connection_id, kind)
+    }
+
+    fn delete_connection(&self, connection_id: String) -> Result<(), HostSecretError> {
+        self.memory.delete_connection(connection_id)
+    }
+
+    fn delete_profile(&self, _: String, _: ProfileKindTag) -> Result<SecretDeletionTag, HostSecretError> {
+        Ok(SecretDeletionTag::Deleted)
+    }
+
+    fn load_item(&self, item: SecretItemTag) -> Result<Option<SecretString>, HostSecretError> {
+        self.memory.load_item(item)
+    }
+
+    fn store_item(&self, item: SecretItemTag, secret: SecretString) -> Result<(), HostSecretError> {
+        self.memory.store_item(item, secret)
+    }
+
+    fn delete_item(&self, item: SecretItemTag) -> Result<(), HostSecretError> {
+        self.memory.delete_item(item)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_only_set_while_a_refused_save_puts_its_connection_back_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = HeldSecrets {
+        memory: MemorySecrets::default(),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+    };
+    let core = core(dir.path(), secrets.clone());
+    let library = core.library().unwrap();
+    let saved = library
+        .save(record("shop", "mysql", "shop"), ConnectionSecrets::default())
+        .await
+        .unwrap();
+
+    let entered = secrets.entered.notified();
+    let edited = ConnectionRecord {
+        name: "shop (prod)".to_owned(),
+        ..saved.clone()
+    };
+    let excluding = async {
+        entered.await;
+        // Queued behind the save's hold before the store answers, so its put back runs first.
+        let excluded = library.set_local_only(vec![saved.id.clone()], true);
+        let release = async {
+            tokio::task::yield_now().await;
+            let (released, wake) = &*secrets.release;
+            *released.lock().unwrap() = true;
+            wake.notify_all();
+        };
+        let (excluded, ()) = tokio::join!(excluded, release);
+        excluded
+    };
+    let (refused, excluded) = tokio::join!(library.save(edited, with_password("hunter2")), excluding);
+    let refused = refused.unwrap_err();
+    excluded.unwrap();
+    let listed = library.snapshot().await.unwrap();
+
+    assert_eq!(refused.code(), "secret.locked");
+    assert_eq!(listed.connections[0].name, "shop");
+    assert_eq!(listed.local_only, vec![saved.id.clone()]);
 }
 
 #[test]
@@ -490,6 +652,98 @@ async fn an_edit_whose_password_is_refused_keeps_the_old_host_and_the_old_passwo
     assert_eq!(
         secrets.value(&saved.id, SecretKindTag::DatabasePassword).as_deref(),
         Some("prod-secret")
+    );
+}
+
+fn server() -> ConnectionRecord {
+    let mut server = record("shop", "postgres", "shop");
+    server.host = "db.internal".to_owned();
+    server.port = 5432;
+    server
+}
+
+#[tokio::test]
+async fn a_stored_password_leaves_when_a_server_becomes_a_file_or_a_file_a_server() {
+    let file = record("notes", "sqlite", "/data/notes.db");
+    for (from, to) in [(server(), file.clone()), (file, server())] {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = RefusingSecrets::default();
+        let core = core(dir.path(), secrets.clone());
+        let library = core.library().unwrap();
+        let saved = library.save(from, with_password("old")).await.unwrap();
+        let mut changed = to;
+        changed.id.clone_from(&saved.id);
+
+        library
+            .save(changed.clone(), ConnectionSecrets::default())
+            .await
+            .unwrap();
+        assert!(secrets.held().is_empty(), "{}", changed.driver_id);
+
+        library.save(changed.clone(), with_password("new")).await.unwrap();
+        library
+            .save(changed.clone(), ConnectionSecrets::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            secrets.value(&saved.id, SecretKindTag::DatabasePassword).as_deref(),
+            Some("new"),
+            "{}",
+            changed.driver_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_password_typed_with_the_change_of_engine_is_kept_and_another_server_keeps_the_stored_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = RefusingSecrets::default();
+    let core = core(dir.path(), secrets.clone());
+    let library = core.library().unwrap();
+    let saved = library.save(server(), with_password("old")).await.unwrap();
+    let held = || secrets.value(&saved.id, SecretKindTag::DatabasePassword);
+    let mut mysql = saved.clone();
+    mysql.driver_id = "mysql".to_owned();
+    let mut file = record("notes", "sqlite", "/data/notes.db");
+    file.id.clone_from(&saved.id);
+
+    library.save(mysql, ConnectionSecrets::default()).await.unwrap();
+    let on_mysql = held();
+    library.save(file, with_password("key")).await.unwrap();
+
+    assert_eq!(on_mysql.as_deref(), Some("old"));
+    assert_eq!(held().as_deref(), Some("key"));
+}
+
+#[tokio::test]
+async fn a_change_of_engine_that_is_refused_keeps_the_server_and_its_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = RefusingSecrets::default();
+    let core = core(dir.path(), secrets.clone());
+    let library = core.library().unwrap();
+    let saved = library.save(server(), with_password("old")).await.unwrap();
+    let mut file = record("notes", "sqlite", "/data/notes.db");
+    file.id.clone_from(&saved.id);
+
+    secrets.refuse(&[], true);
+    let locked = library
+        .save(file.clone(), ConnectionSecrets::default())
+        .await
+        .unwrap_err();
+    secrets.refuse(&[SecretKindTag::SshPassword], false);
+    let ssh = ConnectionSecrets {
+        ssh_password: Some(SecretString::from("hop")),
+        ..ConnectionSecrets::default()
+    };
+    let refused = library.save(file, ssh).await.unwrap_err();
+
+    assert_eq!(locked.code(), "secret.locked");
+    assert_eq!(refused.code(), "secret.locked");
+    let snapshot = library.snapshot().await.unwrap();
+    assert_eq!(snapshot.connections[0].driver_id, "postgres");
+    assert_eq!(
+        secrets.value(&saved.id, SecretKindTag::DatabasePassword).as_deref(),
+        Some("old")
     );
 }
 
@@ -798,6 +1052,8 @@ fn through_ssh(port: u16) -> ConnectionRecord {
         username: Some("tester".to_owned()),
         jump_hosts: Vec::new(),
         auth: SshAuthTag::Password,
+        enabled: None,
+        options: None,
     });
     shop
 }
@@ -845,6 +1101,190 @@ async fn an_ssh_login_asks_the_app_about_a_host_key_it_does_not_know() {
             fingerprint,
         }
     );
+}
+
+/// Takes one password, and stands in for a PostgreSQL that refuses every login behind it.
+#[derive(Clone, Default)]
+struct Bastion {
+    tried: Arc<Mutex<Vec<String>>>,
+}
+
+impl russh::server::Handler for Bastion {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _: &str, password: &str) -> Result<russh::server::Auth, Self::Error> {
+        self.tried.lock().unwrap().push(password.to_owned());
+        Ok(match password {
+            "right" => russh::server::Auth::Accept,
+            _ => russh::server::Auth::Reject {
+                proceed_with_methods: Some((&[russh::MethodKind::Password][..]).into()),
+                partial_success: false,
+            },
+        })
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "a test is already inside its own runtime")]
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: u32,
+        reply: russh::server::ChannelOpenHandle,
+        _: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut stream = channel.into_stream();
+            let mut startup = [0; 512];
+            if stream.read(&mut startup).await.is_ok() {
+                let fields = b"SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed\0\0";
+                let length = u32::try_from(fields.len() + 4).unwrap().to_be_bytes();
+                stream.write_all(&[b"E", &length[..], fields].concat()).await.ok();
+                stream.shutdown().await.ok();
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Trusts the server's key and answers a refused SSH password with `answer`.
+#[derive(Clone)]
+struct Answering {
+    answer: &'static str,
+    remember: bool,
+    asked: Arc<Mutex<Vec<PromptRequest>>>,
+}
+
+impl HostPrompter for Answering {
+    fn prompt(&self, prompt: PromptRequest) -> PromptAnswer {
+        let values = match prompt.purpose {
+            PromptPurposeTag::SshPassword { .. } => vec![SecretString::from(self.answer)],
+            _ => Vec::new(),
+        };
+        self.asked.lock().unwrap().push(prompt);
+        PromptAnswer::Submitted {
+            values,
+            remember: self.remember,
+        }
+    }
+}
+
+/// A trusted host key is written to the home folder, so this runs in a process with one of its own.
+#[test]
+fn the_ssh_password_kept_is_the_one_the_server_took() {
+    let home = tempfile::tempdir().unwrap();
+    #[expect(clippy::disallowed_methods, reason = "a test runs its own binary")]
+    let ran = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "an_ssh_password_answered_again_in_a_home_of_its_own",
+            "--ignored",
+        ])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("SSH_AUTH_SOCK")
+        .output()
+        .unwrap();
+
+    let printed = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success() && printed.contains("1 passed"), "{printed}");
+}
+
+#[tokio::test]
+#[ignore = "needs a home folder of its own, which the_ssh_password_kept_is_the_one_the_server_took gives it"]
+#[expect(clippy::disallowed_methods, reason = "a test is already inside its own runtime")]
+async fn an_ssh_password_answered_again_in_a_home_of_its_own() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bastion = Bastion::default();
+    let tried = bastion.tried.clone();
+    let config = Arc::new(russh::server::Config {
+        keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[9; 32]))],
+        auth_rejection_time: std::time::Duration::ZERO,
+        ..russh::server::Config::default()
+    });
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (config, bastion) = (config.clone(), bastion.clone());
+            tokio::spawn(async move {
+                if let Ok(session) = russh::server::run_stream(config, stream, bastion).await {
+                    session.await.ok();
+                }
+            });
+        }
+    });
+    let typed = |ssh: Option<&str>| ConnectionSecrets {
+        database_password: Some(SecretString::from("any")),
+        ssh_password: ssh.map(SecretString::from),
+        ssh_passphrase: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = MemorySecrets::default();
+    let core = core(dir.path(), secrets.clone());
+    let library = core.library().unwrap();
+
+    // The first time the answer is not to be kept, so nothing is. The second time it is.
+    for remember in [false, true] {
+        let saved = library
+            .save(through_ssh(port), ConnectionSecrets::default())
+            .await
+            .unwrap();
+        let answering = Answering {
+            answer: "right",
+            remember,
+            asked: Arc::default(),
+        };
+        let connect = |ssh: Option<&'static str>, keep: ConnectionSecrets| {
+            core.connect_saved(
+                saved.id.clone(),
+                None,
+                typed(ssh),
+                keep,
+                Some(Box::new(answering.clone())),
+                None,
+            )
+        };
+        let keep = ConnectionSecrets {
+            ssh_password: Some(SecretString::from("wrong")),
+            ..ConnectionSecrets::default()
+        };
+
+        let refused = connect(Some("wrong"), keep).await.unwrap_err();
+
+        assert_eq!(refused.code(), "driver.auth");
+        let asked = std::mem::take(&mut *answering.asked.lock().unwrap());
+        let again = asked.last().unwrap();
+        assert!(
+            matches!(
+                &again.purpose,
+                PromptPurposeTag::SshPassword {
+                    reason: PromptReasonTag::Rejected
+                }
+            ),
+            "{again:?}"
+        );
+        assert!(again.offer_remember);
+        assert_eq!(*tried.lock().unwrap(), ["wrong", "right"]);
+        let kept = secrets
+            .0
+            .lock()
+            .unwrap()
+            .get(&(saved.id.clone(), SecretKindTag::SshPassword))
+            .cloned();
+        assert_eq!(
+            kept.map(|kept| kept.expose_secret().to_owned()),
+            remember.then(|| "right".to_owned())
+        );
+
+        tried.lock().unwrap().clear();
+        if remember {
+            connect(None, ConnectionSecrets::default()).await.unwrap_err();
+            assert_eq!(*tried.lock().unwrap(), ["right"]);
+            assert!(answering.asked.lock().unwrap().is_empty());
+        }
+    }
 }
 
 #[tokio::test]
@@ -924,14 +1364,14 @@ async fn a_tag_goes_on_several_connections_and_a_rename_reaches_all_of_them() {
         .await
         .unwrap();
     library
-        .update_tag(tag.id.clone(), "production".to_owned(), "orange".to_owned())
+        .update_tag(tag.id.clone(), "production".to_owned(), Some("orange".to_owned()))
         .await
         .unwrap();
     let snapshot = library.snapshot().await.unwrap();
 
     assert_eq!(snapshot.tags.len(), 1);
     assert_eq!(snapshot.tags[0].name, "production");
-    assert_eq!(snapshot.tags[0].color, "orange");
+    assert_eq!(snapshot.tags[0].color.as_deref(), Some("orange"));
     assert!(snapshot.connections.iter().all(|saved| saved.tags == [tag.id.clone()]));
 
     library
@@ -1039,7 +1479,7 @@ async fn a_drop_places_connections_before_another_and_reorders_favourites() {
     let dir = tempfile::tempdir().unwrap();
     let core = core(dir.path(), MemorySecrets::default());
     let library = core.library().unwrap();
-    let group = library.create_group("Work".to_owned(), None).await.unwrap();
+    let group = library.create_group("Work".to_owned(), None, None).await.unwrap();
     let mut ids = Vec::new();
     for name in ["a", "b", "c"] {
         let saved = library
@@ -1089,8 +1529,8 @@ async fn a_group_dropped_on_another_goes_inside_it_but_not_inside_itself() {
     let dir = tempfile::tempdir().unwrap();
     let core = core(dir.path(), MemorySecrets::default());
     let library = core.library().unwrap();
-    let work = library.create_group("Work".to_owned(), None).await.unwrap();
-    let staging = library.create_group("Staging".to_owned(), None).await.unwrap();
+    let work = library.create_group("Work".to_owned(), None, None).await.unwrap();
+    let staging = library.create_group("Staging".to_owned(), None, None).await.unwrap();
 
     library
         .move_groups(vec![staging.id.clone()], Some(work.id.clone()), None)

@@ -3,6 +3,7 @@ import Foundation
 // Raw values are the feature codes the entitlement carries (product.md, Feature codes).
 internal enum ProFeature: String, CaseIterable {
     case iCloudSync = "icloud_sync"
+    case serviceSync = "service_sync"
     case encryptedExport = "encrypted_export"
     case envVarReferences = "env_var_references"
     case linkedFolders = "linked_folders"
@@ -21,6 +22,8 @@ internal enum ProFeature: String, CaseIterable {
             return String(localized: "Result Charts")
         case .iCloudSync:
             return String(localized: "iCloud Sync")
+        case .serviceSync:
+            return "TablePro Sync"
         case .encryptedExport:
             return String(localized: "Encrypted Export")
         case .envVarReferences:
@@ -46,6 +49,8 @@ internal enum ProFeature: String, CaseIterable {
             return "chart.xyaxis.line"
         case .iCloudSync:
             return "icloud"
+        case .serviceSync:
+            return "arrow.triangle.2.circlepath"
         case .encryptedExport:
             return "lock.doc"
         case .envVarReferences:
@@ -68,9 +73,11 @@ internal enum ProFeature: String, CaseIterable {
         case .queryInsights:
             return String(localized: "See which queries you run most, which run slowest, and which got slower.")
         case .resultCharts:
-            return String(localized: "Turn loaded query results into native bar, line, area, and scatter charts.")
+            return String(localized: "Turn loaded rows into native bar, line, area, and scatter charts.")
         case .iCloudSync:
-            return String(localized: "Sync connections, settings, and favorites across your Macs.")
+            return String(localized: "Sync connections, settings, and saved queries across your Macs.")
+        case .serviceSync:
+            return String(localized: "Sync your connections, settings, and query history through your TablePro account, end-to-end encrypted.")
         case .encryptedExport:
             return String(localized: "Export connections with encrypted credentials.")
         case .envVarReferences:
@@ -80,7 +87,10 @@ internal enum ProFeature: String, CaseIterable {
         case .teamCatalog:
             return String(localized: "Publish connections to a shared folder your team reads from. Passwords are never included.")
         case .teamLibrary:
-            return String(localized: "Share connections and saved queries with your team through your account. Passwords are never included.")
+            return String(localized: """
+                Share connections and saved queries with your team through your account. \
+                Passwords are end-to-end encrypted, unless your team doesn't sync them.
+                """)
         case .compareSync:
             return String(localized: "Compare structure or data between two connections and generate the sync script.")
         case .dataRewind:
@@ -88,16 +98,14 @@ internal enum ProFeature: String, CaseIterable {
         }
     }
 
-    // Which plan includes a feature is the server's to say (GET /v2/pricing), so this names none.
-    var paidPlanRequirement: String {
-        String(format: String(localized: "%@ needs a paid plan"), displayName)
+    // Which plan includes a feature is the server's to say (GET /v2/pricing). Without a plan this build can name, an
+    // account that has paid hears the feature is not in its plan, never that it needs one.
+    func planRequirement(plan: String?, hasPaid: Bool) -> String {
+        if let name = plan.flatMap(AccountCodes.knownPlanName) {
+            return String(format: String(localized: "%1$@ needs a %2$@ plan"), displayName, name)
+        }
+        return hasPaid
+            ? String(format: String(localized: "%@ isn't included in your plan"), displayName)
+            : String(format: String(localized: "%@ needs a paid plan"), displayName)
     }
-}
-
-internal enum ProFeatureAccess: Equatable {
-    case available
-    case signedOut
-    case notIncluded
-    case expired
-    case refreshFailed
 }

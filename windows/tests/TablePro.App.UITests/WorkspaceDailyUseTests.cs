@@ -18,7 +18,7 @@ public sealed partial class ShellTests
         using var app = AppSession.Launch(theme);
 
         app.Find("SettingsButton").AsButton().Invoke();
-        app.Find("SettingsPage");
+        app.ShowSettingsPage("Data");
         var nullText = app.Find("NullDisplayBox").AsTextBox();
         nullText.Text = "(null)";
         app.Find("HistoryRetentionBox").AsComboBox().Select("30 days");
@@ -82,7 +82,7 @@ public sealed partial class ShellTests
     public void FindAndReplaceTakeARegularExpressionAndItsGroups(string theme)
     {
         using var app = AppSession.Launch(theme);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.FindByName("Track", app.Find("ObjectTree"));
         app.TypeInto("Query 1", "select 1 as one, 2 as two");
 
@@ -210,7 +210,7 @@ public sealed partial class ShellTests
         app.Click(app.FindMenuItem("3"), () => app.TryFindMenuItem("3") is null);
         app.TypeInto("Query 1", "CLIENT INFO");
         app.Chord(
-            () => app.Find("QueryStatus").Name.StartsWith("Rows: ", StringComparison.Ordinal),
+            () => AppSession.TextOf(app.Find("QueryStatus")).StartsWith("Rows: ", StringComparison.Ordinal),
             VirtualKeyShort.CONTROL,
             VirtualKeyShort.ENTER);
         app.WaitForCell(app.Find("ResultsGrid"), 0, 0, value => value.Contains(" db=3 ", StringComparison.Ordinal));

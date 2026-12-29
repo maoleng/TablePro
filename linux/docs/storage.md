@@ -4,69 +4,34 @@ The app's data goes to the store its shape calls for. The core's `storage` crate
 
 | Data | Backend | API |
 |---|---|---|
-| Saved connections | JSON file | `ConnectionStore` |
+| Saved connections, with their SSH and credential profiles | JSON file | `ConnectionStore` |
 | Database passwords, SSH passwords and key passphrases | `oo7`: the host's Secret Service, or the Secret portal inside Flatpak | `SecretStore`, read at each connect by `KeyringCredentials` |
-| The TablePro account's refresh token | the same keyring, or memory alone when none answers | `SecretStore` through the app's `KeyringRefreshToken`, a `tablepro_account::RefreshTokenVault` |
+| The TablePro account's refresh tokens, one per sign-in | the same keyring, or memory alone when none answers | `SecretStore` through the app's `KeyringRefreshTokens`, a `tablepro_account::RefreshTokenVaults` |
 | The account's device ID and last entitlement, or an imported offline file | JSON file | `tablepro-account` ([core ADR 0016](../../core/docs/decisions/0016-tablepro-accounts.md), [ADR 0038](decisions/0038-account-page-and-license-ask.md)) |
 | The usage data's anonymous ID and what it sent once | JSON file | `Telemetry` in the app crate ([ADR 0039](decisions/0039-usage-data.md)) |
 | Preferences and window geometry | `gio::Settings` | `AppSettings` |
-| Query history, saved queries with their folders and keywords, and favourite tables and databases | SQLite, one database ([core ADR 0017](../../core/docs/decisions/0017-favourites.md)) | `QueryHistory`, `SavedQueries`, `SavedQueryFolders`, `Favourites` |
+| Query history | SQLite, `history/history.db` | `QueryHistory` |
+| Saved queries with their folders and keywords, favourite tables and databases, and table folders | SQLite, `saved_queries.db` ([core ADR 0017](../../core/docs/decisions/0017-favourites.md)) | `SavedQueryDatabase`: `SavedQueries`, `SavedQueryFolders`, `Favourites`, `TableFolders` |
+| Team Library items, one file per server and account | JSON file | `TeamLibraryStore` |
 | Editor tab text | one file per tab | `DraftStore` |
 | Open tabs, open sessions, column layouts, filters, highlight rules | JSON files the app crate writes | `WorkspaceStore`, `OpenSessions`, `crates/app/src/persistence/` |
 
 [Where files go](#where-files-go) has the paths.
 
-## Connection metadata
-
-`ConnectionStore` holds the saved-connection list, one store per storage root:
-
-- `load_blocking`, `list_blocking`, `upsert_blocking`, `insert_after_blocking`, `update_blocking`, `remove_blocking`, `touch_last_opened_blocking`, the group and favourite operations below, `preview_import_blocking`, `apply_import_blocking` and `export_blocking` run off the GTK thread. A change holds the store's lock and an exclusive lock on `connections.json.lock` beside the list across read, change and write, and reads the file again first, so neither another thread nor another process on the same root (a second app, a hand edit, a sync tool) loses an entry to a stale copy. A lock file that cannot be made or locked (NFS without lockd, SMB) is logged and the write goes ahead on the re-read alone. A read also reads the file again, keeps the list it has when the file cannot be read, and publishes a list it finds changed. `update_blocking` changes one entry as the list holds it at the write, so a last-opened stamp from another window in between is kept.
-- A write goes through `write_document_blocking` first and the cached list changes only once it landed, so a failed write leaves both as they were. The first write over a file an older build wrote keeps a copy of it first ([Copies before a format upgrade](#copies-before-a-format-upgrade)).
-- A file that another version wrote in a newer format is refused; one in the same format is read and written whichever build wrote it.
-- `subscribe` hands out a watch of `ConnectionListSnapshot`, so every picker sees every writer's change.
-- A file that cannot be read, or that holds a format newer than this build's, leaves the store `Unavailable`, and it refuses every write until the user picks Reset (`reset_unreadable_blocking`), which moves the file aside. A file broken after the list was read is found by the next change, which refuses it the same way; a file that cannot be read at all then fails the change with `Io` and leaves the list shown. Reset reads the file first and refuses when another process already reset or rewrote it.
-- A `SavedConnection` does **not** carry a password. Secrets live in the keyring, keyed by the connection's UUID, so a rename or a new host keeps them.
-- `safe_mode` is the connection's Safe Mode level: `off`, `confirm_writes` or `read_only`. It has no default, since guessing Off would drop a guard.
-- `external_access` is what MCP clients may do on the connection: `blocked`, `read_only` or `read_write` ([ADR 0022](decisions/0022-ai-assistant-and-mcp-server.md)). A new connection starts at `read_only`. It has no default either.
-- `ai_policy` is what the AI assistant may send from the connection: `ask`, `allow` or `never`. A new connection starts at `ask`. It has no default either.
-- `query_timeout_secs` is the editor's query timeout on the connection, in seconds, with 0 for none. Left out, the connection follows the timeout in Preferences, and it is written back without one.
-- The file's `groups` list is the library's folders, a tree ([core ADR 0006](../../core/docs/decisions/0006-connection-library.md)). Each `ConnectionGroup` has an `id`, a `name` (`ConnectionGroupName`: in a connection name's form, not empty, of any length as on macOS, no control characters, which a read turns into spaces), a `parent_id` (none for a top-level group), an `order` among its siblings, and an optional `color` and `icon` (`GroupIcon`: one of the `ConnectionIcon` names, or the SF Symbol a macOS group wears, which Linux does not draw). Groups nest at most 3 levels. A new or moved group may not share a name with a sibling in any case; an imported file can still bring two that differ only in case. A group reordered inside its own parent is checked for neither rule, so two such groups, or one a hand-edited file nests deeper than 3 levels, still reorder.
-- A connection's `group_id` names its group, none for the top of the list, and its `order` is its place there. Every write numbers each group's groups and connections from 0, so a new entry, or one moved to another group, goes last there. `insert_after_blocking` saves a new entry right after another one, in that one's group, in one write; when that one is gone it is saved as `upsert_blocking` saves it. A read roots a group whose parent is missing or that sits on a cycle, keeps the first of two entries with one id, and moves a connection whose group is missing to the top.
-- `create_group_blocking`, `rename_group_blocking`, `set_group_color_blocking`, `set_group_icon_blocking`, `move_groups_blocking` (to another parent, before a sibling), `delete_group_blocking`, `move_connections_blocking` (to a group, before a connection) and `move_connections_to_group_named_blocking` change the tree. Each refuses what would break it with a `StorageError` carrying a stable code: `GroupNotFound`, `GroupExists`, `GroupNameTaken`, `GroupCycle`, `GroupTooDeep`, `ConnectionNotFound`. Deleting a group deletes the groups inside it and moves their connections to the top of the list. `GroupTree::can_place` and `GroupTree::can_create_in` apply the same parent, cycle and depth rules without writing, so the app can turn off a move or a New Subgroup the store would refuse.
-- `favorites` lists the favourite connections in their order. `add_favorites_blocking` adds or moves some before a given one, `remove_favorites_blocking` takes them off, and deleting a connection drops it. `ConnectionList::recent` is the opened connections, newest first, without the favourites.
-- The Linux app's picker and the window's tree show the groups as a tree in the library's order, empty ones too, each group's subgroups above its connections. Only the Move to Group menus and the search results name a group by its path from the top, such as `Work / Staging`. The picker also has a Favourites section, in the favourites' order, and a Recent section with the last 5 connections opened, favourites left out. New Group makes a group at the top and New Subgroup makes one inside a group, up to 3 levels. Groups and connections move by drag and drop, or with Move Up and Move Down.
-- The file's `tags` list holds every `ConnectionTag`: an `id`, a `name` (`ConnectionTagName`: in a connection name's form, 1 to 32 characters, no control characters, cleaned on read as a group's is and cut to 32) and a `color` from the same palette as `color`. No two tags share a name in any case: `create_tag_blocking` and `update_tag_blocking` refuse one with `TagNameTaken`.
-- A connection's `tags` are ids from that list. Every write drops an id the list lacks and a repeated one, so `delete_tag_blocking` takes the tag off every connection in the same write, and a connection saved with a tag deleted meanwhile loses it.
-- `icon` is one of the `ConnectionIcon` names. The app draws each with a symbolic icon from the theme (`crates/app/src/ui/icons.rs`).
-- A connection's `name` is stored and compared as the list shows it: characters that show as nothing (U+200B, U+FEFF) dropped, control characters and every other space (U+00A0, U+2007) as a plain space, no blanks around it, and in Unicode NFC, so a name that looks like a saved one is the same name. Tag and group names take the same form.
-- A stored group or tag name made only of invisible characters, which macOS accepts for a group, reads as its Unicode escapes, so the group still shows. A new name of that kind is refused.
-- An import is previewed first: `preview_import_blocking` works out every entry as it will be saved and writes nothing, the app shows each one with its host, and `apply_import_blocking` writes that result, or refuses with `ImportOutdated` when the list changed in between. For an added entry the preview also names its SSH server and a TLS mode looser than a new connection's; for an updated one, the name it had when the file renames it (`ImportChange::Updated`, `renamed_from`). An imported entry never takes a name another entry holds or held before the import, whatever order the file lists them in. An updated entry whose name the file keeps keeps it, even when another entry has the same one.
-- On import, a tag is matched by id, then by name in any case, and added only when neither matches, so importing a file twice leaves one tag of each name. A tag matched by id takes the file's colour, and its name unless another tag has it. A connection updated by an import takes the file's tags and icon.
-- On import, a group is matched by id, then by the exact name under the same parent, then by that name in any case among the groups the list had before the import, and otherwise added last in its place. So a file's own `Work` and `work` stay two groups, as a read of that file gives. A group matched by id keeps its place and takes the file's colour, icon, and name unless a sibling has it. Those renames come first, so a name one of them frees or takes decides how the rest match, whatever order the file lists them in. A group the file nests below the third level is not added: it and the groups under it map to the third-level group above them, so their connections land there, as macOS cuts the path. A connection updated by an import takes the file's group, going last there when the group changed; an added one keeps the file's order after the list's own. The file's favourites are added, and an import never removes one.
-- An edit, a copy or a move to another group goes through the app's `SavedConnectionEditor`, which writes the keyring first. A copy is saved with `insert_after_blocking`, right after its original, as on macOS. A refused secret stops before the list changes, and the secrets of a copy whose entry did not land are deleted again. Edits and copies run one at a time, so two windows editing one connection never leave the host of one with the password of the other.
-
-### SSH settings
-
-`SavedConnection.ssh` holds an optional `SavedSshConfig`:
-
-- `host`, plus optional `port` and `username`. Leaving them out lets `~/.ssh/config` decide.
-- `jump_hosts`: `[user@]host[:port]` entries, empty for a direct connection.
-- `auth`, tagged by `kind`: `agent`, `private_key` (optional `path` and `has_passphrase`), `password` or `keyboard_interactive`.
-
-SSH passwords and key passphrases sit in the keyring next to database passwords. The system OpenSSH client runs every combination ([ADR 0013](decisions/0013-openssh-client-transport.md)), and asks for a missing secret through the app's prompts.
-
 ## Passwords in the keyring
 
 `SecretStore` (`tablepro_linux_platform`) is the app's `SecretVault`: `store`, `load`, `relabel`, `delete_kind` and `delete_connection`, keyed by connection id and `SecretKind`, with the secret as a `SecretString`. It is also the app's `SecretItems`, which holds the MCP access token and the AI providers' API keys and labels them through the app's `SecretItemLabeler`.
 
-Backed by the [`oo7`](https://crates.io/crates/oo7) crate ([ADR 0004](decisions/0004-libsecret-secret-storage.md)). Outside Flatpak it talks to the host's Secret Service over D-Bus, which GNOME Keyring and KWallet both implement. Inside Flatpak it keeps the items in oo7's encrypted file keyring in the sandbox, at the path and with the key oo7's own `Keyring::new` uses, so items saved by earlier builds still read. The store asks the Secret portal for that key itself, because ashpd's `secret::retrieve` ignores the request's Response and waits for good on a refused request. A refused request is `Locked`, a cancelled one `UnlockDismissed`; the Response gives no reason, so a missing login keyring also reads as locked. The unlock prompt the portal's backend shows has no time limit, and the store waits up to five minutes for an answer. Without the portal, the store reports `PortalUnavailable` rather than trying the Secret Service, which the sandbox cannot reach anyway.
+Backed by the [`oo7`](https://crates.io/crates/oo7) crate ([ADR 0004](decisions/0004-libsecret-secret-storage.md)). Outside Flatpak it talks to the host's Secret Service over D-Bus, which GNOME Keyring and KWallet both implement. Inside Flatpak it keeps the items in oo7's encrypted file keyring in the sandbox, at the path and with the key oo7's own `Keyring::new` uses, so items saved by earlier builds still read. The store asks the Secret portal for that key itself, so it can limit the wait and zero the key after use. A refused request is `Locked`, a cancelled one `UnlockDismissed`; the Response gives no reason, so a missing login keyring also reads as locked. The unlock prompt the portal's backend shows has no time limit, and the store waits up to five minutes for an answer. Without the portal, the store reports `PortalUnavailable` rather than trying the Secret Service, which the sandbox cannot reach anyway.
+
+The file keyring is written whole on every change. When a write fails, oo7 0.7 drops the replaced item from memory, so the store stops using that handle and reopens the keyring from disk on the next call. The item on disk keeps its old password and label.
 
 Notes:
 
 - Schema name: the application id plus `.Password`, so `app.tablepro.TablePro.Password` for an installed build and `app.tablepro.TablePro.Devel.Password` for a development one. Neither reads the other's secrets. Attributes: `xdg:schema`, `connection-id` and `kind` (`db_password`, `ssh_password`, `ssh_passphrase`).
 - The MCP server's access token is one item of its own, with `xdg:schema` and `kind` `mcp_token` and no `connection-id`, so deleting a connection never matches it. It is made on the server's first start and replaced from Preferences.
 - Each AI provider's API key is one item, with `xdg:schema`, `kind` `ai_api_key` and `provider` (`anthropic`, `openai` or `openai-compatible`) and no `connection-id`. Preferences > AI stores and removes it; the assistant reads it before each request.
-- The TablePro account's refresh token is one item, with `xdg:schema` and `kind` `account_refresh_token` and no `connection-id`. The server rotates it on every refresh, and each one replaces the item. Sign-out deletes it. When no keyring takes it, it lives in memory until the app quits and the next launch starts signed out; the item the keyring held before is deleted then, since the server refuses a rotated token.
+- Each sign-in's refresh token is one item, with `xdg:schema`, `kind` `account_sign_in_token`, `sign_in` the core's 16-hex `SignInKey` of the server and the account file, and no `connection-id`, so a company server's token never lands in tablepro.app's ([ADR 0051](decisions/0051-company-server-sign-in-and-the-policy-file.md)). The server rotates it on every refresh, and each one replaces the item. Sign-out deletes it. Builds before 0051 kept one item, `kind` `account_refresh_token`; tablepro.app's sign-in moves it to its own item on its first load and deletes it. When no keyring takes it, it lives in memory until the app quits and the next launch starts signed out; the item the keyring held before is deleted then, since the server refuses a rotated token.
 - Labels name the kind and the target, for example `TablePro database password for app@db.example.com:5432/shop`, so the item is identifiable in Seahorse on a host install. Under Flatpak the items sit in the app's own file keyring.
 - The store unlocks the keyring and the item before reading. A locked keyring otherwise looks exactly like a connection with no saved password.
 - Failures are typed (`SecretError`): a dismissed prompt, a locked keyring, a missing service, a missing portal and a bad encoding each get their own message and their own next step.
@@ -95,7 +60,7 @@ it cannot depends on whether someone is there to answer:
   reconnects use (`KeyringCredentials::keeping_session_secrets`). Otherwise a
   reconnect would log in with the stored copy the server refused.
 - Background reconnects run unattended and never ask. A missing secret parks
-  the session until the user presses Retry, which runs attended.
+  the session until the user presses Try Again, which runs attended.
 - A typed secret lives in a `SecretString`, and the prompt clears its rows
   as it hands the answer over.
 
@@ -138,10 +103,12 @@ nothing reaches outside it.
 | `column_layouts_file()` | `$XDG_CONFIG_HOME/<dir>/column_layouts.json`: each table's column layout (order, hidden columns, widths the user set) |
 | `filter_settings_file()` | `$XDG_CONFIG_HOME/<dir>/filter_settings.json`, version 2: each table's filter, and the schemas each connection's sidebar lists, per database. Version 1 had no sidebar filters |
 | `highlight_rules_file()` | `$XDG_CONFIG_HOME/<dir>/highlight_rules.json`: ordered rules for each table |
-| `history_database()` | `$XDG_STATE_HOME/<dir>/history.db` |
+| `history_folder()` | `$XDG_STATE_HOME/<dir>/history`: the query history with its WAL, its shared memory file and its upgrade copies, and nothing else |
+| `history_database()` | `$XDG_STATE_HOME/<dir>/history/history.db`: the query history |
+| `saved_query_database()` | `$XDG_STATE_HOME/<dir>/saved_queries.db`: saved queries, their folders, favourites and table folders |
 | `workspaces_dir()` | `$XDG_STATE_HOME/<dir>/workspaces`: one file per session, and `open-sessions.json`: the sessions open at the last quit as `windows`, one list of keys per window, windows in the order of their first recorded session and keys in the order each window adopted them |
 | `drafts_dir()` | `$XDG_DATA_HOME/<dir>/drafts` |
-| `snippets_dir()` | `$XDG_DATA_HOME/<dir>/snippets`: the user's SQL editor snippets, made when Preferences opens it ([README](../README.md#snippets)) |
+| `snippets_dir()` | `$XDG_DATA_HOME/<dir>/snippets`: the SQL editor snippets earlier builds read, which one launch copies into saved queries and nothing reads after ([ADR 0050](decisions/0050-snippets-move-into-keyword-saved-queries.md)) |
 | `crashes_dir()` | `$XDG_STATE_HOME/<dir>/crashes`: crash reports ([error-handling.md](error-handling.md#crashes)) |
 | `telemetry_file()` | `$XDG_STATE_HOME/<dir>/telemetry.json`: the usage data's random `anonymous_id`, the account PostHog knows the install as (`identified`), the day `app_opened` last went out (`opened_on`) and the events sent once per install (`sent_once`). Written only by a build with a PostHog key, once the user shares usage data |
 | `account_file()` | `$XDG_STATE_HOME/<dir>/account.json`, version 1: the `device_id` this machine has on the TablePro account, the last `entitlement` token, which is signed and verified again on read, and the `account_id` it names, kept once the token expires so an offline file of another account is still refused. `offline_only` marks an offline file imported with no sign-in: the launch then never opens the keyring, and a file that no longer verifies is removed. A file of another version reads as empty, and the device is registered again. Sign-out removes it. Without it, a launch never opens the keyring for the account |
@@ -150,184 +117,6 @@ nothing reaches outside it.
 development one, so `cargo run` never writes over an installed build's
 files. `StoragePaths::under(root, ..)` builds the same layout under a
 temporary root, which is how the tests stay off the developer's own data.
-
-## Writing files
-
-Everything private goes through `tablepro_storage::fs`:
-
-- `ensure_private_dir` creates the directory tree and sets the leaf to
-  exactly 0700. `DirBuilder::mode` only applies to directories the call
-  creates, so an existing 0755 directory still needs the explicit chmod.
-- `ensure_user_dir` creates a folder the user fills, such as the snippets
-  folder, and what is missing above it as 0700, and leaves one that
-  exists as it is: it may be a link to a folder other tools share.
-- `write_private_blocking` writes a 0600 temporary file beside the target,
-  syncs it, renames it over the target and syncs the directory: a reader
-  sees the old file or the new one, never a mix, and the new one survives
-  a power cut. The rename replaces a symbolic link rather than its target,
-  and the new file is 0600 whatever mode the old one had.
-- `append_private_blocking` appends to a file it creates 0600 when absent,
-  for the crash report, which a second panic adds to.
-- `document::write_document_blocking` encodes a versioned document and
-  writes it with `write_private_blocking`, after keeping a copy of a file
-  an older build wrote ([Copies before a format upgrade](#copies-before-a-format-upgrade)).
-  Every store writes its documents through it.
-- `create_private_file_if_missing` pre-creates an empty 0600 file. SQLite
-  creates its database, WAL and SHM with the umask mode, so pre-creating
-  the database is what keeps all three off world-readable.
-
-These calls block on `fsync`, so async callers run them through
-`Tasks::spawn_blocking_task`, never on the GTK thread.
-
-## Query history schema
-
-`QueryHistory` is the query history and, in the same database, the saved
-queries (`QueryHistory::saved_queries`). It opens `history.db` with one
-pooled connection in WAL mode, with sqlx's statement logging off, since
-query text is the user's own SQL. It links the system SQLite: the trigram
-tokenizer needs 3.34 or later, and `trigram_index_available_on_system_sqlite`
-fails against an older one.
-
-`core/crates/storage/migrations/` holds the schema as sqlx migrations, embedded
-at compile time with `sqlx::migrate!` and run by `QueryHistory::open`.
-`20260914000000_create_history.sql` creates the `history` table with
-`query_folded`, the trigram index `history_search` over it,
-`history_page_idx` on `(pinned DESC, executed_at DESC, id DESC)` for
-paging, and the `saved_queries` table. Favorites metadata, ordering, coherent reads
-and mutation notifications follow [core ADR 0017](../../core/docs/decisions/0017-favourites.md).
-
-**An applied migration is never edited.** Each change is a new timestamped
-file with its own fixture test. Editing one in place changes its checksum,
-which makes sqlx refuse every database that already applied it.
-
-A database carrying a migration this build does not have is refused with
-`StorageError::HistoryNewerThanApp` and nothing is written, so a build never
-changes a schema newer than its own. A database at the same schema is read
-and written by any build. Any other migration failure is
-`StorageError::HistoryMigration`.
-
-Before a migration runs on a database that already has some, `open` keeps a
-copy of it ([Copies before a format upgrade](#copies-before-a-format-upgrade)).
-
-`QueryHistory::record` refuses a query over 1 MiB with
-`StorageError::TooLarge`.
-
-`QueryHistory::prune(retention_days)` removes unpinned rows in two passes:
-first anything past the retention window, then anything past
-`MAX_UNPINNED_ENTRIES` (100,000), oldest first. Pinned rows survive both.
-When it deleted anything it runs FTS5 `optimize`, because the delete
-triggers otherwise leave tombstones that grow the index as the table
-shrinks. It returns a `PruneReport { expired, over_cap }`.
-
-### Searching the history
-
-`QueryHistory::search_page(&HistoryQuery, HistoryPageRequest)` finds
-entries that hold every search term anywhere, in any case. Each row keeps
-its query lowercased by Unicode rules in `query_folded`, which SQLite's
-`lower()` cannot do, so the app writes it. `history_search`,
-an FTS5 trigram index over that column, answers a term of three
-characters or more as a quoted phrase, so quotes and FTS5 operators stay
-literal; a shorter term goes through `instr`.
-
-`HistoryQuery` also narrows by connection, by `StatusFilter` and by a
-start time. A cancelled run is stored with `success = 0`, so Failed leaves
-it out explicitly.
-
-A page is read by keyset on `(pinned, executed_at, id)`, newest first
-with pinned entries ahead, never by offset. The request's limit is clamped
-to `MAX_PAGE_SIZE` (1,000), one row past it says whether another page
-exists, and `HistoryPage::next` is the `HistoryCursor` the next page
-starts after. Rows recorded while the user scrolls never shift a page, and no
-row shows twice. Cursors compare as the query orders rows, so the dialog
-can tell whether a re-pinned entry falls in the pages already read.
-
-### Deleting and restoring
-
-- `delete_returning(ids)` deletes in one transaction, 500 ids to a
-  statement, and returns the entries it removed. An id already gone is
-  skipped.
-- `restore(entries)` puts them back under their own ids, pinned as they
-  were and folded again; the insert trigger indexes them. The history
-  dialog deletes at once and offers Undo in a toast, which is this pair.
-- `clear_all` empties the history, pinned entries included.
-- `delete_for_connection` removes one connection's entries, pinned ones
-  included, for a connection deleted along with its history, then runs
-  `optimize` as a prune does.
-- A deletion the user asks for (`delete_returning`, `clear_all`,
-  `delete_for_connection` and the saved queries' `delete` and
-  `delete_for_connection`) reaches each copy an upgrade kept before the
-  database, so a copy that fails leaves the database as it was and an Undo
-  never loses its entries. `prune` trims the copies after its own deletes.
-  Either way `trim_upgrade_copies` also makes each copy hold no history entry
-  or saved query the database no longer has. It
-  attaches the database and deletes the rest in one transaction with
-  `secure_delete` on, optimizing the copy's full-text indexes, so the words
-  leave its blocks and freed pages together. A copy that cannot be trimmed,
-  being damaged, is deleted, and so is what a crash left of one: an unfinished
-  copy, a temporary file and the journals of a copy that is gone.
-- `connections_with_history` lists each connection the history holds
-  under the name of its latest run, so a renamed connection shows once.
-
-### Following the saved queries
-
-The Favorites sidebar and Saved Queries dialog follow the shared revision
-feed from one `QueryHistory` ([core ADR 0017](../../core/docs/decisions/0017-favourites.md)).
-A write from any window, an import or a deleted connection refreshes every list.
-The sidebar reads queries and folders as one snapshot. Each list rejects replies
-from an older read. Selection and folder expansion stay with their record IDs
-during a refresh and clear when the front connection changes. Confirmed saves,
-renames, moves and deletions hold the process until the write finishes.
-
-The editor first inserts without replacement and asks for confirmation if the
-name is taken. Confirmed replacement updates the same row id. The existence check
-and write share a transaction, so simultaneous saves report which one
-replaced the query. Renames update only the stored name and modification
-time, leaving newer SQL and the connection identity intact.
-
-Unsaved database files use a UUID derived from their canonical URI, so queries
-stay in the same scope after reopening the file. Queries saved by older builds
-with a temporary file identity remain available in the Saved Queries dialog.
-
-### What goes into the history
-
-`HistoryService::record` is the one way in, for editor runs, saves and
-imports. It records nothing while `save-query-history` is off, or when the
-connection has no dialect, such as while its link is down. Otherwise the
-dialect's `history_recording` decides, reading the SQL with the editor's own
-script lexer:
-
-- A statement that can carry a credential withholds the whole entry. Each
-  engine lists its own in a `CredentialRules`: logins, roles, keys and links
-  to other servers (`CREATE USER`, `CHANGE MASTER`), statements that do so
-  only with a given word (`GRANT ... IDENTIFIED`), and functions or engines
-  that take a password (`dblink`, `OPENROWSET`, `s3`). A routine body is
-  read for the statements inside it, whether dollar-quoted or, on
-  PostgreSQL, a plain string after `DO` or `AS`. So is every string of a
-  script that hands the server text to run (T-SQL `EXEC` and
-  `sp_executesql`, MySQL `PREPARE ... FROM` and `EXECUTE IMMEDIATE`,
-  PL/pgSQL `EXECUTE`) or stores a string in a T-SQL or MySQL `@` variable,
-  since the text may reach them through a variable, in this run or a later one.
-  On SQL Server a named argument whose name holds `password`, `passwd` or `pwd`
-  withholds the entry whatever the procedure. The text is read every
-  way the server may read it: with and without backslash escapes, and
-  with each MySQL `/*!` comment run or skipped as each server version
-  would.
-- A string, quoted name or comment that never closes withholds it too, since
-  what is inside a literal is then a guess.
-- Redis commands carry a password in their arguments, so their rules read the
-  command and its options rather than its words: `AUTH`, `HELLO ... AUTH`,
-  `MIGRATE ... AUTH`, `ACL SETUSER`, `CONFIG SET` of a password parameter,
-  `SENTINEL SET` and a script that names one of them
-  ([redis.md](drivers/redis.md#the-editor)).
-- MongoDB statements are read the same way, from their tokens:
-  `createUser`, `updateUser`, `changeUserPassword`, `auth`, `connect`,
-  `Mongo`, by name or in brackets, a `pwd`, `password` or
-  `passwordDigestor` key, and a string
-  holding a connection string with a password
-  ([mongodb.md](drivers/mongodb.md#the-editor)).
-
-An entry is kept whole or not at all, never rewritten to cut a secret out.
-Turning the setting off keeps what is already there; Clear removes it.
 
 ## App preferences with `gio::Settings`
 
@@ -349,6 +138,7 @@ The schema id is the application id and the path follows it: `app.tablepro.Table
 | `show-invisible-characters` | `b` | `true` | |
 | `grid-wrap-text` | `b` | `false` | What a new tab's grid opens with; an open tab keeps its own |
 | `auto-show-inspector` | `b` | `false` | |
+| `filter-mode` | `s` | `rules` | rules, typed; what a table tab's filter was last switched to |
 | `row-copy-format` | `s` | `rows` | rows, rows-headers, json, csv, csv-headers, markdown |
 | `default-sort` | `s` | `none` | `none`, `primary-key`, `first-column` |
 | `default-sort-direction` | `s` | `ascending` | `ascending`, `descending` |
@@ -357,7 +147,10 @@ The schema id is the application id and the path follows it: `app.tablepro.Table
 | `null-display` | `s` | `NULL` | Displayed as at most 20 characters, without control characters; blank uses NULL |
 | `confirm-bulk-delete` | `b` | `true` | |
 | `restore-session` | `b` | `true` | |
+| `show-system-databases` | `b` | `false` | Whether the sidebar lists the databases a server keeps for itself ([ADR 0060](decisions/0060-a-servers-databases-are-listed-under-its-connection.md)) |
+| `active-project` | `s` | empty | The id of the project the lists show; empty, or an id no project has, is All Connections ([core ADR 0067](../../core/docs/decisions/0067-connection-projects.md)). Per device, never in `connections.json` |
 | `last-seen-version` | `s` | empty | |
+| `snippets-moved` | `b` | `false` | Set once the snippets folder's files are saved queries ([ADR 0050](decisions/0050-snippets-move-into-keyword-saved-queries.md)) |
 | `share-usage-data` | `b` | `true` | |
 | `usage-days` | `u` | `0` | |
 | `last-usage-day` | `s` | empty | `YYYY-MM-DD` |
@@ -413,62 +206,6 @@ High-churn keyed data stays in files: column layouts, per-table filters, highlig
 
 Column layouts, filters and highlight rules use the session identity from `WorkspaceFileName`: a saved connection UUID, that UUID plus a digest of the sibling database name, or a digest of the canonical file URI. Existing saved UUID keys keep their spelling. A schema and table name complete the key. Opening a file again uses the same key; tables with the same name in different databases stay separate. Deleting a saved connection also removes its sibling database keys.
 
-`StateFile` holds these small versioned documents in memory and writes the latest snapshot through the core's `LatestWinsWriter` and `write_document_blocking`. `flush` waits for a write attempt and returns its failure. A failed write keeps the latest state in memory. Each window shows a notice with Retry, which writes that latest state again. A successful write dismisses the notice. Closing the last window waits until every pending settings edit is saved. It checks again after workspace prompts, so concurrent window closes cannot skip the check. If local changes cannot be saved, it offers Retry, Keep Open or Close Without Saving. Consent to close without saving applies only to the settings revision shown. Newer or unreadable files stay protected and offer no write retry. An untouched protected file does not prevent closing.
+`StateFile` holds these small versioned documents in memory and writes the latest snapshot through the core's `LatestWinsWriter` and `write_document_blocking`. `flush` waits for a write attempt and returns its failure. A failed write keeps the latest state in memory. Each window shows a notice with Try Again, which writes that latest state again. A successful write dismisses the notice. Closing the last window waits until every pending settings edit is saved. It checks again after workspace prompts, so concurrent window closes cannot skip the check. If local changes cannot be saved, it offers Try Again, Keep Open or Close Without Saving. Consent to close without saving applies only to the settings revision shown. Newer or unreadable files stay protected and offer no write retry. An untouched protected file does not prevent closing.
 
 Highlight rules are restored before the table grid starts reporting edits. A query result has no table identity, so its rules live only until the next run. The grid behavior is in `../ARCHITECTURE.md`, Highlight rules.
-
-## Errors
-
-`StorageError` is the crate's `thiserror` enum:
-
-- Files: `Io` and `Permissions` with the path, `Write` with the path and GLib's error, `Serde`, `DocumentUnavailable` for a JSON document that cannot be used, and `DraftNotUtf8`.
-- `Schema` with a reason: a Reset of a connection list that is readable, a name `DraftScope::new` refuses, or, from `tablepro-session`, a connections write task that failed.
-- The history database: `Database`, `HistoryNewerThanApp`, `HistoryMigration`, and `TooLarge` for a query over the size limit.
-- The saved queries: `EmptyName`, `NotFound`, and `TooLarge` for a name or query over its limit.
-- `Encode` for a history CSV export.
-- `NotInitialised` and `Settings` are declared, but nothing returns them: `AppSettings` returns its own `SettingsError`.
-
-A keyring failure is a `SecretError` from `tablepro-core`, not a `StorageError`; `KeyringError::Secret` carries it. UI code matches on the variants to say something useful, never the raw `Display` text. See [error-handling.md](error-handling.md).
-
-## Changing a format
-
-- A JSON document is a `VersionedDocument` with a `version` field. Every document starts at version 1 with no upgrade step: builds before the first release left no format to read ([ADR 0033](decisions/0033-no-compatibility-with-pre-release-states.md)). A new shape bumps its `VERSION` and appends a step to its `UPGRADES`, which turns a file of the version before into the new shape. `decode_document` runs an older file through every step it is behind, oldest first, so a user who skipped releases keeps their data. A step that shipped is never changed or dropped.
-- One exception: an optional field marked `#[serde(default, skip_serializing_if = ...)]` keeps the version. A file without it reads as before, and an older build reads a file with it and drops the field, while a bumped version would make that build refuse the file. The workspace file's editor tab took `database`, then `name`, `ordinal` and `untitled` this way.
-- The upgrade happens in memory. The file stays as it was until the next save, which keeps a copy of it and then writes the current version ([Copies before a format upgrade](#copies-before-a-format-upgrade)).
-- A file older than the first step, one a step cannot read, or one in a format newer than the build's is never written over. The connection list and a workspace wait for the user's Reset, which moves the file aside; the smaller state files move an unusable file aside themselves.
-- Each released version of the connection list and the workspace file has a golden file that a test reads into the model it was written from: `core/crates/storage/tests/fixtures/connections-v1.json` and `crates/app/tests/fixtures/workspace-v1.json`. Once a release ships it, a fixture is never edited. A format change adds the new version's fixture and updates the expected models of the old ones, which then read through the upgrade.
-- The history database moves forward by sqlx migration: a new timestamped file under `core/crates/storage/migrations/` with its own fixture test, never an edit to an applied one.
-- Update this page, and add a fragment to the Linux changelog.
-
-## Copies before a format upgrade
-
-A file an older build wrote is copied beside itself before the first write
-that replaces it with a newer format ([core ADR 0012](../../core/docs/decisions/0012-copies-before-a-format-upgrade.md)):
-
-- The copy is `<file>.v<version>-<unix seconds>`, with `-<n>` after it for a
-  second copy in the same second, such as `connections.json.v1-1762300000`.
-  `<version>` is the format the copy
-  holds, the document's `version` or the history's newest migration.
-- `tablepro_storage::upgrade_copies` makes them. A JSON document's copy is its
-  bytes as read, written 0600 by `write_private_blocking`; a copy whose bytes
-  match the newest one is not made again. The history's is `VACUUM INTO` through
-  the open connection, so it holds what the WAL holds too, into a 0600
-  `.partial` file. Its full-text indexes are then optimized with `secure_delete`
-  on, since `VACUUM INTO` copies the words of entries deleted before, and only
-  then is it synced and renamed into place.
-- Each file keeps its newest 3 copies (`KEPT_PER_FILE`); a new one deletes the
-  oldest past that.
-- A copy of a session's tabs names their editor drafts and holds none of their
-  text. Drafts have no format version, so the older build reads them as they
-  are now; a tab closed since the copy comes back without its text.
-- Every write of the connection list first takes the connections it no longer
-  has out of each copy of `connections.json`, and deletes a copy it cannot
-  read that way; a failed trim fails the write, so the next one tries again. Deleting
-  a connection deletes the copies of the column layout, filter and highlight rule files, which
-  name its tables and values.
-- A copy that cannot be made fails the write or the open, and the file is
-  left as it was. The error names the copy's path.
-- Reading never makes a copy. Nothing restores one on its own:
-  [troubleshooting.md](troubleshooting.md#after-a-downgrade) has the steps.
-- `upgrade_copies` tests the hook with a synthetic version bump of a document
-  and of a migration list, so it needs no format the app shipped.

@@ -3,6 +3,7 @@
 //  TablePro
 //
 
+import AppKit
 import SwiftUI
 
 internal enum NoticeSeverity: Equatable, Sendable {
@@ -11,9 +12,11 @@ internal enum NoticeSeverity: Equatable, Sendable {
     case success
     case info
 
+    // Error and warning differ by shape, not only hue: nothing is told by color alone.
     internal var symbolName: String {
         switch self {
-        case .warning, .error: "exclamationmark.triangle.fill"
+        case .warning: "exclamationmark.triangle.fill"
+        case .error: "xmark.octagon.fill"
         case .success: "checkmark.circle.fill"
         case .info: "info.circle"
         }
@@ -25,6 +28,16 @@ internal enum NoticeSeverity: Equatable, Sendable {
         case .error: .red
         case .success: .green
         case .info: .secondary
+        }
+    }
+
+    // The same hues for a mark AppKit draws.
+    internal var nsTint: NSColor {
+        switch self {
+        case .warning: .systemOrange
+        case .error: .systemRed
+        case .success: .systemGreen
+        case .info: .secondaryLabelColor
         }
     }
 }

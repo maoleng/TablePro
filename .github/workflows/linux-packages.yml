@@ -20,12 +20,16 @@ name: Linux packages
 # release-linux.yml calls this workflow in a dry run, and the tag of that
 # commit publishes what it built, the source packages to the PPA.
 # ci.yml calls it when a change touches what the packages declare or how they
-# build (the packages suite), x86_64 only. nightly.yml calls it with the
+# build (the packages suite), x86_64 only and quick: one .deb and one .rpm,
+# without the test suites build-linux.yml runs beside it. nightly.yml calls it with the
 # Flatpak every night, and with arm64 on Sundays. A run by hand can add both.
 # Given a release tag, it packages that release's tarballs instead, with
 # the packaging from this checkout, for a PPA upload with a new revision.
 # Only release-linux.yml passes the PostHog key, so every other run builds
 # packages that send no usage data.
+# linux-zig-packages.yml calls it with zig-packages, after it built the
+# zig0.17 packages in the same run, to build the .deb and .rpm with those
+# instead of the published ones; every artifact name then ends in -zig.
 
 on:
   workflow_dispatch:
@@ -40,6 +44,10 @@ on:
         default: false
   workflow_call:
     inputs:
+      quick:
+        description: Build one .deb and one .rpm, for the oldest Ubuntu series and Fedora release, without the test suites.
+        type: boolean
+        default: false
       deb-runners:
         description: JSON list of runners; each series' .deb is built once per runner architecture.
         type: string
@@ -73,6 +81,14 @@ on:
         description: Days the tarballs, source packages, packages and Flatpak repositories are kept, 0 for the repository's default.
         type: number
         default: 0
+      zig-packages:
+        description: Build the .deb and .rpm with the zig0.17 packages linux-zig-packages.yml uploaded in this run, not the published ones.
+        type: boolean
+        default: false
+
+env:
+  # A CI run can call this workflow twice, once from linux-zig-packages.yml, and artifact names are the run's.
+  ARTIFACT_SUFFIX: ${{ inputs.zig-packages && '-zig' || '' }}
 
 permissions:
   contents: read
@@ -93,11 +109,16 @@ jobs:
           persist-credentials: false
       - name: Read release-matrix.json
         id: read
+        env:
+          QUICK: ${{ inputs.quick }}
         run: |
           python3 - >> "$GITHUB_OUTPUT" <<'EOF'
           import json
+          import os
           with open("linux/build-aux/packaging/release-matrix.json", encoding="utf-8") as file:
               matrix = json.load(file)
+          if os.environ["QUICK"] == "true":
+              matrix["ubuntu"], matrix["fedora"] = matrix["ubuntu"][:1], matrix["fedora"][:1]
           print("ubuntu-series=" + " ".join(ubuntu["series"] for ubuntu in matrix["ubuntu"]))
           print("fedora=" + json.dumps(matrix["fedora"]))
           EOF
@@ -107,7 +128,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: ubuntu:26.04
+      image: mirror.gcr.io/library/ubuntu:26.04
     steps:
       # Before the checkout: without git, actions/checkout downloads a
       # tarball, which leaves no .git for make-dist.sh to archive.
@@ -130,7 +151,7 @@ jobs:
         run: linux/build-aux/packaging/fetch-release-sources.sh --install-deps "$GITHUB_REPOSITORY" "$TAG" _packages/sources
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-sources
+          name: linux-sources${{ env.ARTIFACT_SUFFIX }}
           path: _packages/sources
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
@@ -141,7 +162,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: ubuntu:26.04
+      image: mirror.gcr.io/library/ubuntu:26.04
     env:
       # Every Ubuntu series the PPA builds for.
       UBUNTU_SERIES: ${{ needs.matrix.outputs.ubuntu-series }}
@@ -153,7 +174,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-sources
+          name: linux-sources${{ env.ARTIFACT_SUFFIX }}
           path: _packages/sources
       - name: Build an unsigned source package for each series
         id: build
@@ -176,7 +197,7 @@ jobs:
           echo "series=[$series]" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-source-package
+          name: linux-source-package${{ env.ARTIFACT_SUFFIX }}
           path: _packages/source
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
@@ -200,11 +221,19 @@ jobs:
       - uses: ./.github/actions/linux-package-disk
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-source-package
+          name: linux-source-package${{ env.ARTIFACT_SUFFIX }}
           path: _packages/source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.zig-packages
+        with:
+          name: linux-zig-deb-${{ matrix.series }}-${{ runner.arch }}
+          path: _packages/zig
       - name: Build offline, test and lint the package
         env:
+          SKIP_TESTS: ${{ inputs.quick && '1' || '' }}
           SERIES: ${{ matrix.series }}
+          UBUNTU_IMAGE: mirror.gcr.io/library/ubuntu
+          ZIG_PACKAGES: ${{ inputs.zig-packages && '_packages/zig' || '' }}
         run: |
           changes="$(grep -l -x "Distribution: $SERIES" _packages/source/*_source.changes)"
           linux/build-aux/packaging/build-deb.sh "${changes%_source.changes}.dsc" _packages/deb
@@ -212,7 +241,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-deb-testlog-${{ matrix.series }}-${{ runner.arch }}
+          name: linux-deb-testlog-${{ matrix.series }}-${{ runner.arch }}${{ env.ARTIFACT_SUFFIX }}
           path: _packages/deb/testlog.txt
           if-no-files-found: ignore
           retention-days: 7
@@ -227,11 +256,11 @@ jobs:
           if [ -z "$RELEASE_TAG" ]; then
             set -- "$@" linux/po/LINGUAS
           fi
-          docker run --rm -v "$PWD:$PWD" -w "$PWD" "ubuntu:$SERIES" \
+          docker run --rm -v "$PWD:$PWD" -w "$PWD" "mirror.gcr.io/library/ubuntu:$SERIES" \
             linux/build-aux/packaging/smoke-test.sh "$@"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-deb-${{ matrix.series }}-${{ runner.arch }}
+          name: linux-deb-${{ matrix.series }}-${{ runner.arch }}${{ env.ARTIFACT_SUFFIX }}
           path: _packages/deb
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
@@ -258,21 +287,28 @@ jobs:
       - uses: ./.github/actions/linux-package-disk
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-sources
+          name: linux-sources${{ env.ARTIFACT_SUFFIX }}
           path: _packages/sources
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.zig-packages
+        with:
+          name: linux-zig-rpm-${{ matrix.fedora }}-${{ runner.arch }}
+          path: _packages/zig
       - name: Build, test and lint the package
         env:
+          SKIP_TESTS: ${{ inputs.quick && '1' || '' }}
           FEDORA: ${{ matrix.fedora }}
+          ZIG_PACKAGES: ${{ inputs.zig-packages && '_packages/zig' || '' }}
         run: |
           dist="$(find _packages/sources -name 'tablepro-*.tar.xz' ! -name '*-vendor.tar.xz')"
           vendor="$(find _packages/sources -name 'tablepro-*-vendor.tar.xz')"
-          docker run --rm --privileged -v "$PWD:$PWD" -w "$PWD" "fedora:$FEDORA" \
+          docker run --rm --privileged -v "$PWD:$PWD" -w "$PWD" -e SKIP_TESTS -e ZIG_PACKAGES "mirror.gcr.io/library/fedora:$FEDORA" \
             linux/build-aux/packaging/build-rpm.sh "$dist" "$vendor" _packages/rpm
       - name: Keep the RPM failure logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-rpm-testlog-${{ matrix.fedora }}-${{ runner.arch }}
+          name: linux-rpm-testlog-${{ matrix.fedora }}-${{ runner.arch }}${{ env.ARTIFACT_SUFFIX }}
           path: |
             _packages/rpm/testlog.txt
             _packages/rpm/build.log
@@ -282,7 +318,7 @@ jobs:
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-rpm-${{ matrix.fedora }}-${{ runner.arch }}
+          name: linux-rpm-${{ matrix.fedora }}-${{ runner.arch }}${{ env.ARTIFACT_SUFFIX }}
           path: _packages/rpm
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
@@ -299,14 +335,14 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     container:
-      image: fedora:${{ matrix.fedora }}
+      image: mirror.gcr.io/library/fedora:${{ matrix.fedora }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-rpm-${{ matrix.fedora }}-${{ runner.arch }}
+          name: linux-rpm-${{ matrix.fedora }}-${{ runner.arch }}${{ env.ARTIFACT_SUFFIX }}
           path: _packages/rpm
       - name: Install, start and validate
         run: |
@@ -319,7 +355,8 @@ jobs:
   flatpak:
     name: Flatpak (${{ matrix.runner }})
     needs: sources
-    if: inputs.flatpak || github.event_name == 'schedule'
+    # A call with zig-packages builds only the .deb and .rpm; on a schedule the nightly's own call built the Flatpak.
+    if: (inputs.flatpak || github.event_name == 'schedule') && !inputs.zig-packages
     strategy:
       fail-fast: false
       matrix:
@@ -335,7 +372,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-sources
+          name: linux-sources${{ env.ARTIFACT_SUFFIX }}
           path: _packages/sources
       - name: Build and test
         env:
@@ -367,7 +404,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: ubuntu:26.04
+      image: mirror.gcr.io/library/ubuntu:26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -405,7 +442,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     container:
-      image: ubuntu:${{ matrix.ubuntu }}
+      image: mirror.gcr.io/library/ubuntu:${{ matrix.ubuntu }}
       options: --privileged
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

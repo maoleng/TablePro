@@ -4,7 +4,7 @@ import Foundation
 import TableProPluginKit
 import Testing
 
-// An off module leaves nothing behind (apple/AGENTS.md, Scope). With it off no path opens a debug tab, so none can
+// An off module leaves nothing behind (apple/AGENTS.md, Where a feature belongs). With it off no path opens a debug tab, so none can
 // reach an MCP snapshot, AppleScript or recent tabs; the debug tab's own tests pin that one left open is excluded.
 @MainActor
 struct AppModuleResidueTests {
@@ -158,17 +158,17 @@ struct AppModuleResidueTests {
 
     // MARK: - On
 
-    @Test("On: the Debug menu sits after Query and before Window")
+    @Test("On: the Debug menu sits after Database and before Window")
     func onAddsTheMenu() throws {
         let suite = try EphemeralDefaults()
         let settings = modules(on: true, in: suite)
         let titles = MainMenuBuilder.build(keyboard: KeyboardSettings(), modules: settings.enabledModules).bar
             .items.map { $0.title }
 
-        let query = try #require(titles.firstIndex(of: String(localized: "Query")))
+        let database = try #require(titles.firstIndex(of: String(localized: "Database")))
         let debug = try #require(titles.firstIndex(of: DebugMenuBuilder.title))
         let window = try #require(titles.firstIndex(of: String(localized: "Window")))
-        #expect(debug == query + 1)
+        #expect(debug == database + 1)
         #expect(window == debug + 1)
     }
 

@@ -7,11 +7,18 @@ import AppKit
 import Combine
 import SwiftUI
 import TableProPluginKit
-import UniformTypeIdentifiers
 
 struct RowImportBatchSheet: View {
-    private struct EditRequest: Identifiable {
-        let id: RowImportBatch.File.ID
+    private enum Phase {
+        case list
+        case editing(RowImportBatch.File.ID)
+        case running(ImportService)
+        case finished(TransferResult, changes: [DatabaseObjectChange])
+
+        var editedFile: RowImportBatch.File.ID? {
+            if case .editing(let id) = self { return id }
+            return nil
+        }
     }
 
     @ObservedObject private var pluginManager = PluginManager.shared
@@ -19,17 +26,13 @@ struct RowImportBatchSheet: View {
     let connection: DatabaseConnection
 
     @StateObject private var batch: RowImportBatch
+    @State private var phase: Phase = .list
     @State private var shownFormat: String?
-    @State private var editing: EditRequest?
-    @State private var isDropTargeted = false
 
     @State private var settingsSnapshot: PluginSettingsSnapshot?
     @State private var importSucceeded = false
-    @State private var importService: ImportService?
-    @State private var showProgressDialog = false
     @State private var importTask: Task<Void, Never>?
 
-    @State private var hostWindow: NSWindow?
 
     init(
         isPresented: Binding<Bool>,
@@ -48,46 +51,23 @@ struct RowImportBatchSheet: View {
         ))
     }
 
+    // A ZStack, not a Group, whose modifiers reach each phase view: a phase switch must not run onDisappear.
+    // No presentation sizing, as in `TransferScaffold`: each phase's frame sizes the sheet and follows it.
     var body: some View {
-        VStack(spacing: 0) {
-            headerView
-                .padding()
-            Divider()
-
-            fileTable
-                .frame(maxWidth: .infinity, minHeight: 200, maxHeight: .infinity)
-                .sheet(item: $editing) { request in
-                    editSheet(for: request.id)
-                }
-                .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                    accept(providers)
-                }
-                .overlay {
-                    if isDropTargeted {
-                        RoundedRectangle(cornerRadius: 4)
-                            .strokeBorder(Color.accentColor, lineWidth: 2)
-                            .allowsHitTesting(false)
-                    }
-                }
-            if !batch.leftOut.isEmpty || batch.tableListError != nil {
-                notes
-                    .padding(.horizontal)
-                    .padding(.vertical, 8)
-            }
-            Divider()
-
-            optionsForm
-                .padding(.horizontal)
-                .padding(.vertical, 10)
-            Divider()
-
-            footerView
-                .padding()
-        }
-        .frame(minWidth: 780, minHeight: 600, idealHeight: 680, maxHeight: .infinity)
-        .background {
-            WindowAccessor { window in
-                hostWindow = window
+        ZStack {
+            switch phase {
+            case .list:
+                listView
+            case .editing(let id):
+                editView(for: id)
+            case .running(let service):
+                ImportProgressView(service: service)
+            case .finished(let result, let changes):
+                TransferResultView(
+                    result,
+                    onBack: result.returnsToForm ? { backToList(posting: changes) } : nil,
+                    onDone: { done(posting: changes) }
+                )
             }
         }
         .background { signatureObservers }
@@ -108,32 +88,61 @@ struct RowImportBatchSheet: View {
             if !importSucceeded { settingsSnapshot?.restore() }
             settingsSnapshot = nil
         }
-        .sheet(isPresented: $showProgressDialog) {
-            if let service = importService {
-                ImportProgressView(service: service)
-            }
+        // The result's only shortcut is Return. Cancel, the editor's Cancel and Stop own Escape in the other phases.
+        .onExitCommand {
+            guard case .finished(_, let changes) = phase else { return }
+            done(posting: changes)
         }
     }
 
-    // MARK: - Header
-
-    private var headerView: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "tablecells")
-                .font(.title)
-                .foregroundStyle(.blue)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(ImportService.batchName(fileCount: batch.files.count))
-                    .font(.headline)
-                Text("Import the rows of each file into its own table")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+    private var listView: some View {
+        DialogScaffold(
+            ImportService.batchName(fileCount: batch.files.count),
+            lead: String(localized: "Import the rows of each file into its own table")
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                fileTable
+                    .frame(maxWidth: .infinity, minHeight: 200, maxHeight: .infinity)
+                    .transferFileDrop(isEnabled: isList, choice: nil) { urls in
+                        let lookup = ImportFormatLookup.live
+                        adopt(TransferFileDrop.resolve(
+                            urls,
+                            rule: .rowFiles,
+                            formats: lookup.offeredFormats(connection.type),
+                            readsRows: lookup.requiresTargetTable
+                        ))
+                    }
+                if let error = batch.tableListError {
+                    TableListErrorNotice(reason: error) {
+                        Task { await batch.loadTables() }
+                    }
+                }
+                if !batch.leftOut.isEmpty {
+                    leftOutNote
+                }
+                optionsForm
             }
-            Spacer()
-            if batch.isLoadingTables || batch.isReading {
-                ProgressView().controlSize(.small)
+            .frame(minWidth: 740, idealWidth: 780, minHeight: 480, idealHeight: 560)
+        } auxiliary: {
+            if let message = batch.problem, !batch.isReading || batch.includedFiles.isEmpty {
+                TransferStatusText(message, severity: .error)
+            } else if batch.isReading || batch.isLoadingTables {
+                TransferStatusText(String(localized: "Reading the files…"))
             }
+        } actions: {
+            Button(String(localized: "Cancel")) { isPresented = false }
+                .keyboardShortcut(.cancelAction)
+                .secondaryActionStyle()
+            Button(String(localized: "Import")) { performImport() }
+                .keyboardShortcut(.defaultAction)
+                .primaryActionStyle()
+                .disabled(!batch.canImport)
         }
+    }
+
+    private var isList: Bool {
+        if case .list = phase { return true }
+        return false
     }
 
     // MARK: - Files
@@ -170,6 +179,7 @@ struct RowImportBatchSheet: View {
             }
             .width(min: 170, ideal: 230)
         }
+        .accessibilityLabel(String(localized: "Files"))
     }
 
     private func destinationPicker(_ file: RowImportBatch.File) -> some View {
@@ -203,8 +213,8 @@ struct RowImportBatchSheet: View {
     private func columnsCell(_ file: RowImportBatch.File) -> some View {
         HStack(spacing: 6) {
             if let problem = batch.problem(of: file), file.isIncluded {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                Image(systemName: NoticeSeverity.warning.symbolName)
+                    .foregroundStyle(NoticeSeverity.warning.tint)
                     .help(problem)
                     .accessibilityLabel(Text(problem))
             }
@@ -216,7 +226,7 @@ struct RowImportBatchSheet: View {
                 Button(String(localized: "Try Again")) { batch.retryRead(of: file.id) }
                     .buttonStyle(.link)
             } else {
-                Button(String(localized: "Edit…")) { editing = EditRequest(id: file.id) }
+                Button(String(localized: "Edit…")) { phase = .editing(file.id) }
                     .buttonStyle(.link)
                     .disabled(batch.scope == nil)
                     .accessibilityLabel(Text(String(format: String(localized: "Edit the import of %@"), file.sourceName)))
@@ -224,53 +234,18 @@ struct RowImportBatchSheet: View {
         }
     }
 
-    @ViewBuilder
-    private var notes: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if !batch.leftOut.isEmpty {
-                Label(
-                    String(
-                        format: String(localized: "Left out, because they do not import into a table: %@"),
-                        batch.leftOut.map(\.lastPathComponent).formatted(.list(type: .and))
-                    ),
-                    systemImage: "info.circle"
-                )
-                .lineLimit(2)
-            }
-            if let error = batch.tableListError {
-                HStack(spacing: 6) {
-                    Label(
-                        String(format: String(localized: "Could not read the table list. %@"), error),
-                        systemImage: "exclamationmark.triangle"
-                    )
-                    .lineLimit(2)
-                    Button(String(localized: "Try Again")) {
-                        Task { await batch.loadTables() }
-                    }
-                    .buttonStyle(.link)
-                    .disabled(batch.isLoadingTables)
-                }
-            }
-        }
+    private var leftOutNote: some View {
+        Label(
+            String(
+                format: String(localized: "Left out, because they do not import into a table: %@"),
+                batch.leftOut.map(\.lastPathComponent).formatted(.list(type: .and))
+            ),
+            systemImage: "info.circle"
+        )
+        .lineLimit(2)
         .font(.caption)
         .foregroundStyle(.secondary)
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func accept(_ providers: [NSItemProvider]) -> Bool {
-        let lookup = ImportFormatLookup.live
-        let options = lookup.offeredFormats(connection.type)
-        let rowFormats = Set(options.map(\.id).filter { lookup.requiresTargetTable($0) == true })
-        guard !rowFormats.isEmpty else { return false }
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
-                guard let data = data as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                Task { @MainActor in
-                    adopt(ImportBatchFiles.resolve([url], among: options) { rowFormats.contains($0) })
-                }
-            }
-        }
-        return true
     }
 
     private func adopt(_ resolution: ImportBatchFiles.Resolution) {
@@ -285,12 +260,12 @@ struct RowImportBatchSheet: View {
     }
 
     @ViewBuilder
-    private func editSheet(for id: RowImportBatch.File.ID) -> some View {
+    private func editView(for id: RowImportBatch.File.ID) -> some View {
         if let file = batch.file(id), let edit = batch.edit(for: id, onDone: { batch.apply($0, to: id) }) {
             RowImportSheet(
                 isPresented: Binding(
-                    get: { editing?.id == id },
-                    set: { if !$0 { editing = nil } }
+                    get: { phase.editedFile == id },
+                    set: { if !$0 { phase = .list } }
                 ),
                 connection: connection,
                 fileURL: file.url,
@@ -298,6 +273,8 @@ struct RowImportBatchSheet: View {
                 formatId: file.formatId,
                 edit: edit
             )
+        } else {
+            listView
         }
     }
 
@@ -352,29 +329,6 @@ struct RowImportBatchSheet: View {
         pluginManager.importPlugin(forFormat: formatId)
     }
 
-    // MARK: - Footer
-
-    private var footerView: some View {
-        DialogFooter {
-            if let message = batch.problem, !batch.isReading || batch.includedFiles.isEmpty {
-                NoticeLabel(message, severity: .error)
-                    .font(.caption)
-                    .lineLimit(2)
-            } else if batch.isReading {
-                Text("Reading the files…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        } actions: {
-            Button("Cancel") { isPresented = false }
-                .keyboardShortcut(.cancelAction)
-            Button("Import") { performImport() }
-                .buttonStyle(.borderedProminent)
-                .disabled(!batch.canImport || importService?.state.isImporting == true)
-                .keyboardShortcut(.defaultAction)
-        }
-    }
-
     // MARK: - Bindings
 
     private func includedBinding(_ id: RowImportBatch.File.ID) -> Binding<Bool> {
@@ -402,13 +356,12 @@ struct RowImportBatchSheet: View {
 
     private func performImport() {
         guard let scope = batch.scope else {
-            TransferResultAlert.presentImportFailure(error: DatabaseError.notConnected, window: hostWindow) {}
+            phase = .finished(TransferResults.importFailed(error: DatabaseError.notConnected), changes: [])
             return
         }
         guard let plan = batch.plan(), let policy = batch.policy else { return }
         let service = ImportService(connection: connection)
-        importService = service
-        showProgressDialog = true
+        phase = .running(service)
 
         importTask = Task {
             do {
@@ -428,7 +381,7 @@ struct RowImportBatchSheet: View {
                     }
                 }
                 for mapping in plan.mappings {
-                    RowImportMapping.remember(
+                    ColumnMapping.remember(
                         fields: mapping.fields,
                         columns: mapping.columns,
                         columnMapping: mapping.columnMapping,
@@ -441,37 +394,40 @@ struct RowImportBatchSheet: View {
                     policy: policy,
                     authorization: authorization
                 )
-                showProgressDialog = false
-                present(report, scope: scope)
+                show(report, scope: scope)
             } catch ExecutionGateError.cancelledByUser {
-                showProgressDialog = false
-            } catch is PluginImportCancellationError {
-                showProgressDialog = false
-                TransferResultAlert.presentImportCancelled(result: service.stopResult, window: hostWindow) {}
-            } catch is CancellationError {
-                showProgressDialog = false
-                TransferResultAlert.presentImportCancelled(result: service.stopResult, window: hostWindow) {}
+                phase = .list
+            } catch is PluginImportCancellationError, is CancellationError {
+                phase = .finished(TransferResults.importStopped(service.stopResult), changes: [])
             } catch {
-                showProgressDialog = false
-                TransferResultAlert.presentImportFailure(error: error, result: service.stopResult, window: hostWindow) {}
+                phase = .finished(TransferResults.importFailed(error: error, result: service.stopResult), changes: [])
             }
         }
     }
 
-    private func present(_ report: RowImportBatchReport, scope: DatabaseScope) {
-        let completed = report.ending == .completed
-        if completed {
+    private func show(_ report: RowImportBatchReport, scope: DatabaseScope) {
+        if report.ending == .completed {
             importSucceeded = true
         }
-        TransferResultAlert.presentBatchImportResult(report, window: hostWindow) {
-            for table in Set(report.files.map(\.targetTable)) {
-                AppCommands.shared.objectChanged.send(
-                    DatabaseObjectChange(connectionId: connection.id, scope: scope, name: table, kind: .rows)
-                )
-            }
-            if completed {
-                isPresented = false
-            }
+        let changes = Set(report.files.map(\.targetTable)).map { table in
+            DatabaseObjectChange(connectionId: connection.id, scope: scope, name: table, kind: .rows)
+        }
+        phase = .finished(TransferResults.batchImport(report), changes: changes)
+    }
+
+    private func backToList(posting changes: [DatabaseObjectChange]) {
+        post(changes)
+        phase = .list
+    }
+
+    private func done(posting changes: [DatabaseObjectChange]) {
+        post(changes)
+        isPresented = false
+    }
+
+    private func post(_ changes: [DatabaseObjectChange]) {
+        for change in changes {
+            AppCommands.shared.objectChanged.send(change)
         }
     }
 }

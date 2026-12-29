@@ -84,25 +84,30 @@ extension PluginManager {
                 release: release,
                 pluginId: existing.id,
                 bundleName: existing.url.lastPathComponent,
+                kits: Self.compatibleKits,
                 into: userPluginsDir,
                 progress: ticket.reportProgress
             )
             ticket.markInstalling()
-            // The next launch installs whatever build the staged bundle holds, whatever the manifest said.
-            guard Self.bundleBuild(at: stagedURL) > existing.build else {
-                removeStagedUpdate(pluginId: existing.id)
-                throw PluginError.installFailed(String(localized: "The downloaded plugin is not newer than the installed one."))
-            }
-            guard plugins.contains(where: { $0.id == existing.id }) else {
-                removeStagedUpdate(pluginId: existing.id)
-                throw PluginError.notFound
-            }
-            stagedPluginIds.insert(existing.id)
+            try recordStagedUpdate(at: stagedURL, replacing: existing)
         }
     }
 
+    // The next launch installs whatever build the staged bundle holds, whatever the manifest said.
+    func recordStagedUpdate(at stagedURL: URL, replacing existing: PluginEntry) throws {
+        guard Self.bundleBuild(at: stagedURL) > existing.build else {
+            removeStagedUpdate(pluginId: existing.id)
+            throw PluginError.installFailed(String(localized: "The downloaded plugin is not newer than the installed one."))
+        }
+        guard plugins.contains(where: { $0.id == existing.id }) else {
+            removeStagedUpdate(pluginId: existing.id)
+            throw PluginError.notFound
+        }
+        stagedPluginIds.insert(existing.id)
+    }
+
     // One install per plugin at a time: a file and a registry download would overwrite each other's copy.
-    private func reserveInstall(of pluginId: String) throws {
+    func reserveInstall(of pluginId: String) throws {
         guard !installsInFlight.contains(pluginId) else {
             throw PluginError.installFailed(
                 String(localized: "Another install is already in progress for this plugin")
@@ -204,6 +209,7 @@ extension PluginManager {
         try PluginCodeSignatureVerifier.verify(bundle: sourceBundle)
         try Self.validateBundleVersions(sourceBundle)
         let bundleId = sourceBundle.bundleIdentifier ?? url.lastPathComponent
+        try refuseCompiledDriverFile(bundleId)
         try reserveInstall(of: bundleId)
         defer { installsInFlight.remove(bundleId) }
 
@@ -243,6 +249,7 @@ extension PluginManager {
         PluginInstaller.stripQuarantine(at: bundleURL)
 
         let bundleId = bundle.bundleIdentifier ?? bundleURL.lastPathComponent
+        try refuseCompiledDriverFile(bundleId)
         try reserveInstall(of: bundleId)
         defer { installsInFlight.remove(bundleId) }
 

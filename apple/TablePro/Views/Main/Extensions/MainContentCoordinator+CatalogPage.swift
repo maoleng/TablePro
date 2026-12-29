@@ -215,11 +215,12 @@ extension MainContentCoordinator {
         let task = Task { [weak self] in
             guard let self else { return }
             defer { if catalogPageReloads[tabId]?.token == token { catalogPageReloads[tabId] = nil } }
-            guard await confirmDiscardChanges(action: .refresh, window: contentWindow),
-                  stillShows(page, onTab: tabId, since: epoch)
-            else { return }
-            rowEditingCoordinator.restoreRowBufferToOriginals(forTab: tabId)
-            manager.clearChangesAndUndoHistory()
+            let outcome = await resolveUnsavedChanges(forTab: tabId, action: .refresh)
+            guard outcome.proceeds, stillShows(page, onTab: tabId, since: epoch) else { return }
+            if outcome == .discard {
+                rowEditingCoordinator.restoreRowBufferToOriginals(forTab: tabId)
+                manager.clearChangesAndUndoHistory()
+            }
             reload(tabId, page: page, on: confirmed)
         }
         catalogPageReloads[tabId] = (token, task)
@@ -272,11 +273,6 @@ extension MainContentCoordinator {
     func forgetCatalogPage(ofTab tabId: UUID) {
         catalogPageReloads.removeValue(forKey: tabId)?.task.cancel()
         tabSessionRegistry.setCatalogPage(nil, for: tabId)
-    }
-
-    func cancelCatalogPageReloads() {
-        for reload in catalogPageReloads.values { reload.task.cancel() }
-        catalogPageReloads.removeAll()
     }
 
     private func setOutdatedPageNotice(_ notice: OutdatedPageNotice?, onTab tabId: UUID) {

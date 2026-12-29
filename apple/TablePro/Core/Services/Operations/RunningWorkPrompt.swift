@@ -68,15 +68,21 @@ internal struct RunningWorkPrompt: Equatable, Sendable {
             return String(format: String(localized: "Comparing %1$@ with %2$@"), subject, connection)
         case .compareApply:
             return String(format: String(localized: "Applying a sync script to %@"), subject)
+        case .terminalProgram:
+            return String(format: String(localized: "Program running in the terminal “%@”"), subject)
+        case .sshShell:
+            return String(format: String(localized: "Open SSH shell “%@”"), subject)
+        case .maintenance:
+            return String(format: String(localized: "Running %1$@ on %2$@"), subject, connection)
         }
     }
 
     private static func title(for action: RunningWorkAction) -> String {
         switch action {
-        case .quit: return String(localized: "Quit while work is still running?")
-        case .relaunch: return String(localized: "Relaunch while work is still running?")
-        case .close: return String(localized: "Close while work is still running?")
-        case .disconnect: return String(localized: "Disconnect while work is still running?")
+        case .quit: return String(localized: "Quit While Work Is Still Running?")
+        case .relaunch: return String(localized: "Relaunch While Work Is Still Running?")
+        case .close: return String(localized: "Close While Work Is Still Running?")
+        case .disconnect: return String(localized: "Disconnect While Work Is Still Running?")
         }
     }
 
@@ -96,6 +102,9 @@ internal struct RunningWorkPrompt: Equatable, Sendable {
         }
         if kinds.contains(.compareApply) {
             notes.append(String(localized: "Statements a sync already ran stay applied."))
+        }
+        if kinds.contains(.maintenance) {
+            notes.append(MaintenanceStopPrompt.warning)
         }
         return notes
     }

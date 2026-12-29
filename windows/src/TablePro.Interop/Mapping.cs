@@ -24,8 +24,18 @@ internal static partial class Mapping
             ? new HostKeyFailure(key.Host, key.Algorithm, key.Fingerprint, key.KnownHosts, key.Line, key.TrustAllowed)
             : null)
     {
+        Redirect = info.Redirect is { } target
+            ? target.Host.Contains(':') ? $"[{target.Host}]:{target.Port}" : $"{target.Host}:{target.Port}"
+            : null,
         TlsFailure = info.TlsFailure is { } failure ? TlsFailureKind(failure) : null,
         Ai = info.Ai is { } ai ? Failure(ai) : null,
+        Sync = Failure(info.Sync),
+        StepUp = info.StepUp is { } challenge
+            ? new StepUpChallenge(
+                [.. challenge.AcrValues],
+                challenge.MaxAgeSecs is { } age ? TimeSpan.FromSeconds(checked((long)age)) : null)
+            : null,
+        Terminal = info.Terminal is { } terminal ? TerminalFailure(terminal) : null,
     };
 
     private static TlsFailure TlsFailureKind(Native.TlsFailureTag failure) => failure switch
@@ -76,7 +86,21 @@ internal static partial class Mapping
         },
         SupportsIntegratedAuth = driver.SupportsIntegratedAuth,
         SupportsClientIdentity = driver.SupportsClientIdentity,
+        OffersFileAccess = driver.OffersFileAccess,
+        OpensEncryptedFiles = driver.Endpoint is Native.EndpointInfo.File { OpensEncryptedFiles: true },
+        DatabaseRequired = driver.DatabaseRequired,
+        OffersOracleLogin = driver.OffersOracleLogin,
     };
+
+    public static IReadOnlyList<ConnectionWarning> Warnings(Native.ConnectionWarningTag[] warnings) =>
+        [.. warnings.Select<Native.ConnectionWarningTag, ConnectionWarning>(warning => warning switch
+        {
+            Native.ConnectionWarningTag.EncryptionKeyNotUsed => new ConnectionWarning.EncryptionKeyNotUsed(),
+            Native.ConnectionWarningTag.TlsNotUsed => new ConnectionWarning.TlsNotUsed(),
+            Native.ConnectionWarningTag.PasswordExpires expires =>
+                new ConnectionWarning.PasswordExpires(expires.Days is { } days ? checked((int)days) : null),
+            _ => throw new ArgumentOutOfRangeException(nameof(warnings), warning, "A warning the core does not know."),
+        })];
 
     public static SchemaEntry Schema(Native.SchemaEntry schema) =>
         new(schema.Name, schema.IsDefault, schema.IsSystem);
@@ -212,6 +236,12 @@ internal static partial class Mapping
         info.IndexBytes is { } index ? Count(index) : null,
         info.TotalBytes is { } total ? Count(total) : null);
 
+    public static ServerIdentity Server(Native.ServerIdentity server) => new(
+        server.Product,
+        server.Version,
+        server.Report,
+        server.Kind == Native.ServerKind.Library ? ServerKind.Library : ServerKind.Server);
+
     public static ObjectSource Source(Native.ObjectSource source) =>
         new(source.Sql, source.Database, source.OpensInEditor);
 
@@ -269,15 +299,7 @@ internal static partial class Mapping
             Index(finished.SetIndex),
             Count(finished.RowCount),
             finished.TotalRows is { } total ? Count(total) : null,
-            finished.Truncation switch
-            {
-                Native.TruncationTag.Complete => Truncation.Complete,
-                Native.TruncationTag.ServerStopped => Truncation.ServerStopped,
-                Native.TruncationTag.ReadPastLimit => Truncation.ReadPastLimit,
-                Native.TruncationTag.ByteLimit => Truncation.ByteLimit,
-                _ => throw new InvalidOperationException(
-                    $"The core sent a truncation this build does not know: {finished.Truncation}"),
-            }),
+            TruncationOf(finished.Truncation)),
         Native.RunEvent.CommandCompleted command =>
             new QueryEvent.CommandCompleted(command.RowsAffected is { } affected ? Count(affected) : null),
         Native.RunEvent.Notice notice => new QueryEvent.Notice(notice.Severity, notice.Message, notice.Code),
@@ -285,6 +307,15 @@ internal static partial class Mapping
         Native.RunEvent.Finished finished =>
             new QueryEvent.Finished(Outcome(finished.Outcome), Transaction(finished.Transaction)),
         _ => throw new InvalidOperationException($"The core sent an event this build does not know: {nativeEvent}"),
+    };
+
+    private static Truncation TruncationOf(Native.TruncationTag truncation) => truncation switch
+    {
+        Native.TruncationTag.Complete => Truncation.Complete,
+        Native.TruncationTag.ServerStopped => Truncation.ServerStopped,
+        Native.TruncationTag.ReadPastLimit => Truncation.ReadPastLimit,
+        Native.TruncationTag.ByteLimit => Truncation.ByteLimit,
+        _ => throw new InvalidOperationException($"The core sent a truncation this build does not know: {truncation}"),
     };
 
     public static QueryOutcome Outcome(Native.RunOutcome outcome) => outcome switch
@@ -352,6 +383,18 @@ internal static partial class Mapping
         _ => Native.SecretKindTag.DatabasePassword,
     };
 
+    public static ProfileKind Profile(Native.ProfileKindTag kind) => kind switch
+    {
+        Native.ProfileKindTag.Credential => ProfileKind.Credential,
+        _ => ProfileKind.Ssh,
+    };
+
+    public static Native.SecretDeletionTag Deletion(SecretDeletion deletion) => deletion switch
+    {
+        SecretDeletion.NotOwned => Native.SecretDeletionTag.NotOwned,
+        _ => Native.SecretDeletionTag.Deleted,
+    };
+
     // A health the app hands back to wait on compares by its fields, and the reason never differs.
     private static Native.ErrorInfo Error(CoreError error) => new(
         error.Code,
@@ -398,6 +441,7 @@ internal static partial class Mapping
         Native.SecretItemTag.OpenAiKey => SecretItem.OpenAIKey,
         Native.SecretItemTag.OpenAiCompatibleKey => SecretItem.OpenAICompatibleKey,
         Native.SecretItemTag.AccountRefreshToken => SecretItem.AccountRefreshToken,
+        Native.SecretItemTag.AccountRefreshTokenFor keyed => SecretItem.AccountRefreshTokenFor(keyed.SignInKey),
         _ => throw new ArgumentOutOfRangeException(nameof(item), item, "A secret item the core added after this build."),
     };
 
@@ -409,9 +453,17 @@ internal static partial class Mapping
 
     public static Native.SafeModeTag Level(SafeMode level) => level switch
     {
-        SafeMode.ConfirmWrites => Native.SafeModeTag.ConfirmWrites,
+        SafeMode.ConfirmWrites => Native.SafeModeTag.Alert,
         SafeMode.ReadOnly => Native.SafeModeTag.ReadOnly,
-        _ => Native.SafeModeTag.Off,
+        _ => Native.SafeModeTag.Silent,
+    };
+
+    // The level a session here runs for a stored one, rounded up by the core; a save of it keeps the stored level.
+    public static SafeMode Level(Native.SafeModeTag level) => Native.CoreMethods.SafeModeEnforced(level) switch
+    {
+        Native.SafeModeTag.Silent => SafeMode.Off,
+        Native.SafeModeTag.Alert => SafeMode.ConfirmWrites,
+        _ => SafeMode.ReadOnly,
     };
 
     public static Native.ConnectionRecord Record(SavedConnection connection) => new(
@@ -434,7 +486,7 @@ internal static partial class Mapping
                 ssh.Host,
                 ssh.Port is { } port ? checked((ushort)port) : null,
                 ssh.UserName,
-                [.. ssh.JumpHosts],
+                [.. ssh.JumpHosts.SelectMany(Native.CoreMethods.ParseJumpHosts)],
                 ssh.Auth switch
                 {
                     SshAuthMethod.PrivateKey => new Native.SshAuthTag.PrivateKey(ssh.KeyPath, ssh.KeyHasPassphrase),
@@ -450,7 +502,29 @@ internal static partial class Mapping
         connection.LastOpened?.ToUnixTimeMilliseconds(),
         [.. connection.Tags.Select(tag => tag.ToString())],
         connection.AiPolicy is { } policy ? Policy(policy) : null,
-        connection.ExternalAccess is { } access ? Access(access) : null);
+        connection.ExternalAccess is { } access ? Access(access) : null,
+        connection.ProjectId?.ToString(),
+        LocalOnly: connection.LocalOnly,
+        ConnectTimeoutSecs: connection.ConnectTimeoutSeconds is { } connect ? checked((uint)connect) : null,
+        AllowsFileAccess: connection.AllowsFileAccess,
+        EditedFrom: connection.EditedFrom,
+        Oracle: connection.Oracle is { } oracle
+            ? new Native.OracleLoginRecord(
+                oracle.NamesSid,
+                oracle.Role switch
+                {
+                    OracleRole.SysDba => Native.OracleRoleTag.SysDba,
+                    OracleRole.SysOper => Native.OracleRoleTag.SysOper,
+                    _ => Native.OracleRoleTag.Normal,
+                },
+                oracle.Encryption switch
+                {
+                    OracleEncryption.Requested => Native.OracleEncryptionTag.Requested,
+                    OracleEncryption.Required => Native.OracleEncryptionTag.Required,
+                    OracleEncryption.Rejected => Native.OracleEncryptionTag.Rejected,
+                    _ => Native.OracleEncryptionTag.Accepted,
+                })
+            : null);
 
     public static SavedConnection Connection(Native.ConnectionRecord record) => new(
         Guid.Parse(record.Id),
@@ -466,19 +540,15 @@ internal static partial class Mapping
             record.Tls.ClientCertificate,
             record.Tls.ClientKey,
             record.Tls.ServerName),
-        record.SafeMode switch
-        {
-            Native.SafeModeTag.ConfirmWrites => SafeMode.ConfirmWrites,
-            Native.SafeModeTag.ReadOnly => SafeMode.ReadOnly,
-            _ => SafeMode.Off,
-        },
+        Level(record.SafeMode),
         record.IntegratedAuth,
-        record.Ssh is { } ssh
+        // A tunnel switched off reads as none; the core keeps its settings, and a save without one keeps them off.
+        record.Ssh is { Enabled: not false } ssh
             ? new SshSettings(
                 ssh.Host,
                 ssh.Port,
                 ssh.Username,
-                [.. ssh.JumpHosts],
+                [.. ssh.JumpHosts.Select(hop => Native.CoreMethods.JumpHostsText([hop]))],
                 ssh.Auth switch
                 {
                     Native.SshAuthTag.PrivateKey => SshAuthMethod.PrivateKey,
@@ -497,6 +567,26 @@ internal static partial class Mapping
         Tags = [.. record.Tags.Select(Guid.Parse)],
         AiPolicy = Policy(record.AiPolicy ?? Native.AiPolicyTag.Ask),
         ExternalAccess = Access(record.ExternalAccess ?? Native.ExternalAccessTag.ReadOnly),
+        ProjectId = record.ProjectId is { } project ? Guid.Parse(project) : null,
+        ConnectTimeoutSeconds = record.ConnectTimeoutSecs is { } connect ? checked((int)connect) : null,
+        AllowsFileAccess = record.AllowsFileAccess,
+        Oracle = record.Oracle is { } oracle
+            ? new OracleLogin(
+                oracle.NamesSid,
+                oracle.Role switch
+                {
+                    Native.OracleRoleTag.SysDba => OracleRole.SysDba,
+                    Native.OracleRoleTag.SysOper => OracleRole.SysOper,
+                    _ => OracleRole.Normal,
+                },
+                oracle.Encryption switch
+                {
+                    Native.OracleEncryptionTag.Requested => OracleEncryption.Requested,
+                    Native.OracleEncryptionTag.Required => OracleEncryption.Required,
+                    Native.OracleEncryptionTag.Rejected => OracleEncryption.Rejected,
+                    _ => OracleEncryption.Accepted,
+                })
+            : null,
     };
 
     public static ConnectionGroup Group(Native.GroupRecord group) => new(
@@ -504,16 +594,31 @@ internal static partial class Mapping
         group.Name,
         group.ParentId is { } parent ? Guid.Parse(parent) : null,
         checked((int)group.Order),
-        group.Color);
-
-    public static LibrarySnapshot Snapshot(Native.LibrarySnapshot snapshot) => new(
-        [.. snapshot.Connections.Select(Connection)],
-        [.. snapshot.Groups.Select(Group)],
-        [.. snapshot.Favorites.Select(Guid.Parse)],
-        [.. snapshot.Recent.Select(Guid.Parse)])
+        group.Color)
     {
-        Tags = [.. snapshot.Tags.Select(tag => new ConnectionTag(Guid.Parse(tag.Id), tag.Name, tag.Color))],
+        ProjectId = group.ProjectId is { } project ? Guid.Parse(project) : null,
     };
+
+    public static ConnectionProject Project(Native.ProjectRecord project) => new(
+        Guid.Parse(project.Id),
+        project.Name,
+        checked((int)project.Order),
+        project.Color);
+
+    public static LibrarySnapshot Snapshot(Native.LibrarySnapshot snapshot)
+    {
+        var kept = snapshot.LocalOnly.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return new(
+            [.. snapshot.Connections.Select(each => Connection(each) with { LocalOnly = kept.Contains(each.Id) })],
+            [.. snapshot.Groups.Select(Group)],
+            [.. snapshot.Favorites.Select(Guid.Parse)],
+            [.. snapshot.Recent.Select(Guid.Parse)])
+        {
+            Tags = [.. snapshot.Tags.Select(tag => new ConnectionTag(Guid.Parse(tag.Id), tag.Name, tag.Color))],
+            Projects = [.. snapshot.Projects.Select(Project)],
+            Scope = snapshot.Scope is { } scope ? Guid.Parse(scope) : null,
+        };
+    }
 
     public static ParsedConnectionUrl Url(Native.ParsedConnectionUrl url) => new(
         url.DriverId,
@@ -533,6 +638,7 @@ internal static partial class Mapping
         TlsMode.Disable => Native.TlsModeTag.Disable,
         TlsMode.Prefer => Native.TlsModeTag.Prefer,
         TlsMode.Require => Native.TlsModeTag.Require,
+        TlsMode.VerifyCa => Native.TlsModeTag.VerifyCa,
         TlsMode.Strict => Native.TlsModeTag.Strict,
         _ => Native.TlsModeTag.VerifyFull,
     };
@@ -542,6 +648,7 @@ internal static partial class Mapping
         Native.TlsModeTag.Disable => TlsMode.Disable,
         Native.TlsModeTag.Prefer => TlsMode.Prefer,
         Native.TlsModeTag.Require => TlsMode.Require,
+        Native.TlsModeTag.VerifyCa => TlsMode.VerifyCa,
         Native.TlsModeTag.Strict => TlsMode.Strict,
         _ => TlsMode.VerifyFull,
     };
@@ -572,9 +679,14 @@ internal static partial class Mapping
         _ => Interop.ObjectKind.Other,
     };
 
+    // The kinds a maintenance operation acts on, as the object tree names them.
+    public static ObjectKind Kind(Native.ObjectKindTag kind) => ObjectKind(kind);
+
     public static Native.CellEdit Edit(CellEdit edit) => edit switch
     {
         CellEdit.Text text => new Native.CellEdit.Text(text.Value),
+        CellEdit.Float number => new Native.CellEdit.Float(number.Value),
+        CellEdit.Toggle flag => new Native.CellEdit.Toggle(flag.Value),
         CellEdit.Null => new Native.CellEdit.Null(),
         _ => new Native.CellEdit.Default(),
     };
@@ -582,18 +694,10 @@ internal static partial class Mapping
     public static CellEdit Edit(Native.CellEdit edit) => edit switch
     {
         Native.CellEdit.Text text => new CellEdit.Text(text.TextValue),
+        Native.CellEdit.Float number => new CellEdit.Float(number.Value),
+        Native.CellEdit.Toggle flag => new CellEdit.Toggle(flag.Value),
         Native.CellEdit.Null => CellEdit.Null.Instance,
         _ => CellEdit.ServerDefault.Instance,
-    };
-
-    public static Native.RowEdit Edit(RowEdit edit) => edit switch
-    {
-        RowEdit.Update update => new Native.RowEdit.Update(
-            checked((ulong)update.Row),
-            [.. update.Cells.Select(cell => new Native.CellChange(checked((uint)cell.Column), Edit(cell.Edit)))]),
-        RowEdit.Insert insert => new Native.RowEdit.Insert([.. insert.Cells.Select(Edit)]),
-        RowEdit.Delete delete => new Native.RowEdit.Delete(checked((ulong)delete.Row)),
-        _ => throw new ArgumentException("A row edit of a kind the core does not know.", nameof(edit)),
     };
 
     public static EditLock Lock(Native.EditLock locked) => locked switch

@@ -8,13 +8,13 @@ use tablepro_foreign_import::review::{
 use tablepro_session::runtime::Tasks;
 use tablepro_storage::saved_queries::SavedQueries;
 use tablepro_storage::{
-    ConnectionColor, ConnectionGroup, ConnectionGroupName, ConnectionIcon, ConnectionStore, ConnectionTag,
-    ConnectionTagName, SavedConnection, StorageError,
+    ConnectionColor, ConnectionGroup, ConnectionGroupName, ConnectionIcon, ConnectionProject, ConnectionProjectName,
+    ConnectionStore, ConnectionTag, ConnectionTagName, FileEdit, LibraryIcon, SavedConnection, StorageError,
 };
 use uuid::Uuid;
 
 use super::duplicate_name::duplicate_name;
-use super::library_outline::LibraryMove;
+use super::library_outline::{LibraryItem, LibraryMove};
 use super::saved_connection_error::SavedConnectionError;
 use super::secret_change::SecretChange;
 use super::secret_changes::SecretChanges;
@@ -68,13 +68,15 @@ impl SavedConnectionEditor {
 
     /// Save `connection` over the entry with its id, applying `changes`
     /// to its secrets. The id stays, so a rename or a new host keeps
-    /// every secret the edit does not change. Its tags and icon are the
-    /// dialog's. Colour, group and the last-opened time are taken from
-    /// the list as it is at the write, since the connect dialog shows
-    /// none of them.
+    /// every secret the edit does not change. Its project, its place in
+    /// the list and the last-opened time are taken from the list as it
+    /// is at the write, since the connect dialog shows none of them.
+    /// `file` is what the form did to a database file, which can have
+    /// moved since the form was filled.
     pub async fn update(
         &self,
         connection: SavedConnection,
+        file: Option<FileEdit>,
         changes: SecretChanges,
     ) -> Result<SavedConnection, SavedConnectionError> {
         let _turn = self.turn.lock().await;
@@ -93,14 +95,15 @@ impl SavedConnectionEditor {
             }
         }
         let written = self
-            .write(id, move |entry| {
-                *entry = SavedConnection {
+            .try_write(id, move |entry| {
+                let form = SavedConnection {
                     last_opened_at: entry.last_opened_at,
-                    color: entry.color,
-                    group_id: entry.group_id,
+                    project_id: entry.project_id,
                     order: entry.order,
                     ..connection
                 };
+                *entry = entry.with_form(form, file)?;
+                Ok(())
             })
             .await;
         match written {
@@ -223,12 +226,13 @@ impl SavedConnectionEditor {
         &self,
         review: ImportReview,
         plan: ImportPlan,
+        project: Option<Uuid>,
     ) -> Result<ImportedFromApp, SavedConnectionError> {
         let _turn = self.turn.lock().await;
         let store = self.store.clone();
         let applied = self
             .tasks
-            .spawn_blocking_task(move || apply_blocking(&review, &plan, &store))
+            .spawn_blocking_task(move || apply_blocking(&review, &plan, &store, project))
             .await??;
         let mut secrets_not_kept = 0;
         for imported in &applied.connections {
@@ -272,7 +276,7 @@ impl SavedConnectionEditor {
         let mut gone: Vec<Uuid> = applied
             .queries
             .iter()
-            .map(|query| query.query.connection_id)
+            .filter_map(|query| query.query.connection_id)
             .filter(|id| !list.iter().any(|saved| saved.id == *id))
             .collect();
         gone.sort_unstable();
@@ -322,20 +326,26 @@ impl SavedConnectionEditor {
     }
 
     // `with` is filed in the new group, so New Group from a connection's menu takes the same path as New Group.
+    // `project` is where a top-level group lands; a subgroup follows its parent.
     pub async fn create_group(
         &self,
         parent: Option<Uuid>,
+        project: Option<Uuid>,
         name: ConnectionGroupName,
         with: Option<Uuid>,
     ) -> Result<ConnectionGroup, SavedConnectionError> {
+        let project = project.filter(|_| parent.is_none());
         let store = self.store.clone();
         let created = self
             .tasks
             .spawn_blocking_task(move || {
                 // One write, so a connection deleted meanwhile leaves no empty group behind.
                 match with {
-                    Some(id) => store.move_connections_to_group_named_blocking(&[id], parent, name),
-                    None => store.create_group_blocking(ConnectionGroup::new(name, parent)),
+                    Some(id) => store.move_connections_to_group_named_blocking(&[id], parent, project, name),
+                    None => store.create_group_blocking(ConnectionGroup {
+                        project_id: project,
+                        ..ConnectionGroup::new(name, parent)
+                    }),
                 }
             })
             .await?;
@@ -371,6 +381,59 @@ impl SavedConnectionEditor {
             .spawn_blocking_task(move || store.delete_group_blocking(id))
             .await??;
         Ok(())
+    }
+
+    pub async fn create_project(&self, name: ConnectionProjectName) -> Result<ConnectionProject, SavedConnectionError> {
+        let store = self.store.clone();
+        Ok(self
+            .tasks
+            .spawn_blocking_task(move || store.create_project_blocking(ConnectionProject::new(name)))
+            .await??)
+    }
+
+    pub async fn rename_project(&self, id: Uuid, name: ConnectionProjectName) -> Result<(), SavedConnectionError> {
+        let store = self.store.clone();
+        self.tasks
+            .spawn_blocking_task(move || store.rename_project_blocking(id, name))
+            .await??;
+        Ok(())
+    }
+
+    // A project already gone is what the user asked for.
+    pub async fn delete_project(&self, id: Uuid) -> Result<(), SavedConnectionError> {
+        let store = self.store.clone();
+        self.tasks
+            .spawn_blocking_task(move || store.delete_project_blocking(id))
+            .await??;
+        Ok(())
+    }
+
+    pub async fn move_project(&self, id: Uuid, before: Option<Uuid>) -> Result<(), SavedConnectionError> {
+        let store = self.store.clone();
+        self.tasks
+            .spawn_blocking_task(move || store.move_projects_blocking(&[id], before))
+            .await??;
+        Ok(())
+    }
+
+    // `None` takes the item out of its project. The core refuses a grouped connection and a subgroup.
+    pub(crate) async fn move_to_project(
+        &self,
+        item: LibraryItem,
+        project: Option<Uuid>,
+    ) -> Result<(), SavedConnectionError> {
+        let store = self.store.clone();
+        let moved = self
+            .tasks
+            .spawn_blocking_task(move || match item {
+                LibraryItem::Connection(id) => store.move_connections_to_project_blocking(&[id], project),
+                LibraryItem::Group(id) => store.move_groups_to_project_blocking(&[id], project),
+            })
+            .await?;
+        match moved {
+            Err(StorageError::ConnectionNotFound { id }) => Err(SavedConnectionError::NotFound(id)),
+            moved => Ok(moved?),
+        }
     }
 
     pub(crate) async fn change_library(&self, change: LibraryMove) -> Result<(), SavedConnectionError> {
@@ -415,7 +478,7 @@ impl SavedConnectionEditor {
     }
 
     pub async fn set_icon(&self, id: Uuid, icon: Option<ConnectionIcon>) -> Result<(), SavedConnectionError> {
-        self.write(id, move |entry| entry.icon = icon)
+        self.write(id, move |entry| entry.icon = icon.map(LibraryIcon::Named))
             .await?
             .map(drop)
             .ok_or(SavedConnectionError::NotFound(id))
@@ -485,6 +548,43 @@ impl SavedConnectionEditor {
             .ok_or(SavedConnectionError::NotFound(id))
     }
 
+    // None once the connection opens another file than `file`, the one the person was asked about.
+    pub async fn allow_file_access(
+        &self,
+        id: Uuid,
+        file: String,
+    ) -> Result<Option<SavedConnection>, SavedConnectionError> {
+        let store = self.store.clone();
+        Ok(self
+            .tasks
+            .spawn_blocking_task(move || store.allow_file_access_blocking(id, &file))
+            .await??)
+    }
+
+    // The entry as the list in memory holds it now, which a sync can have changed since a form was filled from it.
+    pub fn stored(&self, id: Uuid) -> Option<SavedConnection> {
+        match self.store.snapshot().state {
+            tablepro_storage::ConnectionListState::Ready(list) => {
+                list.connections.iter().find(|entry| entry.id == id).cloned()
+            }
+            tablepro_storage::ConnectionListState::Loading | tablepro_storage::ConnectionListState::Unavailable(_) => {
+                None
+            }
+        }
+    }
+
+    // None once the connection is deleted. The entry returned is the one to connect with: it names the file just saved.
+    pub async fn locate_file(&self, id: Uuid, file: String) -> Result<Option<SavedConnection>, SavedConnectionError> {
+        self.try_write(id, move |entry| {
+            entry.apply_file_edit(FileEdit {
+                from: None,
+                file,
+                access: None,
+            })
+        })
+        .await
+    }
+
     async fn list(&self) -> Result<Arc<[SavedConnection]>, SavedConnectionError> {
         let store = self.store.clone();
         Ok(self.tasks.spawn_blocking_task(move || store.load_blocking()).await??)
@@ -504,10 +604,22 @@ impl SavedConnectionEditor {
         id: Uuid,
         change: impl FnOnce(&mut SavedConnection) + Send + 'static,
     ) -> Result<Option<SavedConnection>, SavedConnectionError> {
+        self.try_write(id, move |entry| {
+            change(entry);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn try_write(
+        &self,
+        id: Uuid,
+        change: impl FnOnce(&mut SavedConnection) -> Result<(), StorageError> + Send + 'static,
+    ) -> Result<Option<SavedConnection>, SavedConnectionError> {
         let store = self.store.clone();
         Ok(self
             .tasks
-            .spawn_blocking_task(move || store.update_blocking(id, change))
+            .spawn_blocking_task(move || store.try_update_blocking(id, change))
             .await??)
     }
 
@@ -565,7 +677,7 @@ mod tests {
             database: "shop".to_owned(),
             username: "app".to_owned(),
             tls: TlsConfig::verify_full(),
-            safe_mode: tablepro_core::SafeModeLevel::Off,
+            safe_mode: tablepro_core::SafeModeLevel::Silent,
             external_access: tablepro_core::ExternalAccess::ReadOnly,
             ai_policy: tablepro_core::AiPolicy::Ask,
             query_timeout_secs: None,
@@ -574,10 +686,14 @@ mod tests {
             last_opened_at: Some(chrono::Utc::now()),
             color: Some(ConnectionColor::Red),
             group_id: Some(crate::test_support::group_id("Work")),
+            project_id: None,
             order: 0,
             tags: Vec::new(),
             icon: None,
             options: Default::default(),
+            details: Default::default(),
+            device: Default::default(),
+            unknown: Default::default(),
         }
     }
 
@@ -687,10 +803,10 @@ mod tests {
         let (first, first_changes) = edit("first.example.com", "first");
         let (second, second_changes) = edit("second.example.com", "second");
 
-        let held = editor.update(first, first_changes);
+        let held = editor.update(first, None, first_changes);
         let racing = async {
             vault.reached.notified().await;
-            let second = editor.update(second, second_changes);
+            let second = editor.update(second, None, second_changes);
             let letting_go = async {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 release.send(()).expect("the held store is waiting");
@@ -787,7 +903,7 @@ mod tests {
 
         fixture
             .editor
-            .update(edited, SecretChanges::default())
+            .update(edited, None, SecretChanges::default())
             .await
             .expect("the edit");
 
@@ -812,7 +928,7 @@ mod tests {
 
         let saved = fixture
             .editor
-            .update(renamed, SecretChanges::default())
+            .update(renamed, None, SecretChanges::default())
             .await
             .expect("the rename");
 
@@ -829,27 +945,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_keeps_colour_group_and_recency_from_the_list() {
+    async fn an_edit_left_on_its_file_keeps_one_that_moved_since_and_refuses_access_for_it() {
         let fixture = fixture().await;
-        let edited = SavedConnection {
-            host: "db2.example.com".to_owned(),
-            last_opened_at: None,
-            color: None,
-            group_id: None,
-            order: 0,
+        let shown = SavedConnection {
+            id: Uuid::new_v4(),
+            name: "Sales".to_owned(),
+            driver_id: "duckdb".to_owned(),
+            database: "/srv/sales.duckdb".to_owned(),
             ..fixture.saved.clone()
+        };
+        fixture.store.upsert_blocking(shown.clone()).expect("the save");
+        fixture
+            .store
+            .update_blocking(shown.id, |saved| {
+                saved.set_database_file("/srv/moved.duckdb".to_owned());
+                saved.set_allows_file_access(true);
+            })
+            .expect("a sync's move");
+        let renamed = SavedConnection {
+            name: "Store".to_owned(),
+            ..shown.clone()
+        };
+        let left_alone = |access| {
+            Some(FileEdit {
+                from: Some(shown.database.clone()),
+                file: shown.database.clone(),
+                access,
+            })
         };
 
         let saved = fixture
             .editor
-            .update(edited, SecretChanges::default())
+            .update(renamed.clone(), left_alone(None), SecretChanges::default())
+            .await
+            .expect("the rename");
+        let refused = fixture
+            .editor
+            .update(renamed, left_alone(Some(true)), SecretChanges::default())
+            .await;
+
+        assert_eq!(
+            (saved.name.as_str(), saved.database.as_str()),
+            ("Store", "/srv/moved.duckdb")
+        );
+        assert!(saved.allows_file_access(), "the rename took the access");
+        assert!(
+            matches!(
+                refused,
+                Err(SavedConnectionError::Storage(StorageError::ConnectionFileMoved { id })) if id == shown.id
+            ),
+            "{refused:?}"
+        );
+        assert!(stored(&fixture.store).contains(&saved));
+    }
+
+    #[tokio::test]
+    async fn update_takes_the_color_and_group_the_dialog_shows_and_recency_from_the_list() {
+        let fixture = fixture().await;
+        let edited = SavedConnection {
+            host: "db2.example.com".to_owned(),
+            last_opened_at: None,
+            color: Some(ConnectionColor::Teal),
+            group_id: None,
+            ..fixture.saved.clone()
+        };
+        assert_ne!(fixture.saved.color, edited.color);
+        assert!(fixture.saved.group_id.is_some());
+
+        let saved = fixture
+            .editor
+            .update(edited, None, SecretChanges::default())
             .await
             .expect("the edit");
 
         assert_eq!(saved.host, "db2.example.com");
         assert_eq!(saved.last_opened_at, fixture.saved.last_opened_at);
-        assert_eq!(saved.color, fixture.saved.color);
-        assert_eq!(saved.group_id, fixture.saved.group_id);
+        assert_eq!(saved.color, Some(ConnectionColor::Teal));
+        assert_eq!(saved.group_id, None);
+        assert_eq!(stored(&fixture.store)[0], saved);
     }
 
     #[tokio::test]
@@ -866,18 +1039,18 @@ mod tests {
             .expect("the tag");
         let edited = SavedConnection {
             tags: vec![tag.id],
-            icon: Some(ConnectionIcon::Shield),
+            icon: Some(LibraryIcon::Named(ConnectionIcon::Shield)),
             ..fixture.saved.clone()
         };
 
         let saved = fixture
             .editor
-            .update(edited, SecretChanges::default())
+            .update(edited, None, SecretChanges::default())
             .await
             .expect("the edit");
 
         assert_eq!(saved.tags, [tag.id]);
-        assert_eq!(saved.icon, Some(ConnectionIcon::Shield));
+        assert_eq!(saved.icon, Some(LibraryIcon::Named(ConnectionIcon::Shield)));
         assert_eq!(stored(&fixture.store)[0], saved);
     }
 
@@ -902,7 +1075,7 @@ mod tests {
 
         let renamed = ConnectionTag {
             name: name("prod"),
-            color: ConnectionColor::Orange,
+            color: Some(ConnectionColor::Orange),
             ..production.clone()
         };
         fixture.editor.update_tag(renamed.clone()).await.expect("the rename");
@@ -939,7 +1112,10 @@ mod tests {
             .set_icon(fixture.saved.id, Some(ConnectionIcon::Cloud))
             .await
             .expect("the icon");
-        assert_eq!(stored(&fixture.store)[0].icon, Some(ConnectionIcon::Cloud));
+        assert_eq!(
+            stored(&fixture.store)[0].icon,
+            Some(LibraryIcon::Named(ConnectionIcon::Cloud))
+        );
         fixture.editor.set_icon(fixture.saved.id, None).await.expect("no icon");
         assert_eq!(stored(&fixture.store)[0].icon, None);
         assert!(matches!(
@@ -958,7 +1134,7 @@ mod tests {
 
         fixture
             .editor
-            .update(moved.clone(), SecretChanges::default())
+            .update(moved.clone(), None, SecretChanges::default())
             .await
             .expect("the edit");
 
@@ -982,7 +1158,7 @@ mod tests {
 
         fixture
             .editor
-            .update(fixture.saved.clone(), changes)
+            .update(fixture.saved.clone(), None, changes)
             .await
             .expect("the edit");
 
@@ -1014,7 +1190,7 @@ mod tests {
             ..SecretChanges::default()
         };
 
-        let refused = fixture.editor.update(edited, changes).await;
+        let refused = fixture.editor.update(edited, None, changes).await;
 
         assert!(matches!(refused, Err(SavedConnectionError::Secret(_))), "{refused:?}");
         assert_eq!(stored(&fixture.store), vec![fixture.saved.clone()]);
@@ -1032,7 +1208,7 @@ mod tests {
             ssh_passphrase: SecretChange::Keep,
         };
 
-        let refused = fixture.editor.update(fixture.saved.clone(), changes).await;
+        let refused = fixture.editor.update(fixture.saved.clone(), None, changes).await;
 
         assert!(
             matches!(refused, Err(SavedConnectionError::Secret(SecretError::Locked))),
@@ -1063,7 +1239,7 @@ mod tests {
             ..SecretChanges::default()
         };
 
-        let refused = fixture.editor.update(edited, changes).await;
+        let refused = fixture.editor.update(edited, None, changes).await;
 
         assert!(matches!(refused, Err(SavedConnectionError::Storage(_))), "{refused:?}");
         assert_eq!(
@@ -1088,7 +1264,7 @@ mod tests {
             ..SecretChanges::default()
         };
 
-        let refused = fixture.editor.update(fixture.saved.clone(), changes).await;
+        let refused = fixture.editor.update(fixture.saved.clone(), None, changes).await;
 
         assert!(matches!(refused, Err(SavedConnectionError::NotFound(gone)) if gone == id));
         assert_eq!(writes(&fixture.vault).len(), before, "the keyring was written");
@@ -1190,12 +1366,12 @@ mod tests {
 
         let staging = fixture
             .editor
-            .create_group(Some(work), group_name("Staging"), None)
+            .create_group(Some(work), None, group_name("Staging"), None)
             .await
             .expect("the subgroup");
         let archive = fixture
             .editor
-            .create_group(None, group_name("Archive"), Some(fixture.saved.id))
+            .create_group(None, None, group_name("Archive"), Some(fixture.saved.id))
             .await
             .expect("the group");
 
@@ -1208,7 +1384,10 @@ mod tests {
             Some(archive.id),
             "the connection was left out"
         );
-        let taken = fixture.editor.create_group(None, group_name("archive"), None).await;
+        let taken = fixture
+            .editor
+            .create_group(None, None, group_name("archive"), None)
+            .await;
         assert!(
             matches!(
                 taken,
@@ -1218,10 +1397,13 @@ mod tests {
         );
         let eu = fixture
             .editor
-            .create_group(Some(staging.id), group_name("EU"), None)
+            .create_group(Some(staging.id), None, group_name("EU"), None)
             .await
             .expect("a third level");
-        let deep = fixture.editor.create_group(Some(eu.id), group_name("Zone"), None).await;
+        let deep = fixture
+            .editor
+            .create_group(Some(eu.id), None, group_name("Zone"), None)
+            .await;
         assert!(
             matches!(
                 deep,
@@ -1230,7 +1412,10 @@ mod tests {
             "{deep:?}"
         );
         let gone = Uuid::new_v4();
-        let missing = fixture.editor.create_group(None, group_name("Spare"), Some(gone)).await;
+        let missing = fixture
+            .editor
+            .create_group(None, None, group_name("Spare"), Some(gone))
+            .await;
         assert!(
             matches!(missing, Err(SavedConnectionError::NotFound(id)) if id == gone),
             "{missing:?}"
@@ -1244,13 +1429,179 @@ mod tests {
         );
     }
 
+    fn project_name(name: &str) -> ConnectionProjectName {
+        ConnectionProjectName::new(name).expect("a project name")
+    }
+
+    #[tokio::test]
+    async fn a_project_is_made_renamed_reordered_and_deleted_and_its_connections_stay() {
+        let fixture = fixture().await;
+        let acme = fixture
+            .editor
+            .create_project(project_name("Acme"))
+            .await
+            .expect("the project");
+        let side = fixture
+            .editor
+            .create_project(project_name("Side"))
+            .await
+            .expect("the second project");
+        let order = |store: &ConnectionStore| -> Vec<String> {
+            library(store)
+                .projects_in_order()
+                .iter()
+                .map(|project| project.name.as_str().to_owned())
+                .collect()
+        };
+        assert_eq!(order(&fixture.store), ["Acme", "Side"]);
+
+        let taken = fixture.editor.create_project(project_name("ACME")).await;
+        assert!(matches!(
+            taken,
+            Err(SavedConnectionError::Storage(StorageError::ProjectNameTaken { .. }))
+        ));
+        fixture
+            .editor
+            .rename_project(acme.id, project_name("Acme EU"))
+            .await
+            .expect("the rename");
+        fixture
+            .editor
+            .move_project(side.id, Some(acme.id))
+            .await
+            .expect("the move");
+        assert_eq!(order(&fixture.store), ["Side", "Acme EU"]);
+
+        let loose = SavedConnection {
+            group_id: None,
+            ..another("Loose")
+        };
+        fixture.store.upsert_blocking(loose.clone()).expect("the save");
+        fixture
+            .editor
+            .move_to_project(LibraryItem::Connection(loose.id), Some(acme.id))
+            .await
+            .expect("the connection's move");
+        let work = crate::test_support::group_id("Work");
+        fixture
+            .editor
+            .move_to_project(LibraryItem::Group(work), Some(acme.id))
+            .await
+            .expect("the group's move");
+        let scoped = library(&fixture.store).scoped(Some(acme.id));
+        assert_eq!(scoped.connections.len(), 2, "the group's connection did not follow it");
+
+        let grouped = fixture
+            .editor
+            .move_to_project(LibraryItem::Connection(fixture.saved.id), Some(side.id))
+            .await;
+        assert!(matches!(
+            grouped,
+            Err(SavedConnectionError::Storage(StorageError::ConnectionGrouped { .. }))
+        ));
+        let missing = fixture
+            .editor
+            .move_to_project(LibraryItem::Connection(Uuid::new_v4()), None)
+            .await;
+        assert!(matches!(missing, Err(SavedConnectionError::NotFound(_))));
+
+        fixture.editor.delete_project(acme.id).await.expect("the delete");
+        fixture.editor.delete_project(acme.id).await.expect("a repeat");
+        let after = library(&fixture.store);
+        assert_eq!(order(&fixture.store), ["Side"]);
+        assert_eq!(after.connections.len(), 2, "a deleted project took its connections");
+        assert!(
+            after
+                .connections
+                .iter()
+                .all(|saved| after.effective_project(saved).is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_top_level_group_lands_in_the_project_asked_for_and_a_subgroup_follows_its_parent() {
+        let fixture = fixture().await;
+        let acme = fixture
+            .editor
+            .create_project(project_name("Acme"))
+            .await
+            .expect("the project");
+        let loose = SavedConnection {
+            group_id: None,
+            ..another("Loose")
+        };
+        fixture.store.upsert_blocking(loose.clone()).expect("the save");
+
+        let home = fixture
+            .editor
+            .create_group(None, Some(acme.id), group_name("Home"), None)
+            .await
+            .expect("the group");
+        let nested = fixture
+            .editor
+            .create_group(Some(home.id), Some(acme.id), group_name("Nested"), None)
+            .await
+            .expect("the subgroup");
+        let spare = fixture
+            .editor
+            .create_group(None, Some(acme.id), group_name("Spare"), Some(loose.id))
+            .await
+            .expect("the group with a connection");
+
+        let after = library(&fixture.store);
+        assert_eq!(home.project_id, Some(acme.id));
+        assert_eq!(nested.project_id, None, "a subgroup stores a project of its own");
+        assert_eq!(after.effective_group_project(nested.id), Some(acme.id));
+        assert_eq!(after.effective_group_project(spare.id), Some(acme.id));
+        let filed = after
+            .connections
+            .iter()
+            .find(|saved| saved.id == loose.id)
+            .expect("the connection");
+        assert_eq!(after.effective_project(filed), Some(acme.id));
+    }
+
+    #[tokio::test]
+    async fn an_edit_keeps_the_project_the_list_has_at_the_write() {
+        let fixture = fixture().await;
+        let acme = fixture
+            .editor
+            .create_project(project_name("Acme"))
+            .await
+            .expect("the project");
+        let loose = SavedConnection {
+            group_id: None,
+            ..another("Loose")
+        };
+        fixture.store.upsert_blocking(loose.clone()).expect("the save");
+        fixture
+            .editor
+            .move_to_project(LibraryItem::Connection(loose.id), Some(acme.id))
+            .await
+            .expect("the move");
+
+        // The dialog was opened before the move, so its copy names no project.
+        let edited = SavedConnection {
+            host: "db2.example.com".to_owned(),
+            ..loose.clone()
+        };
+        let saved = fixture
+            .editor
+            .update(edited, None, SecretChanges::default())
+            .await
+            .expect("the edit");
+
+        assert_eq!(saved.project_id, Some(acme.id));
+        assert_eq!(saved.host, "db2.example.com");
+    }
+
     #[tokio::test]
     async fn a_rename_takes_a_new_name_or_case_and_refuses_a_siblings_name() {
         let fixture = fixture().await;
         let work = fixture.saved.group_id.expect("the fixture's group");
         let home = fixture
             .editor
-            .create_group(None, group_name("Home"), None)
+            .create_group(None, None, group_name("Home"), None)
             .await
             .expect("a sibling");
 
@@ -1323,7 +1674,7 @@ mod tests {
         let work = fixture.saved.group_id.expect("the fixture's group");
         fixture
             .editor
-            .create_group(Some(work), group_name("Staging"), None)
+            .create_group(Some(work), None, group_name("Staging"), None)
             .await
             .expect("a subgroup");
 
@@ -1347,7 +1698,7 @@ mod tests {
         crate::test_support::save_filed(&fixture.store, stage.clone());
         let home = fixture
             .editor
-            .create_group(None, group_name("Home"), None)
+            .create_group(None, None, group_name("Home"), None)
             .await
             .expect("a group");
         let apply = |change: LibraryMove| fixture.editor.change_library(change);
@@ -1472,7 +1823,7 @@ mod tests {
                 query: tablepro_storage::saved_queries::NewSavedQuery {
                     name: "Report".to_owned(),
                     query: "SELECT 1".to_owned(),
-                    connection_id: id,
+                    connection_id: Some(id),
                     connection_name: "Prod".to_owned(),
                 },
             }],
@@ -1482,9 +1833,9 @@ mod tests {
 
     async fn query_store(fixture: &Fixture) -> SavedQueries {
         let paths = StoragePaths::under(fixture._root.path(), "tablepro-test", "app.tablepro.Test");
-        tablepro_storage::QueryHistory::open(&paths)
+        tablepro_storage::SavedQueryDatabase::open(&paths)
             .await
-            .expect("history")
+            .expect("the saved queries")
             .saved_queries()
     }
 
@@ -1528,7 +1879,9 @@ mod tests {
         let queries = query_store(&fixture).await;
         let paths = StoragePaths::under(fixture._root.path(), "tablepro-test", "app.tablepro.Test");
         let options = ConnectOptions {
-            target: ConnectTarget::File(FileEndpoint::open_existing(paths.history_database()).expect("history file")),
+            target: ConnectTarget::File(
+                FileEndpoint::open_existing(paths.saved_query_database()).expect("the saved queries file"),
+            ),
             workspace_settings: WorkspaceSettings::workspace(false),
             liveness: tablepro_core::LivenessPolicy::DESKTOP,
             environment: ConnectEnvironment::new("test"),

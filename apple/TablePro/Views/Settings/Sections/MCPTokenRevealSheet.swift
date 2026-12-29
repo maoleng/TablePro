@@ -14,40 +14,26 @@ struct MCPTokenRevealSheet: View {
         _selectedClientID = State(initialValue: reveal.setup.choices.first?.id ?? MCPHTTPClientSetup.otherClientID)
     }
 
+    // The one-time warning is the lead line, and Done is the only way out.
     var body: some View {
-        VStack(spacing: 0) {
+        DialogScaffold(
+            String(localized: "Token Created"),
+            lead: String(localized: "Copy this token now. TablePro won't show it again.")
+        ) {
             Form {
                 Section {
-                    NoticeLabel(String(localized: "Copy this token now. TablePro won't show it again."), severity: .warning)
-
                     LabeledContent {
-                        HStack(spacing: 8) {
-                            Text(verbatim: displayedToken)
-                                .font(.body.monospaced())
-                                .textSelection(.enabled)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-
-                            Button {
-                                isTokenRevealed.toggle()
-                            } label: {
-                                Image(systemName: isTokenRevealed ? "eye.slash" : "eye")
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(isTokenRevealed
-                                ? String(localized: "Hide token")
-                                : String(localized: "Reveal token"))
-                            .help(isTokenRevealed
-                                ? String(localized: "Hide token")
-                                : String(localized: "Reveal token"))
-
-                            Button(String(localized: "Copy")) {
-                                ClipboardService.shared.writeSecretText(reveal.plaintext)
-                                AccessibilityAnnouncement.post(String(localized: "Copied to clipboard"))
-                            }
-                            .accessibilityLabel(String(localized: "Copy token"))
-                            .accessibilityIdentifier("mcp-token-copy")
-                        }
+                        OneTimeSecretField(
+                            shown: displayedToken,
+                            secret: reveal.plaintext,
+                            isRevealed: $isTokenRevealed,
+                            labels: OneTimeSecretField.Labels(
+                                reveal: String(localized: "Reveal token"),
+                                hide: String(localized: "Hide token"),
+                                copy: String(localized: "Copy token")
+                            ),
+                            copyIdentifier: "mcp-token-copy"
+                        )
                     } label: {
                         Text("Token")
                     }
@@ -79,15 +65,11 @@ struct MCPTokenRevealSheet: View {
                 }
             }
             .formStyle(.grouped)
-
-            Divider()
-
-            DialogFooter {
-                Button(String(localized: "Done"), action: onDone)
-                    .keyboardShortcut(.defaultAction)
-                    .accessibilityIdentifier("mcp-token-done")
-            }
-            .padding()
+        } actions: {
+            Button(String(localized: "Done"), action: onDone)
+                .keyboardShortcut(.defaultAction)
+                .primaryActionStyle()
+                .accessibilityIdentifier("mcp-token-done")
         }
     }
 
@@ -135,6 +117,6 @@ struct MCPTokenRevealSheet: View {
     }
 
     private var maskedToken: String {
-        String(reveal.plaintext.prefix(8)) + String(repeating: "\u{2022}", count: 24)
+        OneTimeSecretField.masked(reveal.plaintext, keeping: 8)
     }
 }

@@ -3,7 +3,7 @@ use tablepro_core::dml::BuildSqlError;
 use tablepro_session::OperationError;
 
 use super::DirtyTab;
-use crate::services::pending_structure::SaveBlocker;
+use tablepro_core::ddl::SaveBlocker;
 
 /// Why a save did not start. Nothing was sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +38,8 @@ pub enum SaveRejection {
     NoConnection,
     /// An editor tab's file could not be written; the sentence says why.
     FileNotSaved(String),
+    /// The table drops and truncates that wait cannot run as one write.
+    Catalog(String),
 }
 
 impl SaveRejection {
@@ -50,7 +52,7 @@ impl SaveRejection {
             Self::AlreadySaving => crate::i18n::gettext("These changes are already being saved."),
             Self::ReadOnly => crate::i18n::gettext("This connection is read-only."),
             Self::ColumnsNotRead => {
-                crate::i18n::gettext("The table's columns have not been read yet. Try again in a moment.")
+                crate::i18n::gettext("The table’s columns have not been read yet. Try again in a moment.")
             }
             Self::Build(error) => crate::ui::error_text::operation_error_message(&OperationError::Build(error.clone())),
             Self::ColumnsChanged(columns) => {
@@ -61,7 +63,7 @@ impl SaveRejection {
                 )
             }
             Self::KeyChanged => crate::i18n::gettext(
-                "The table's primary key changed after these edits were made, so the rows they change can no longer be found. Nothing was saved. Discard the changes and make them again.",
+                "The table’s primary key changed after these edits were made, so the rows they change can no longer be found. Nothing was saved. Discard the changes and make them again.",
             ),
             Self::Blocked(blocker) => crate::ui::error_text::save_blocker_text(blocker),
             Self::Unplannable(error) => crate::ui::error_text::build_error_text(error),
@@ -72,6 +74,7 @@ impl SaveRejection {
             Self::InReview => crate::i18n::gettext("The review of these changes is still open."),
             Self::NoConnection => crate::i18n::gettext("No active connection."),
             Self::FileNotSaved(message) => message.clone(),
+            Self::Catalog(message) => message.clone(),
         }
     }
 
@@ -80,6 +83,23 @@ impl SaveRejection {
     /// the user just declined.
     pub fn needs_alert(&self) -> bool {
         !matches!(self, Self::AlreadySaving | Self::InReview | Self::ReviewDeclined)
+    }
+}
+
+// The core row tracker refuses a save with a coded rejection (ADR 0068);
+// the app words it. Only the variants the tracker produces are mapped;
+// the structure save adds the rest.
+impl From<tablepro_core::edits::TrackerRejection> for SaveRejection {
+    fn from(rejection: tablepro_core::edits::TrackerRejection) -> Self {
+        use tablepro_core::edits::TrackerRejection as Core;
+        match rejection {
+            Core::OutcomeUnknown => Self::OutcomeUnknown,
+            Core::AlreadySaving => Self::AlreadySaving,
+            Core::ColumnsNotRead => Self::ColumnsNotRead,
+            Core::Build(error) => Self::Build(error),
+            Core::ColumnsChanged(columns) => Self::ColumnsChanged(columns),
+            Core::KeyChanged => Self::KeyChanged,
+        }
     }
 }
 

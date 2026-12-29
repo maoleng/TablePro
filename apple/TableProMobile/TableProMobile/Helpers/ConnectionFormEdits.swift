@@ -1,6 +1,7 @@
 import Foundation
+import TableProConnectionLibrary
+import TableProDuckDBCore
 import TableProModels
-import TableProOracleCore
 
 nonisolated struct ConnectionFormEdits: Equatable, Sendable {
     nonisolated struct JumpHostEdit: Equatable, Sendable, Identifiable {
@@ -66,7 +67,8 @@ nonisolated struct ConnectionFormEdits: Equatable, Sendable {
     var username: String
     var database: String
     var groupId: UUID?
-    var tagId: UUID?
+    var tagIds: [UUID]
+    var environment: ConnectionEnvironment
     var iconName: String?
     var safeModeLevel: SafeModeLevel
     var sslMode: SSLModeChoice?
@@ -75,11 +77,21 @@ nonisolated struct ConnectionFormEdits: Equatable, Sendable {
     var mongo: MongoOptions?
     var iam: IAMOptions?
     var cloudflareD1: CloudflareD1Options?
+    // Nil for anything but a DuckDB file this device can give access to.
+    var duckDBAllowsFileAccess: Bool?
+    // A file picked or made in the form, also at the path it already showed: the person chose that file, so it counts
+    // as a file edit.
+    var pickedFile: ConnectionFormViewModel.PendingDatabaseFile?
 
-    static func tagIds(selecting tagId: UUID?, over existing: [UUID]) -> [UUID] {
-        let others = existing.dropFirst().filter { $0 != tagId }
-        guard let tagId else { return Array(others) }
-        return [tagId] + others
+    // What the form added and removed lands on the tags the record holds now, in their order: a tag another device
+    // added while the form was open stays, and one it removed stays removed.
+    static func tagIds(_ edited: [UUID], from opening: [UUID], over existing: [UUID]) -> [UUID] {
+        let removed = Set(opening).subtracting(edited)
+        let opened = Set(opening)
+        var seen: Set<UUID> = []
+        let kept = existing.filter { !removed.contains($0) && seen.insert($0).inserted }
+        let added = edited.filter { !opened.contains($0) && seen.insert($0).inserted }
+        return kept + added
     }
 
     func applied(to base: DatabaseConnection, changedSince opening: ConnectionFormEdits?) -> DatabaseConnection {
@@ -89,25 +101,71 @@ nonisolated struct ConnectionFormEdits: Equatable, Sendable {
 
         var connection = base
         if changed(\.name) { connection.name = name }
-        if changed(\.type) { connection.type = type }
+        if changed(\.type) {
+            // A mode kept from the record's earlier DuckDB life would make the retyped record a Remote one.
+            if connection.type != type {
+                connection.additionalFields[DuckDBConnectionMode.fieldId] = nil
+            }
+            connection.type = type
+        }
         if changed(\.host) { connection.host = host }
         if changed(\.port) { connection.port = port }
         if changed(\.username) { connection.username = username }
-        if changed(\.database) { connection.database = database }
+        if isFileEdited(since: opening) { connection.database = database }
         if changed(\.groupId) { connection.groupId = groupId }
-        if changed(\.tagId) { connection.tagIds = Self.tagIds(selecting: tagId, over: connection.tagIds) }
+        if changed(\.tagIds) {
+            connection.tagIds = Self.tagIds(tagIds, from: opening?.tagIds ?? [], over: connection.tagIds)
+        }
+        if changed(\.environment) {
+            connection.additionalFields[ConnectionEnvironment.fieldKey] = environment == .none ? nil : environment.rawValue
+        }
         if changed(\.iconName) { connection.iconName = iconName }
         if changed(\.safeModeLevel) {
             connection.safeModeLevel = safeModeLevel
             connection.isReadOnly = safeModeLevel.blocksWrites
         }
         if changed(\.sslMode) { applySSLMode(to: &connection) }
-        if changed(\.sshTunnel) { applySSHTunnel(to: &connection, changedSince: opening?.sshTunnel) }
+        // A key path respelled in another Unicode form can name another file, though String equates the two.
+        if changed(\.sshTunnel) || !StoredFilePath.sameText(opening?.sshTunnel?.privateKeyPath, sshTunnel?.privateKeyPath) {
+            applySSHTunnel(to: &connection, changedSince: opening?.sshTunnel)
+        }
         if changed(\.oracle) { applyOracleOptions(to: &connection, changedSince: opening?.oracle) }
         if changed(\.mongo) { applyMongoOptions(to: &connection, changedSince: opening?.mongo) }
         if changed(\.iam) { applyIAMOptions(to: &connection, changedSince: opening?.iam) }
         if changed(\.cloudflareD1) { applyCloudflareD1Options(to: &connection, changedSince: opening?.cloudflareD1) }
+        applyDuckDBFileAccess(to: &connection, changedSince: opening)
         return connection
+    }
+
+    func isFileEdited(since opening: ConnectionFormEdits?) -> Bool {
+        guard let opening else { return true }
+        return !StoredFilePath.sameText(opening.database, database)
+            || (pickedFile != nil && pickedFile != opening.pickedFile)
+    }
+
+    private func isFileAccessEdited(since opening: ConnectionFormEdits?) -> Bool {
+        guard let duckDBAllowsFileAccess else { return false }
+        return duckDBAllowsFileAccess != opening?.duckDBAllowsFileAccess
+    }
+
+    // Whether saving over `current` would drop a file or switch edit: the record opens another file by now, or none, as
+    // after a move to Remote on another device. The core refuses that save as `storage.connection_file_moved`.
+    func movesFileAway(from current: DatabaseConnection, changedSince opening: ConnectionFormEdits?) -> Bool {
+        guard let opening, type.isLocalFile else { return false }
+        let opensFormFile = StoredFilePath.sameText(current.database, database)
+        let choosesFile = isFileEdited(since: opening)
+        let isSwitchEdited = isFileAccessEdited(since: opening)
+        // Another device retyped the record the form opened under this engine, so the file or switch would land on
+        // another one.
+        guard current.type == type else {
+            return opening.type == type && (choosesFile || isSwitchEdited)
+        }
+        guard type == .duckdb else { return false }
+        // Also for a form retyped to DuckDB: another device can have made the record a Remote DuckDB one meanwhile.
+        guard DuckDBConnectionMode(fieldValue: current.additionalFields[DuckDBConnectionMode.fieldId]) == .local else {
+            return isSwitchEdited || choosesFile
+        }
+        return isSwitchEdited && !choosesFile && !opensFormFile
     }
 
     private static func differs<Root, Value: Equatable>(
@@ -117,6 +175,26 @@ nonisolated struct ConnectionFormEdits: Equatable, Sendable {
     ) -> Bool {
         guard let opening else { return true }
         return opening[keyPath: field] != current[keyPath: field]
+    }
+
+    // Another file chosen here takes the switch as the form shows it, for that file. A switch flipped for a file another
+    // device has moved the connection from since leaves that device's choice, and so does an edit of neither.
+    private func applyDuckDBFileAccess(to connection: inout DatabaseConnection, changedSince opening: ConnectionFormEdits?) {
+        guard connection.type == .duckdb else { return }
+        let grant = FileBoundGrant.duckDBFileAccess
+        if opening?.type != type || isFileEdited(since: opening) {
+            connection.additionalFields = grant.setting(
+                duckDBAllowsFileAccess ?? false, for: database, in: connection.additionalFields
+            )
+        } else if let duckDBAllowsFileAccess, isFileAccessEdited(since: opening),
+                  StoredFilePath.sameText(connection.database, database) {
+            connection.additionalFields = grant.setting(
+                duckDBAllowsFileAccess, for: database, in: connection.additionalFields
+            )
+        } else {
+            return
+        }
+        connection.additionalFields = grant.settled(connection.additionalFields, for: connection.duckDBFile)
     }
 
     private func applySSLMode(to connection: inout DatabaseConnection) {
@@ -149,7 +227,9 @@ nonisolated struct ConnectionFormEdits: Equatable, Sendable {
         if changed(\.port) { configuration.port = sshTunnel.port }
         if changed(\.username) { configuration.username = sshTunnel.username }
         if changed(\.authMethod) { configuration.authMethod = sshTunnel.authMethod }
-        if changed(\.privateKeyPath) { configuration.privateKeyPath = sshTunnel.privateKeyPath }
+        if changed(\.privateKeyPath) || !StoredFilePath.sameText(opening?.privateKeyPath, sshTunnel.privateKeyPath) {
+            configuration.privateKeyPath = sshTunnel.privateKeyPath
+        }
         if changed(\.totp), let totp = sshTunnel.totp {
             configuration.totpMode = totp.mode
             configuration.totpAlgorithm = totp.algorithm

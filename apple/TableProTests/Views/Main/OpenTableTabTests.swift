@@ -225,6 +225,22 @@ struct OpenTableTabTests {
         #expect(coordinator.isActiveTabReusable == false)
     }
 
+    @Test("A transient tab resists an in-place retarget, which would leave its session running under a table tab",
+          arguments: [TabType.terminal, .liveMessages, .routineDebug])
+    @MainActor
+    func transientTabResistsRetarget(_ type: TabType) throws {
+        let coordinator = Self.makeCoordinator()
+        defer { coordinator.teardown() }
+        switch type {
+        case .terminal: coordinator.tabManager.addTerminalTab(title: "Terminal")
+        case .liveMessages: coordinator.tabManager.addLiveMessagesTab(title: "Live")
+        default: coordinator.tabManager.addRoutineDebugTab(title: "Debug", databaseName: "db", schemaName: nil)
+        }
+        let tab = try #require(coordinator.tabManager.selectedTab)
+        #expect(coordinator.selectedTabResistsRetarget(tab))
+        #expect(coordinator.isActiveTabReusable == false)
+    }
+
     @Test("A blank query tab is reusable")
     @MainActor
     func blankQueryTabIsReusable() {
@@ -490,6 +506,19 @@ struct OpenTableTabTests {
         #expect(activated == .currentCoordinator)
         #expect(tabManager.selectedTab?.tableContext.tableName == "users")
         #expect(tabManager.selectedTab?.display.resultsViewMode == .structure)
+    }
+
+    @Test("Show Structure with no tab open opens the table in Structure")
+    @MainActor
+    func showStructureInTheFirstTab() {
+        let coordinator = Self.makeCoordinator()
+        defer { coordinator.teardown() }
+
+        coordinator.openTableTab("users", showStructure: true, forceNonPreview: true)
+
+        #expect(coordinator.tabManager.selectedTab?.tableContext.tableName == "users")
+        #expect(coordinator.tabManager.selectedTab?.display.resultsViewMode == .structure)
+        #expect(coordinator.parkedTableLoad == nil, "Structure must not ask for the rows")
     }
 
     // MARK: - Protected content

@@ -23,11 +23,25 @@ internal struct AccountSettingsPageEntry: View {
             AccountDevicesPage(model: context.models.account)
         case .page(.accountTeams):
             AccountTeamsPage(model: context.models.account)
+        case .page(.accountEncryption):
+            AccountKeysPage(model: context.models.accountKeys)
         case .page(.accountOffline):
             AccountOfflinePage(model: context.models.account)
+        case .team(let id, let name):
+            teamKeysPage(id: id, name: name)
         default:
             EmptyView()
         }
+    }
+
+    private func teamKeysPage(id: String, name: String) -> some View {
+        let account = context.models.account
+        let membership = account.profile.value?.memberships.first { $0.teamID == id }
+        let team = membership.map(TeamKeysTeam.init) ?? TeamKeysTeam(id: id, name: name, role: nil)
+        return TeamKeysPage(team: team, manage: account.services.portal.portalTeam(id)) { url in
+            account.openPortal(url)
+        }
+        .id(id)
     }
 }
 
@@ -42,7 +56,9 @@ internal struct AccountStackPresentations: ViewModifier {
 
 private struct AccountPresentations: ViewModifier {
     private static let offlineFileTypes = [UTType(filenameExtension: "jwt") ?? .data]
-    private static let signedInPages: [SettingsRoute] = [.page(.accountDevices), .page(.accountTeams)]
+    private static let signedInPages: [SettingsRoute] = [
+        .page(.accountDevices), .page(.accountTeams), .page(.accountEncryption),
+    ]
 
     @ObservedObject var model: AccountSettingsModel
     @ObservedObject var visit: SettingsPaneVisit
@@ -55,17 +71,19 @@ private struct AccountPresentations: ViewModifier {
             }
             .onChange(of: model.access.state.isSignedIn) { isSignedIn in
                 guard !isSignedIn else { return }
-                for route in Self.signedInPages where context.path.routes.contains(route) {
+                for route in context.path.routes where Self.needsSignIn(route) {
                     context.navigation.removeRoute(route)
                 }
             }
+            .sheet(item: $model.signInRequest) { request in
+                SignInSheet(services: model.services, entersCompanyServer: request.entersCompanyServer)
+            }
             .sheet(isPresented: $model.presentsDeviceLimit) {
-                DeviceLimitSheet(model: DeviceLimitModel(services: model.services))
+                DeviceLimitView(model: DeviceLimitModel(services: model.services, keys: AccountKeysModel(environment: .live)))
             }
             .sheet(isPresented: $model.presentsLicenseKey) {
                 LicenseKeySheet(
                     storedKey: model.licenseKeyPrefill,
-                    signedInEmail: signedInEmail,
                     isWorking: model.activity == .usingKey
                 ) { key in
                     await model.useLicenseKey(key)
@@ -85,43 +103,25 @@ private struct AccountPresentations: ViewModifier {
                     model.offlineFilePickerFailed(error)
                 }
             }
-            .alert(
-                model.actionFailure?.title ?? "",
-                isPresented: Binding(get: { model.actionFailure != nil }, set: { if !$0 { model.actionFailure = nil } }),
-                presenting: model.actionFailure
-            ) { _ in
-                Button(String(localized: "OK")) {}
-            } message: { failure in
-                Text(failure.message)
-            }
-            .alert(
-                model.pendingRemoval.map { String(format: String(localized: "Remove “%@”?"), $0.name) } ?? "",
-                isPresented: Binding(get: { model.pendingRemoval != nil }, set: { if !$0 { model.pendingRemoval = nil } }),
-                presenting: model.pendingRemoval
-            ) { device in
-                Button(String(localized: "Remove"), role: .destructive) {
+            .errorAlert($model.actionFailure) { $0.presentation }
+            .messageAlert($model.pendingRemoval) { [model] device in
+                .command(
+                    String(format: String(localized: "Remove “%@”?"), device.name),
+                    message: String(
+                        localized: """
+                            TablePro on that device signs out the next time it checks your account. Its paid features keep \
+                            working until its last check expires.
+                            """
+                    ),
+                    verb: String(localized: "Remove")
+                ) {
                     Task { await model.removeDevice(device) }
                 }
-                Button(String(localized: "Cancel"), role: .cancel) {}
-            } message: { _ in
-                Text("TablePro on that device signs out the next time it checks your account. Its paid features keep working until its last check expires.")
-            }
-            .alert(
-                String(localized: "Sign out of TablePro on this Mac?"),
-                isPresented: Binding(get: { model.confirmsSignOut }, set: { if !$0 { model.cancelSignOut() } }),
-                presenting: model.signOutConfirmation
-            ) { confirmation in
-                Button(String(localized: "Sign Out"), role: confirmation.discardsSomething ? .destructive : nil) {
-                    Task { await model.signOut() }
-                }
-                Button(String(localized: "Cancel"), role: .cancel) {}
-            } message: { confirmation in
-                Text(confirmation.message)
             }
     }
 
-    private var signedInEmail: String? {
-        guard model.access.state.isSignedIn else { return nil }
-        return model.profile.value?.email ?? model.access.state.entitlement?.email
+    private static func needsSignIn(_ route: SettingsRoute) -> Bool {
+        if case .team = route { return true }
+        return signedInPages.contains(route)
     }
 }

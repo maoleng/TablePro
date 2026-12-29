@@ -40,7 +40,7 @@ struct DataGridValueEditorResolutionTests {
 
     @Test("Long or multi-line text opens its popover, editable or not")
     func longTextOpensThePopover() {
-        let long = String(repeating: "x", count: CellInteractionResolver.inlineLengthLimit + 1)
+        let long = String(repeating: "x", count: EditorKindResolver.inlineLengthLimit + 1)
         #expect(resolve(.editText(value: long)) == .mode(.editText(value: long)))
         #expect(resolve(.viewText(value: "a\nb"), isWritable: false) == .mode(.viewText(value: "a\nb")))
     }
@@ -99,6 +99,20 @@ struct DataGridValueEditorTests {
         var configuration = EditingGrid.editable
         configuration.isEditable = false
         return configuration
+    }
+
+    @Test("A vector that arrives as bytes opens the hex editor from its chevron")
+    func vectorBytesOpenTheHexEditor() throws {
+        let rows = TableRows.from(
+            queryRows: [[.bytes(Data([0, 0, 0x80, 0x3F]))]],
+            columns: ["v"],
+            columnTypes: [.vector(rawType: "VECTOR")]
+        )
+        let grid = EditingGrid(rows: rows)
+        defer { grid.tearDown() }
+
+        let cell = try #require(grid.controller.editCell(at: GridCoord(row: 0, displayColumn: 0)))
+        #expect(grid.controller.chevronEditor(for: cell) == .blob)
     }
 
     @Test("The command opens the JSON viewer on a JSON column of a read-only grid")
@@ -247,10 +261,10 @@ struct DataGridValueEditorMenuTests {
         columnTypes: [.integer(rawType: "INT"), .json(rawType: "JSON"), .text(rawType: "TEXT")]
     )
 
-    private let open = String(localized: "Open Value Editor")
+    private let open = String(localized: "Edit Value")
     private let view = String(localized: "View Value")
 
-    @Test("A writable cell with an editor offers Open Value Editor; one that only edits inline offers nothing")
+    @Test("A writable cell with an editor offers Edit Value; one that only edits inline offers nothing")
     func writableGridOffersTheEditor() {
         let grid = CommandGrid(Self.documents)
 

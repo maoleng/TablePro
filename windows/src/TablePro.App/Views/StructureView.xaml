@@ -19,29 +19,41 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
-            <SelectorBar
-                x:Name="Sections"
-                x:Uid="StructureSections"
-                AutomationProperties.AutomationId="StructureSections"
-                SelectionChanged="OnSectionChanged">
-                <SelectorBarItem
-                    x:Name="ColumnsItem"
-                    x:Uid="StructureColumnsItem"
-                    AutomationProperties.AutomationId="StructureColumnsItem"
-                    IsSelected="True" />
-                <SelectorBarItem
-                    x:Name="IndexesItem"
-                    x:Uid="StructureIndexesItem"
-                    AutomationProperties.AutomationId="StructureIndexesItem" />
-                <SelectorBarItem
-                    x:Name="ForeignKeysItem"
-                    x:Uid="StructureForeignKeysItem"
-                    AutomationProperties.AutomationId="StructureForeignKeysItem" />
-                <SelectorBarItem
-                    x:Name="DdlItem"
-                    x:Uid="StructureDdlItem"
-                    AutomationProperties.AutomationId="StructureDdlItem" />
-            </SelectorBar>
+            <!-- The sections do not wrap, so a narrow tab scrolls them. -->
+            <ScrollViewer
+                HorizontalScrollBarVisibility="Auto"
+                HorizontalScrollMode="Auto"
+                VerticalScrollBarVisibility="Disabled"
+                VerticalScrollMode="Disabled">
+                <SelectorBar
+                    x:Name="Sections"
+                    x:Uid="StructureSections"
+                    AutomationProperties.AutomationId="StructureSections"
+                    SelectionChanged="OnSectionChanged">
+                    <SelectorBarItem
+                        x:Name="ColumnsItem"
+                        x:Uid="StructureColumnsItem"
+                        AutomationProperties.AutomationId="StructureColumnsItem"
+                        IsSelected="True" />
+                    <SelectorBarItem
+                        x:Name="IndexesItem"
+                        x:Uid="StructureIndexesItem"
+                        AutomationProperties.AutomationId="StructureIndexesItem" />
+                    <SelectorBarItem
+                        x:Name="ForeignKeysItem"
+                        x:Uid="StructureForeignKeysItem"
+                        AutomationProperties.AutomationId="StructureForeignKeysItem" />
+                    <SelectorBarItem
+                        x:Name="OptionsItem"
+                        x:Uid="StructureOptionsItem"
+                        AutomationProperties.AutomationId="StructureOptionsItem"
+                        Visibility="Collapsed" />
+                    <SelectorBarItem
+                        x:Name="DdlItem"
+                        x:Uid="StructureDdlItem"
+                        AutomationProperties.AutomationId="StructureDdlItem" />
+                </SelectorBar>
+            </ScrollViewer>
 
             <Button
                 x:Uid="CopyDdlButton"
@@ -71,11 +83,18 @@
             IsOpen="False"
             Severity="Error">
             <InfoBar.Content>
-                <Button
-                    x:Uid="StructureRetryButton"
-                    Margin="0,0,0,12"
-                    AutomationProperties.AutomationId="StructureRetryButton"
-                    Click="OnRetry" />
+                <StackPanel Margin="0,0,0,12" Orientation="Horizontal" Spacing="8">
+                    <Button
+                        x:Uid="StructureRetryButton"
+                        AutomationProperties.AutomationId="StructureRetryButton"
+                        Click="OnRetry" />
+                    <Button
+                        x:Uid="StructureFileAccessButton"
+                        x:Name="FileAccessButton"
+                        AutomationProperties.AutomationId="StructureFileAccessButton"
+                        Click="OnAllowFileAccess"
+                        Visibility="Collapsed" />
+                </StackPanel>
             </InfoBar.Content>
         </InfoBar>
 
@@ -88,6 +107,8 @@
                 AutomationProperties.AutomationId="StructureLoadingRing"
                 IsActive="False"
                 Visibility="Collapsed" />
+
+            <Border x:Name="DesignerHost" Visibility="Collapsed" />
 
             <grid:DataGridView
                 x:Name="StructureGrid"

@@ -16,6 +16,9 @@ struct DataGridConfiguration: Equatable {
     // Keyed by index: the column is the grid's own and has no name a table column could share.
     var checkboxColumns: Set<Int> = []
 
+    // By data index: a new row's empty cell in one of these reads Required until it gets a value.
+    var requiredColumns: Set<Int> = []
+
     var supportsValueFilter: Bool = true
 
     // PostgreSQL renames a view's column and sets its default but refuses its NOT NULL and type (#2726).
@@ -29,6 +32,9 @@ struct DataGridConfiguration: Equatable {
     // The theme editor shows a theme's value colors even while Color values by type is off.
     var overridesValueColorSetting: Bool = false
 
+    // The theme editor's preview never takes focus, yet shows the selection and active-cell border a focused grid draws.
+    var drawsFocused: Bool = false
+
     // Off on the Structure grids, whose Copy writes definitions a paste reads back.
     var appliesRowCopyFormat: Bool = false
 
@@ -37,6 +43,9 @@ struct DataGridConfiguration: Equatable {
 
     // A grid that refuses every keystroke silently reads as broken.
     var editRefusalMessage: String?
+
+    // The table the rows were read from, so a value window never follows its record into another table's result.
+    var recordTable: String?
 
     var columnMinimumWidths: [String: CGFloat] = [:]
 

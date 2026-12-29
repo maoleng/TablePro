@@ -16,8 +16,7 @@ import TableProRedisCore
 struct RedisKeyspacePage: Sendable {
     let cursor: String
     let keys: [String]
-    /// True when the walk had to restart a node because the topology moved under it, so the
-    /// caller cannot claim it saw every key.
+    // The walk restarted a node because the topology moved under it, so the caller cannot claim it saw every key.
     let isIncomplete: Bool
 
     var isFinished: Bool { cursor == RedisClusterCursor.start }
@@ -47,6 +46,8 @@ protocol RedisCommandChannel: AnyObject, Sendable {
     /// True when keys live on different nodes by hash slot, so one command over several keys can
     /// be applied on some nodes and refused on others.
     var partitionsKeyspace: Bool { get }
+    // The user's MULTI block is open, so the next command the session sends is queued rather than run.
+    var holdsOpenBlock: Bool { get }
 
     func connect(reportingStage report: @escaping ConnectionStageReporter) async throws
     /// Adopts the provisionally opened channel after all required bootstrap probes have consumed
@@ -55,7 +56,10 @@ protocol RedisCommandChannel: AnyObject, Sendable {
     func disconnect()
     func cancelCurrentQuery()
 
-    func serverVersion() -> String?
+    func serverRelease() -> RedisServerRelease?
+    /// The `INFO server` reply the connect read for the version, so the mode check reads it again only from a
+    /// channel that did not keep one.
+    var connectServerInfo: String? { get }
     func currentDatabase() -> Int
     /// The database the next command runs on: a SELECT queued in an open block has not moved the
     /// session yet, but everything after it in the block runs there.
@@ -68,6 +72,8 @@ protocol RedisCommandChannel: AnyObject, Sendable {
     func reportedDatabaseCount() async throws -> Int?
     /// Keys per database, or nil when the server declined to count them.
     func keyCountsByDatabase() async throws -> [Int: Int]?
+    /// Both of the above for a listing that wants both, in one round trip where one node answers them.
+    func databaseCountAndKeyCounts() async throws -> (reported: Int?, keyCounts: [Int: Int]?)
 
     func executeCommand(_ args: [Data], scope: RedisCommandScope) async throws -> RedisReply
     func executePipeline(_ commands: [[Data]], scope: RedisCommandScope) async throws -> [RedisReply]
@@ -93,9 +99,13 @@ protocol RedisCommandChannel: AnyObject, Sendable {
 extension RedisCommandChannel {
     func pubSubConnection() -> RedisPluginConnection? { nil }
 
+    func serverVersion() -> String? { serverRelease()?.redisVersion }
+
+    var connectServerInfo: String? { nil }
     var supportsDatabaseSelection: Bool { true }
     var supportsTransactions: Bool { true }
     var partitionsKeyspace: Bool { false }
+    var holdsOpenBlock: Bool { false }
 
     func databaseForNextCommand() -> Int { currentDatabase() }
 
@@ -198,7 +208,7 @@ extension RedisCommandChannel {
     /// deduplicated rather than tallied. A cluster that lost or replaced a node mid-walk cannot
     /// say it visited every key, so that walk throws rather than report a total as exact.
     func countKeys(pattern: String?, type: String?) async throws -> Int {
-        var seen = Set<String>()
+        var seen = RedisNameSet()
         var cursor = RedisClusterCursor.start
 
         repeat {
@@ -213,7 +223,7 @@ extension RedisCommandChannel {
                 )
             }
             cursor = page.cursor
-            seen.formUnion(page.keys)
+            for key in page.keys { seen.insert(key) }
         } while cursor != RedisClusterCursor.start
 
         return seen.count
@@ -221,8 +231,8 @@ extension RedisCommandChannel {
 }
 
 enum RedisScanReply {
-    /// A SCAN answer is always [cursor, [keys...]]; anything else means the server refused and the
-    /// caller should already have thrown.
+    // A SCAN answer is always [cursor, [keys...]]; anything else means the server refused and the caller should
+    // already have thrown.
     static func parse(_ reply: RedisReply) -> (cursor: String, keys: [String]) {
         guard case .array(let parts) = reply, parts.count == 2 else { return ("0", []) }
         let cursor: String

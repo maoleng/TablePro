@@ -105,7 +105,7 @@ internal enum CompareResultGrouping {
         sortedUsing comparators: [KeyPathComparator<CompareResultRow>]
     ) -> CompareResultGroup? {
         group(
-            named: String(localized: "Could Not Compare"),
+            named: String(localized: "Couldn't Compare"),
             identifier: "uncomparable",
             results: results,
             comparators: comparators
@@ -170,6 +170,6 @@ internal enum CompareResultGrouping {
     private static func changeSummary(for result: CompareObjectResult) -> String {
         if let error = result.comparisonError { return error }
         guard !result.changes.isEmpty else { return "" }
-        return String(format: String(localized: "%d changes"), result.changes.count)
+        return String.localizedStringWithFormat(String(localized: "%d changes"), result.changes.count)
     }
 }

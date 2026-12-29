@@ -20,25 +20,29 @@ struct ExportDialog: View {
     @State private var config = ExportConfiguration()
     @State private var databaseItems: [ExportDatabaseItem] = []
     @State private var isLoading = true
-    @State private var isExporting = false
+    @State private var loadFailure: String?
+    @State private var phase: Phase = .form
+    @State private var suppressesSuccess = false
     @State private var exportStartedAt: ContinuousClock.Instant?
-    @State private var showProgressDialog = false
-    @State private var showSuccessDialog = false
     @State private var exportedFileURL: URL?
     @State private var settingsSnapshot: PluginSettingsSnapshot?
     @State private var exportSucceeded = false
 
-    /// Which object kinds the last load actually read, so a format switch knows whether the tree it
-    /// already holds can answer for the new format without another round trip.
+    private enum Phase {
+        case form
+        case installing(PluginInstallRun)
+        case running
+        case finished(TransferResult)
+    }
+
+    // Lets a format switch tell whether the tree it holds answers for the new format without another load.
     @State private var loadedObjectKinds: Set<PluginExportObjectKind> = []
     @State private var formatReconciliation: Task<Void, Never>?
 
-    /// Bumped each time a reload replaces the tree, so a container read started against the old
-    /// tree cannot land in the new one.
+    // Bumped per reload, so a container read started against the old tree cannot land in the new one.
     @State private var treeGeneration = 0
 
-    /// A container read in flight. A second ask for the same container, from a profile or another
-    /// expansion, waits for it rather than reading twice or acting before it lands.
+    // A second ask for a container being read, from a profile or an expansion, waits for that read.
     @State private var objectReads: [UUID: ObjectRead] = [:]
 
     private struct ObjectRead {
@@ -53,9 +57,7 @@ struct ExportDialog: View {
     @State private var isNamingProfile = false
     @State private var profileApplication = 0
 
-    /// The window this dialog is hosted in, used for presenting its alerts and panels.
-    /// Avoids `NSApp.keyWindow`, which when a result is presented is the progress sheet being
-    /// torn down in the same transaction, and AppKit ends a sheet's children with it (#2314).
+    // Alerts and panels go on this sheet's window, not `NSApp.keyWindow`, which can be a closing sheet (#2314).
     @State private var hostWindow: NSWindow?
 
     // MARK: - User Preferences
@@ -94,7 +96,7 @@ struct ExportDialog: View {
 
     private var singleResultRowCount: Int? {
         switch mode {
-        case .queryResults(_, let tableRows, _, _):
+        case .queryResults(_, let tableRows, _, _, _):
             return tableRows.count
         case .dataSource:
             return selectedDataSourceScope?.rowCount
@@ -110,33 +112,49 @@ struct ExportDialog: View {
         return .tables(names: [], scope: nil)
     }
 
+    private var isExporting: Bool {
+        if case .running = phase { return true }
+        return false
+    }
+
     // MARK: - Body
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                if !exportsSingleResult {
-                    tableSelectionView
-                        .frame(minWidth: leftPanelWidth, maxWidth: .infinity)
-
-                    Divider()
-                }
-
-                exportOptionsView
-                    .frame(width: Self.optionsPanelWidth)
+        TransferScaffold(String(localized: "Export"), stage: stage) {
+            formContent
+        } status: {
+            if !exportsSingleResult {
+                profileMenu
             }
-            .frame(minHeight: 320, idealHeight: 420, maxHeight: .infinity)
-
-            Divider()
-
-            footerView
+        } actions: {
+            Button(String(localized: "Cancel")) { isPresented = false }
+                .keyboardShortcut(.cancelAction)
+                .secondaryActionStyle()
+                .disabled(isExporting)
+            Button(String(localized: "Export…")) {
+                run.task = Task {
+                    await performExport()
+                }
+            }
+            .keyboardShortcut(.defaultAction)
+            .primaryActionStyle()
+            .disabled(isExportDisabled)
+        } running: {
+            switch phase {
+            case .installing(let install):
+                PluginInstallProgressSheet(install: install)
+            case .running:
+                ExportProgressSheet(service: exportService ?? waitingService, fileName: config.fileName) {
+                    run.stop()
+                }
+            case .form, .finished:
+                EmptyView()
+            }
+        } finished: {
+            if case .finished(let result) = phase {
+                resultView(result)
+            }
         }
-        .frame(
-            minWidth: dialogWidth,
-            idealWidth: dialogWidth,
-            maxWidth: exportsSingleResult ? dialogWidth : .infinity
-        )
-        .background(Color(nsColor: .windowBackgroundColor))
         .background {
             WindowAccessor { window in
                 hostWindow = window
@@ -164,9 +182,15 @@ struct ExportDialog: View {
                 restoreSettingsSnapshot()
             }
         }
+        // Stop and the install's Cancel own Escape while they show.
         .onExitCommand {
-            if !isExporting {
+            switch phase {
+            case .form:
                 isPresented = false
+            case .installing, .running:
+                break
+            case .finished:
+                closeFromResult()
             }
         }
         .task {
@@ -180,25 +204,60 @@ struct ExportDialog: View {
             populateFromSidebarTables(of: connection)
             await loadDatabaseItems(of: connection)
         }
-        .sheet(isPresented: $showProgressDialog) {
-            ExportProgressSheet(service: exportService ?? waitingService, fileName: config.fileName) {
-                run.stop()
-            }
+    }
+
+    private var stage: TransferStage {
+        switch phase {
+        case .form: return .form
+        case .installing, .running: return .running
+        case .finished: return .finished
         }
-        .onChange(of: showSuccessDialog) { isShowing in
-            guard isShowing else { return }
-            TransferResultAlert.presentExportSuccess(
-                warnings: exportService?.state.warnings ?? [],
-                notes: exportService?.state.notes ?? [],
-                window: hostWindow
-            ) { choice in
-                showSuccessDialog = false
-                if choice == .openFolder {
-                    openContainingFolder()
+    }
+
+    private var formContent: some View {
+        HStack(spacing: 0) {
+            if !exportsSingleResult {
+                tableSelectionView
+                    .frame(minWidth: leftPanelWidth, maxWidth: .infinity)
+
+                Divider()
+            }
+
+            exportOptionsView
+                .frame(width: Self.optionsPanelWidth)
+        }
+        .frame(minHeight: 320, idealHeight: 420, maxHeight: .infinity)
+        .frame(
+            minWidth: dialogWidth,
+            idealWidth: dialogWidth,
+            maxWidth: exportsSingleResult ? dialogWidth : .infinity
+        )
+    }
+
+    @ViewBuilder
+    private func resultView(_ result: TransferResult) -> some View {
+        if result.returnsToForm {
+            TransferResultView(result, onBack: { phase = .form }, onDone: { closeFromResult() })
+        } else {
+            TransferResultView(result, onDone: { closeFromResult() }) {
+                if result.outcome == .succeeded {
+                    Toggle("Do not show this again", isOn: $suppressesSuccess)
+                        .toggleStyle(.checkbox)
                 }
-                isPresented = false
+            } actions: {
+                Button("Show in Finder") {
+                    openContainingFolder()
+                    closeFromResult()
+                }
             }
         }
+    }
+
+    private func closeFromResult() {
+        if suppressesSuccess {
+            hideSuccessDialog = true
+        }
+        isPresented = false
     }
 
     // MARK: - Plugin Helpers
@@ -245,9 +304,18 @@ struct ExportDialog: View {
 
     @MainActor
     private func installOfferedFormat(_ format: InstallableExportFormat) async {
-        guard await PluginInstallPrompt.ensureInstalled(format, window: hostWindow),
-              let plugin = pluginManager.exportPlugin(forFormat: format.formatId)
+        guard case .form = phase,
+              await PluginInstallPrompt.confirmInstall(format, window: hostWindow)
         else { return }
+        let install = PluginInstallRun(pluginName: format.displayName)
+        phase = .installing(install)
+        let installed = await PluginInstallPrompt.run(
+            install,
+            window: hostWindow,
+            onEnd: { phase = .form },
+            PluginInstallPrompt.install(format)
+        )
+        guard installed, let plugin = pluginManager.exportPlugin(forFormat: format.formatId) else { return }
         if let settable = plugin as? any SettablePluginDiscoverable {
             settingsSnapshot?.include(settable)
         }
@@ -279,8 +347,8 @@ struct ExportDialog: View {
 
     // MARK: - Layout Constants
 
-    /// The options column is an inspector: it holds one control per option and gains nothing from
-    /// being wider. The tree beside it takes every point the user drags the sheet out to.
+    // The options column is an inspector: it holds one control per option and gains nothing from
+    // being wider. The tree beside it takes every point the user drags the sheet out to.
     private static let optionsPanelWidth: CGFloat = 280
 
     private var leftPanelWidth: CGFloat {
@@ -301,8 +369,6 @@ struct ExportDialog: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
 
-                profileMenu
-
                 Spacer()
             }
             .padding(.horizontal, 12)
@@ -312,29 +378,42 @@ struct ExportDialog: View {
             Divider()
 
             if isLoading {
-                VStack {
-                    Spacer()
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Loading databases…")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 8)
-                    Spacer()
-                }
+                StatePane(.loading(.init(title: String(localized: "Loading databases…"))))
+                    .frame(minHeight: 300, maxHeight: .infinity)
+            } else if let loadFailure, databaseItems.isEmpty {
+                StatePane(.failed(.init(
+                    title: String(localized: "Couldn't Load Tables"),
+                    message: loadFailure,
+                    primary: PaneAction(String(localized: "Try Again")) { retryLoad() }
+                )))
+                .frame(minHeight: 300, maxHeight: .infinity)
             } else if databaseItems.isEmpty {
-                VStack(spacing: 8) {
-                    Spacer()
-                    Image(systemName: "tray")
-                        .font(.largeTitle)
-                        .foregroundStyle(.tertiary)
-                    Text("No tables found")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
+                StatePane(.empty(.init(
+                    title: String(localized: "No Tables"),
+                    message: String(localized: """
+                        There is nothing here to export yet, or this user can't see it. Create a table, or check \
+                        the user's privileges, then refresh.
+                        """),
+                    systemImage: "tray",
+                    primary: PaneAction(String(localized: "Refresh")) { retryLoad() }
+                )))
                 .frame(minHeight: 300, maxHeight: .infinity)
             } else {
+                // A failed reload keeps the tree it had and says so above it.
+                if let loadFailure {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        NoticeLabel(String(format: String(localized: "Couldn't load tables: %@"), loadFailure))
+                            .font(.subheadline)
+                        Spacer(minLength: 0)
+                        Button(String(localized: "Try Again")) {
+                            retryLoad()
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    Divider()
+                }
                 ExportObjectTreeView(
                     databaseItems: $databaseItems,
                     formatId: config.formatId,
@@ -350,9 +429,7 @@ struct ExportDialog: View {
         }
     }
 
-    /// Saves and reapplies a selection. A profile that names objects the database no longer holds
-    /// says how many it still matches rather than quietly selecting fewer rows than its name
-    /// implies.
+    // A profile naming objects the database no longer holds says how many it still matches.
     private var profileMenu: some View {
         Menu {
             if profiles.isEmpty {
@@ -378,14 +455,11 @@ struct ExportDialog: View {
                 }
             }
         } label: {
-            Image(systemName: "bookmark")
-                .accessibilityLabel(String(localized: "Saved selections"))
+            Text("Saved Selections")
         }
-        .menuStyle(.button)
-        .buttonStyle(.borderless)
         .fixedSize()
-        .help(String(localized: "Saved selections"))
-        .popover(isPresented: $isNamingProfile, arrowEdge: .bottom) {
+        .accessibilityIdentifier("export-saved-selections")
+        .popover(isPresented: $isNamingProfile, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Name this selection")
                     .font(.headline)
@@ -415,8 +489,8 @@ struct ExportDialog: View {
         )
     }
 
-    /// A profile can name objects of a kind a collapsed schema has not read yet, so those schemas
-    /// are read before it is matched against the tree.
+    // A profile can name objects of a kind a collapsed schema has not read yet, so those schemas
+    // are read before it is matched against the tree.
     @MainActor
     private func applyProfile(_ profile: ExportProfile) async {
         profileApplication &+= 1
@@ -426,8 +500,8 @@ struct ExportDialog: View {
             : formatReconciliation
         let formatId = config.formatId
         await reconcile?.value
-        let named = Set(profile.entries.map(\.container))
-        for item in databaseItems where item.hasUnloadedObjects && named.contains(item.name) {
+        let named = Set(profile.entries.map { CatalogName($0.container) })
+        for item in databaseItems where item.hasUnloadedObjects && named.contains(CatalogName(item.name)) {
             guard application == profileApplication else { return }
             await loadUnloadedObjects(databaseID: item.id)
         }
@@ -475,28 +549,23 @@ struct ExportDialog: View {
                         Spacer()
                     }
                 } else {
-                    HStack {
-                        Spacer()
-
-                        Picker(String(localized: "Format"), selection: formatSelection) {
-                            ForEach(availableFormatIds, id: \.self) { formatId in
-                                if let plugin = pluginManager.exportPlugin(forFormat: formatId) {
-                                    Text(type(of: plugin).formatDisplayName).tag(formatId)
-                                }
-                            }
-                            let offered = formatsToOffer
-                            if !offered.isEmpty {
-                                Divider()
-                                ForEach(offered, id: \.formatId) { format in
-                                    Text(String(format: String(localized: "Install %@…"), format.displayName))
-                                        .tag(Self.offerTag(for: format))
-                                }
+                    Picker(String(localized: "Format:"), selection: formatSelection) {
+                        ForEach(availableFormatIds, id: \.self) { formatId in
+                            if let plugin = pluginManager.exportPlugin(forFormat: formatId) {
+                                Text(type(of: plugin).formatDisplayName).tag(formatId)
                             }
                         }
-                        .labelsHidden()
-
-                        Spacer()
+                        let offered = formatsToOffer
+                        if !offered.isEmpty {
+                            Divider()
+                            ForEach(offered, id: \.formatId) { format in
+                                Text(String(format: String(localized: "Install %@…"), format.displayName))
+                                    .tag(Self.offerTag(for: format))
+                            }
+                        }
                     }
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("export-format")
 
                     if let plugin = currentPlugin {
                         let description = ExportFormatCatalog.description(for: plugin)
@@ -527,6 +596,10 @@ struct ExportDialog: View {
                             Text("^[\(singleResultRowCount) row](inflect: true) to export")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+                        }
+                        if let notice = mode.partialRowsNotice {
+                            NoticeLabel(notice)
+                                .font(.subheadline)
                         }
                     } else {
                         Text("^[\(exportableCount) table](inflect: true) to export")
@@ -574,28 +647,6 @@ struct ExportDialog: View {
         }
     }
 
-    // MARK: - Footer
-
-    private var footerView: some View {
-        DialogFooter {
-            Button("Cancel") {
-                isPresented = false
-            }
-            .disabled(isExporting)
-
-            Button("Export…") {
-                run.task = Task {
-                    await performExport()
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .keyboardShortcut(.defaultAction)
-            .disabled(isExportDisabled)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-    }
-
     // MARK: - Computed Properties
 
     private var selectedCount: Int {
@@ -612,9 +663,9 @@ struct ExportDialog: View {
         return objects.filter { plugin.isExportable(optionValues: $0.optionValues, kind: $0.kind) }
     }
 
-    /// The kinds the chosen format can write, narrowed to the kinds a driver can actually list. A
-    /// format that declares none of its own receives tables and views, which is what every format
-    /// written before object scope expects.
+    // The kinds the chosen format can write, narrowed to the kinds a driver can actually list. A
+    // format that declares none of its own receives tables and views, which is what every format
+    // written before object scope expects.
     private var supportedObjectKinds: Set<PluginExportObjectKind> {
         guard let plugin = currentPlugin else { return [.table, .view] }
         return Set(type(of: plugin).supportedObjectKinds)
@@ -645,9 +696,9 @@ struct ExportDialog: View {
         }
     }
 
-    /// A format change changes which object kinds can be written. Kinds the new format cannot
-    /// write are dropped from the tree, and a format that reaches further than the last load did is
-    /// what makes a reload worth its round trips.
+    // A format change changes which object kinds can be written. Kinds the new format cannot
+    // write are dropped from the tree, and a format that reaches further than the last load did is
+    // what makes a reload worth its round trips.
     @MainActor
     private func reconcileObjectKindsForFormat() async {
         guard case .tables(let connection, _) = mode else { return }
@@ -714,21 +765,18 @@ struct ExportDialog: View {
         )
     }
 
-    /// The sidebar lists exactly what the export scope already points at, so the rows carry
-    /// no qualifier. Naming the database here would reach the export data source as a schema
-    /// on the engines that group by schema, which is a different container.
+    // The sidebar lists exactly what the export scope already points at, so the rows carry
+    // no qualifier. Naming the database here would reach the export data source as a schema
+    // on the engines that group by schema, which is a different container.
     private func populateFromSidebarTables(of connection: DatabaseConnection) {
         guard !sidebarTables.isEmpty else { return }
-        /// These rows are the sidebar's, so they belong to the database being browsed. When the
-        /// dialog is scoped somewhere else they are the wrong tables under the right name, and a
-        /// failed load would leave them on screen looking like that database's contents.
+        // These rows are the sidebar's, so they belong to the database being browsed. When the
+        // dialog is scoped somewhere else they are the wrong tables under the right name, and a
+        // failed load would leave them on screen looking like that database's contents.
         guard preselection.scopedDatabase == nil else { return }
         let dbName = connection.database
-        /// The preload can only build a database-shaped container, so a preselection scoped to a
-        /// schema is evaluated against the wrong one here and records every row unselected. The
-        /// snapshot it leaves is keyed by bare container name, so a database and a schema that
-        /// share one, `app` and `app`, then restore that stale answer over the real preselection.
-        guard preselection.scope(covers: .database(dbName)) else { return }
+        // The preload builds only database containers, so a schema-scoped preselection would be read against the wrong one.
+        guard preselection.everyScopeCovers(.database(dbName)) else { return }
         // Sequences arrive with the tree, as sequences where the format writes them.
         let objectItems = sidebarTables.filter { $0.type != .sequence }.map { table in
             let kind = PluginExportObjectKind.from(tableType: table.type.rawValue)
@@ -760,6 +808,7 @@ struct ExportDialog: View {
         let kinds = supportedObjectKinds
         do {
             let items = try await treeBuilder(for: connection).build(priorRows: priorRows)
+            loadFailure = nil
             loadedObjectKinds = kinds
             treeGeneration += 1
             databaseItems = normalizedForCurrentFormat(items.adoptingIdentities(of: databaseItems))
@@ -772,37 +821,40 @@ struct ExportDialog: View {
         } catch is CancellationError {
             isLoading = false
         } catch {
-            /// A dismissed dialog cancels this task, and a driver may report that as its own error
-            /// type rather than as `CancellationError`, so a closed dialog must not raise an alert.
+            // A dismissed dialog cancels this task, and a driver may report that as its own error type.
             guard !Task.isCancelled else {
                 isLoading = false
                 return
             }
             isLoading = false
-            AlertHelper.showErrorSheet(
-                title: String(localized: "Export Error"),
-                message: String(format: String(localized: "Failed to load databases: %@"), error.localizedDescription),
-                window: hostWindow
-            )
+            loadFailure = error.localizedDescription
         }
+    }
+
+    private func retryLoad() {
+        guard case .tables(let connection, _) = mode else { return }
+        loadFailure = nil
+        isLoading = databaseItems.isEmpty
+        Task { await loadDatabaseItems(of: connection) }
     }
 
     private var metadataReader: ExportDriverMetadataReader {
         ExportDriverMetadataReader(scope: exportScope)
     }
 
-    /// A saved selection names its schemas on purpose, so the sidebar's schema filter must not make
-    /// it report its objects as gone.
+    // A saved selection names its schemas on purpose, so the sidebar's schema filter must not make
+    // it report its objects as gone.
     private func treeBuilder(for connection: DatabaseConnection) -> ExportTreeBuilder {
         let savedContainers = ExportProfileStorage.shared.profiles(for: connection.id)
             .flatMap { $0.entries.map(\.container) }
+        let kept = SidebarSchemaFilter().keptSchemas(connectionId: connection.id, database: exportDatabaseName) ?? []
         return ExportTreeBuilder(
             connection: connection,
             exportDatabaseName: exportDatabaseName,
             preselection: preselection,
             supportedObjectKinds: supportedObjectKinds,
-            schemaFilter: SidebarSchemaFilter().keptSchemas(connectionId: connection.id, database: exportDatabaseName) ?? [],
-            pinnedSchemas: Set(savedContainers + [exportScope?.schema].compactMap { $0 }),
+            schemaFilter: Set(kept.map { CatalogName($0) }),
+            pinnedSchemas: Set((savedContainers + [exportScope?.schema].compactMap { $0 }).map { CatalogName($0) }),
             reader: metadataReader
         )
     }
@@ -832,7 +884,7 @@ struct ExportDialog: View {
         }
     }
 
-    /// A container the read found nothing in is dropped, the rule the tree is built with.
+    // A container the read found nothing in is dropped, the rule the tree is built with.
     @MainActor
     private func mergeUnloadedObjects(_ loaded: [ExportObjectItem], databaseID: UUID, generation: Int) {
         guard generation == treeGeneration,
@@ -894,8 +946,8 @@ struct ExportDialog: View {
         }
     }
 
-    /// Counts pick between an explicit singular and plural key. Automatic grammar agreement is a
-    /// SwiftUI `Text` facility: `String(localized:)` returns `^[table](inflect: true)` verbatim.
+    // Counts pick between an explicit singular and plural key. Automatic grammar agreement is a
+    // SwiftUI `Text` facility: `String(localized:)` returns `^[table](inflect: true)` verbatim.
     private func savePanelMessage(formatName: String) -> String {
         if case .streamingQuery = mode {
             return String(format: String(localized: "Export query results to %@"), formatName)
@@ -918,26 +970,26 @@ struct ExportDialog: View {
         return String(format: template, Int64(count), formatName)
     }
 
-    /// The database this dialog exports from. Its connection carries the database the sheet
-    /// was opened against, and `resolvedScope` falls back to where the user is browsing when
-    /// that connection has no database of its own.
+    // The database this dialog exports from. Its connection carries the database the sheet
+    // was opened against, and `resolvedScope` falls back to where the user is browsing when
+    // that connection has no database of its own.
     private var exportScope: DatabaseScope? {
         guard let connection else { return nil }
         return DatabaseManager.shared.resolvedScope(database: connection.database, schema: nil, for: connection.id)
     }
 
-    /// The name of that database, for the container refs the preselection is matched against.
+    // The name of that database, for the container refs the preselection is matched against.
     private var exportDatabaseName: String {
         exportScope?.database ?? connection?.database ?? ""
     }
 
     private func showExportError(_ error: Error) {
         reportExportFinished(.failed(reason: error.localizedDescription))
-        AlertHelper.showErrorSheet(
+        phase = .finished(TransferResult(
+            outcome: .failed,
             title: String(localized: "Export Error"),
-            message: error.localizedDescription,
-            window: hostWindow
-        )
+            message: error.localizedDescription
+        ))
     }
 
     @MainActor
@@ -967,7 +1019,6 @@ struct ExportDialog: View {
     }
 
     private func beginExport(to url: URL) {
-        isExporting = true
         exportStartedAt = .now
         exportedFileURL = url
         exportService = nil
@@ -981,7 +1032,7 @@ struct ExportDialog: View {
             connectionIds: Set([connection?.id].compactMap { $0 }),
             scope: sheetWork
         ) { stopper.stop() }
-        showProgressDialog = true
+        phase = .running
     }
 
     private func endRunningWork() {
@@ -998,25 +1049,22 @@ struct ExportDialog: View {
     }
 
     private func finishSuccessfulExport() {
-        showProgressDialog = false
-        isExporting = false
         recordSuccessfulExport()
-
-        if hideSuccessDialog, exportService?.state.warnings.isEmpty ?? true {
+        let warnings = exportService?.state.warnings ?? []
+        if hideSuccessDialog, warnings.isEmpty {
             isPresented = false
-        } else {
-            showSuccessDialog = true
+            return
         }
+        phase = .finished(TransferResults.exportSucceeded(warnings: warnings, notes: exportService?.state.notes ?? []))
     }
 
     // A driver can report a stop as an error of its own, so a requested stop decides first.
     private func finishExport(throwing error: any Error) {
-        showProgressDialog = false
-        isExporting = false
         let wasStopped = run.isStopRequested
             || error is PluginExportCancellationError
             || error is CancellationError
         guard !wasStopped else {
+            phase = .form
             reportExportFinished(.cancelled)
             return
         }
@@ -1062,7 +1110,7 @@ struct ExportDialog: View {
                 ) { driver in
                     try await runStreamingExport(on: driver, databaseType: connection.type, query: query, to: url)
                 }
-            case .queryResults(let connection, let tableRows, _, let fillUnloaded):
+            case .queryResults(let connection, let tableRows, _, let fillUnloaded, _):
                 let service = ExportService(
                     queryResultsDriver: DatabaseManager.shared.driver(for: connection.id),
                     databaseType: connection.type

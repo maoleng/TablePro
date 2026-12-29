@@ -1,7 +1,7 @@
 project(
   'tablepro',
   'rust',
-  version: '0.1.0-beta.5',
+  version: '0.2.0',
   meson_version: '>= 1.7',
   license: 'AGPL-3.0-or-later',
   license_files: 'LICENSE',
@@ -39,7 +39,6 @@ dependency('gio-2.0', version: '>= 2.88')
 dependency('gtk4', version: '>= 4.22')
 dependency('libadwaita-1', version: '>= 1.9')
 dependency('gtksourceview-5', version: '>= 5.18')
-dependency('sqlite3', version: '>= 3.46')
 # glycin, which decodes a value's picture in a sandbox.
 dependency('libseccomp')
 dependency('lcms2')
@@ -103,6 +102,7 @@ summary({
   'Application ID': application_id,
   'Version': version,
   'Kerberos': get_option('kerberos'),
+  'Terminal': get_option('terminal'),
   'Flatpak': get_option('flatpak'),
   'Account service': get_option('dev_account_url') == '' ? 'production' : get_option('dev_account_url'),
   'Usage data': get_option('posthog_key') == '' ? 'off' : 'PostHog, on by default',

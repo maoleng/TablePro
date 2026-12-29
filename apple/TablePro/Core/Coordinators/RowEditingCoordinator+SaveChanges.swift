@@ -9,6 +9,7 @@ import os
 import SwiftUI
 import TableProPluginKit
 import TableProSQLGrammar
+import TableProUIModels
 
 private let saveChangesLogger = Logger(subsystem: "com.TablePro", category: "RowEditingCoordinator")
 
@@ -124,7 +125,7 @@ extension RowEditingCoordinator {
             }
 
             if deleteConfirmation.isRequired {
-                let preview = await previewCascade(of: plan)
+                let preview = await previewCascade(of: plan, rowMatchPolicy: savingManager.rowMatchPolicy)
                 // The window stays live while counting, and an edit made meanwhile is not in the plan.
                 let planIsCurrent = PlannedEdits(savingManager.pending) == confirmingChanges
                 var choice = BulkDeleteAlert.Choice.cancel
@@ -260,7 +261,15 @@ extension RowEditingCoordinator {
         let route = DatabaseManager.shared.executionRoute(for: scope)
         let commitMode = DatabaseManager.shared.commitMode(for: conn.id)
         let serverOwned = serverOwnedColumns(of: savingTabId)
-        let columnTypeNames = savingTabId.flatMap(parent.existingChangeManager(forTab:))?.columnTypeNames ?? [:]
+        let changeManager = savingTabId.flatMap(parent.existingChangeManager(forTab:))
+        let columnTypeNames = changeManager?.columnTypeNames ?? [:]
+        var readingPlan = plan
+        // Through a view the rows are whatever its rule or trigger wrote.
+        if keepsRewindRecords, plan.viewTarget == nil, !plan.rowOperations.isEmpty {
+            readingPlan.storedRowRead = try? changeManager?.statementFactory()
+                .storedRowRead(for: plan.rowOperations, identityColumns: serverOwned.identity)
+        }
+        let runPlan = readingPlan
 
         Task { [weak self, parent] in
             guard let self else {
@@ -276,7 +285,7 @@ extension RowEditingCoordinator {
                     route: route,
                     cancellation: .protectedWrite
                 ) { driver in
-                    try await DataWriteExecutor.run(plan, mode: .readWrite, commitMode: commitMode, on: driver)
+                    try await DataWriteExecutor.run(runPlan, mode: .readWrite, commitMode: commitMode, on: driver)
                 }
 
                 let history = recordSuccessHistory(
@@ -285,6 +294,9 @@ extension RowEditingCoordinator {
                 recordSideStatementHistory(run.sideStatements, connection: conn, scope: scope)
                 captureRewindRecord(
                     plan: plan,
+                    operations: StoredRowRead.recording(
+                        run.storedRows, in: plan.rowOperations.recording(valueTypes: run.valueTypes)
+                    ),
                     history: history,
                     connection: conn,
                     serverOwned: serverOwned,
@@ -328,23 +340,27 @@ extension RowEditingCoordinator {
                     error: error
                 )
 
-                let diagnosis = DatabaseWriteRejectionDiagnosis.classify(error)
-                let writeError = error as? DataWriteError
-
+                let failure = SaveFailureText(error)
+                // The tab's notice bar carries a failed save, with Save still there to retry (HIG Alerts: "Avoid using an
+                // alert merely to provide information"). Rows that were written and can't be taken back still interrupt,
+                // as does a failure whose tab is gone.
                 if let partial {
-                    AlertHelper.showErrorSheet(
-                        title: String(localized: "Save Incomplete"),
-                        message: [partial.errorDescription, partial.partialCommitMessage]
+                    AlertHelper.showError(
+                        ErrorPresentation(
+                            title: String(localized: "Couldn't Save Every Change"),
+                            message: [partial.errorDescription, partial.partialCommitMessage]
                             .compactMap { $0 }.joined(separator: "\n\n"),
-                        recoverySuggestion: partial.recoverySuggestion,
+                            recoverySuggestion: partial.recoverySuggestion
+                        ),
                         window: parent.contentWindow
                     )
-                } else {
-                    AlertHelper.showErrorSheet(
-                        title: String(localized: "Save Failed"),
-                        message: writeError?.errorDescription ?? diagnosis?.errorDescription
-                            ?? error.localizedDescription,
-                        recoverySuggestion: writeError?.recoverySuggestion ?? diagnosis?.recoverySuggestion,
+                } else if failure.wroteRows || !hasTab(savingTabId) {
+                    AlertHelper.showError(
+                        ErrorPresentation(
+                            title: String(localized: "Couldn't Save Changes"),
+                            message: failure.message,
+                            recoverySuggestion: failure.recoverySuggestion
+                        ),
                         window: parent.contentWindow
                     )
                 }
@@ -366,10 +382,7 @@ extension RowEditingCoordinator {
                 }
 
                 failSave(
-                    message: String(
-                        format: String(localized: "Save failed: %@"),
-                        DatabaseWriteRejectionDiagnosis.formatted(error)
-                    ),
+                    message: String(format: String(localized: "Save failed: %@"), failure.noticeText),
                     tabId: savingTabId,
                     waiter: waiter
                 )
@@ -388,6 +401,9 @@ extension RowEditingCoordinator {
         let savingTabIsSelected = savingTabId != nil && parent.tabManager.selectedTabId == savingTabId
         if let savingTabId {
             parent.existingChangeManager(forTab: savingTabId)?.clearChangesAndUndoHistory()
+        }
+        if #available(macOS 14.0, *) {
+            FeatureTipSignals.changesSaved()
         }
         if let savingTabId, let index = parent.tabManager.tabs.firstIndex(where: { $0.id == savingTabId }) {
             parent.tabManager.mutate(at: index) { $0.execution.errorMessage = nil }
@@ -417,27 +433,23 @@ extension RowEditingCoordinator {
         )
         guard let savedTabIndex = reloadIndex else { return }
 
+        let savedTabId = parent.tabManager.tabs[savedTabIndex].id
         // A retired total lets the reload's count replace a count the save made stale.
-        let effect = savedRowsCountEffect(onTabAt: savedTabIndex, truncatedTables: truncatedTables)
-        parent.tabManager.mutate(at: savedTabIndex) { tab in
-            switch effect {
-            case .estimate: tab.pagination.keepTotalAsEstimate()
-            case .retire: tab.pagination.retireDerivedRowCount()
-            }
-        }
-        parent.reloadActiveResult(onTab: parent.tabManager.tabs[savedTabIndex].id)
+        parent.paginationCoordinator.carryRowCount(
+            intoReloadOf: savedTabId,
+            tableWasTruncated: tab(at: savedTabIndex, shows: truncatedTables)
+        )
+        parent.reloadActiveResult(onTab: savedTabId)
     }
 
-    private func savedRowsCountEffect(onTabAt index: Int, truncatedTables: Set<DatabaseTreeTableRef>) -> SavedRowsCountEffect {
-        let tab = parent.tabManager.tabs[index]
-        return SavedRowsCountEffect.effect(
-            on: SavedRowsCountEffect.Tab(
-                narrowsRows: tab.filterState.narrowsRows(browseSearchIsSupported: parent.filterCoordinator.usesBrowseSearch),
-                showsTruncatedTable: self.tab(at: index, shows: truncatedTables),
-                totalRowCount: tab.pagination.totalRowCount
-            ),
-            threshold: AppSettingsManager.shared.dataGrid.countRowsIfEstimateLessThan
-        )
+    private func viewBaseTable(of plan: DataWritePlan) -> DataWriteTarget? {
+        plan.viewTarget.map { target in
+            DataWriteTarget(
+                database: target.baseTable.database ?? plan.scope.database,
+                schema: target.baseTable.schema ?? plan.scope.schema,
+                table: target.baseTable.name
+            )
+        }
     }
 
     // The saving tab reloads itself and is left out.
@@ -451,12 +463,8 @@ extension RowEditingCoordinator {
         var written = Set(plan.steps.filter { $0.kind == .rowWrite }.compactMap { step in
             step.tableName.map { DataWriteTarget(database: plan.scope.database, schema: plan.scope.schema, table: $0) }
         })
-        if let base = plan.viewTarget?.baseTable, plan.steps.contains(where: { $0.kind == .rowWrite }) {
-            written.insert(DataWriteTarget(
-                database: base.database ?? plan.scope.database,
-                schema: base.schema ?? plan.scope.schema,
-                table: base.name
-            ))
+        if let base = viewBaseTable(of: plan), plan.steps.contains(where: { $0.kind == .rowWrite }) {
+            written.insert(base)
         }
         for ref in truncatedTables {
             guard let scope = adoption.objectScope(for: ref, connectionId: connectionId) else { continue }
@@ -626,16 +634,19 @@ extension RowEditingCoordinator {
         return (generated, identity)
     }
 
+    private var keepsRewindRecords: Bool {
+        parent.services.featureAccess.isAvailable(.dataRewind) && AppSettingsManager.shared.history.keepRewindHistory
+    }
+
     private func captureRewindRecord(
         plan: DataWritePlan,
+        operations: [RowWriteOperation],
         history: (id: UUID, stored: Task<Bool, Never>)?,
         connection: DatabaseConnection,
         serverOwned: (generated: [String], identity: [String]),
         columnTypeNames: [String: String]
     ) {
-        guard parent.services.featureAccess.isAvailable(.dataRewind) else { return }
-        guard AppSettingsManager.shared.history.keepRewindHistory else { return }
-        let operations = plan.rowOperations
+        guard keepsRewindRecords else { return }
         guard !operations.isEmpty, let target = operations.first?.target else { return }
 
         let storage = parent.services.queryHistoryManager
@@ -645,6 +656,7 @@ extension RowEditingCoordinator {
         let connectionId = connection.id
         let capturedAt = Date()
         let writtenThroughView: Bool? = plan.viewTarget == nil ? nil : true
+        let baseTable = viewBaseTable(of: plan)
 
         Task(priority: .utility) {
             var historyId: UUID?
@@ -663,18 +675,21 @@ extension RowEditingCoordinator {
                     identityColumns: identityColumns,
                     columnTypeNames: columnTypeNames,
                     operations: operations,
-                    writtenThroughView: writtenThroughView
+                    writtenThroughView: writtenThroughView,
+                    viewBaseTable: baseTable
                 )
             )
         }
     }
 
-    private func previewCascade(of plan: DataWritePlan) async -> CascadeDeletePreview? {
-        guard var root = CascadeDeleteRoot(operations: plan.rowOperations) else { return nil }
+    private func previewCascade(of plan: DataWritePlan, rowMatchPolicy: RowMatchPolicy) async -> CascadeDeletePreview? {
+        guard var root = CascadeDeleteRoot(operations: plan.rowOperations, rowMatchPolicy: rowMatchPolicy) else { return nil }
         guard let scope = plan.cascadeScope else { return CascadeDeletePreview(outcome: .unavailable) }
+        root.columnTypeNames = plan.columnTypeNames
         if let target = plan.viewTarget { root = root.onBaseTable(of: target) }
-        guard var environment = CascadeDeletePreviewer.Environment.live(scope: scope, databaseType: plan.databaseType)
-        else { return nil }
+        guard var environment = CascadeDeletePreviewer.Environment.live(
+            scope: scope, databaseType: plan.databaseType, columnTypeNames: root.columnTypeNames
+        ) else { return nil }
         // The only prologue a save carries turns foreign key checks off for "Ignore foreign key checks".
         environment.checksTurnedOffBySave = !plan.prologue.isEmpty
         return await CascadeDeletePreviewer.preview(of: root, in: scope, environment: environment)
@@ -686,7 +701,7 @@ extension RowEditingCoordinator {
         parent.promotePreviewTab()
         parent.openTabInNewWindow(
             parent.makeFKReferencePayload(
-                filter: TableFilter.rawCondition(condition),
+                filters: [TableFilter.rawCondition(condition)],
                 referencedTable: line.table,
                 databaseName: scope.database,
                 schemaName: scope.schema
@@ -694,11 +709,26 @@ extension RowEditingCoordinator {
         )
     }
 
+    private func hasTab(_ tabId: UUID?) -> Bool {
+        guard let tabId else { return false }
+        return parent.tabManager.tabs.contains { $0.id == tabId }
+    }
+
     // Written to the tab that started the save: the one in front may be another by the time it fails.
     private func failSave(message: String, tabId: UUID?, waiter: CheckedContinuation<Bool, Never>?) {
         endSaveInFlight()
         if let tabId {
-            parent.tabManager.mutate(tabId: tabId) { $0.execution.errorMessage = message }
+            parent.tabManager.mutate(tabId: tabId) { tab in
+                tab.execution.errorMessage = message
+                // The notice sits at the top of the results pane, so a collapsed pane would hide the only sign the save failed.
+                if tab.display.isResultsCollapsed {
+                    tab.display.isResultsCollapsed = false
+                }
+            }
+            if parent.tabManager.selectedTabId == tabId {
+                parent.toolbarState.expandResults()
+                parent.announceQueryError(message)
+            }
         }
         waiter?.resume(returning: false)
     }
@@ -739,5 +769,28 @@ extension MainContentCoordinator {
     func takeSaveCompletion() -> CheckedContinuation<Bool, Never>? {
         defer { saveCompletionContinuation = nil }
         return saveCompletionContinuation
+    }
+}
+
+// What a failed save says: the database's own words, then what to do where the app knows.
+struct SaveFailureText {
+    let message: String
+    let recoverySuggestion: String?
+    // Extra rows a statement matched were written, or wait in the user's own open transaction.
+    let wroteRows: Bool
+
+    init(_ error: any Error) {
+        let writeError = error as? DataWriteError
+        let diagnosis = DatabaseWriteRejectionDiagnosis.classify(error)
+        message = writeError?.errorDescription ?? diagnosis?.errorDescription ?? error.localizedDescription
+        recoverySuggestion = writeError?.recoverySuggestion ?? diagnosis?.recoverySuggestion
+        switch writeError {
+        case .tooManyRowsAffectedUnrecoverable, .tooManyRowsAffectedInSessionTransaction: wroteRows = true
+        default: wroteRows = false
+        }
+    }
+
+    var noticeText: String {
+        [message, recoverySuggestion].compactMap { $0 }.joined(separator: "\n\n")
     }
 }

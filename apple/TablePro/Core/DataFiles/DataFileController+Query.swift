@@ -22,11 +22,18 @@ extension DataFileController {
     }
 
     var hasActiveQuery: Bool {
-        filterState.isFiltering || !trimmedSearchText.isEmpty || sortState.isSorting
+        filterState.isFiltering || sortState.isSorting
     }
 
-    var trimmedSearchText: String {
-        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    // The toolbar's search field is the bar's search over every column, so it shows, saves and clears
+    // with the other conditions.
+    var searchText: String {
+        filterState.quickSearchText
+    }
+
+    // Typing runs after a pause, as the field sends each keystroke.
+    func setQuickSearch(_ text: String) {
+        commitFilterState(filterState.quickSearching(text), runsAfterPause: true)
     }
 
     func scheduleQuery() {
@@ -63,12 +70,12 @@ extension DataFileController {
         commitFilterState(next)
     }
 
-    func removeAllFilters() {
-        commitFilterState(filterState.removingAllFilters())
+    func clearFilters() {
+        commitFilterState(filterState.clearing())
     }
 
-    // Once a running row names a column the file no longer has, after a header row is toggled for
-    // instance, the filter stops rather than run without it under a panel that says it applies.
+    // Once a running row names a column the file no longer has, the filter stops rather than run
+    // without it under a panel that says it applies.
     private func dropFiltersTheFileCannotRun() {
         guard let applied = filterState.applied,
               !applied.filters.allSatisfy({ cellPredicate(for: $0) != nil }) else { return }
@@ -78,13 +85,19 @@ extension DataFileController {
 
     // A row the file cannot evaluate, a raw condition or a column the file lacks, refuses the apply,
     // or the grid would show every row under a panel that says it is filtered.
-    func commitFilterState(_ next: TabFilterState) {
+    func commitFilterState(_ next: TabFilterState, runsAfterPause: Bool = false) {
         guard (next.applied?.filters ?? []).allSatisfy({ cellPredicate(for: $0) != nil }) else {
             showMessage(String(localized: "This file cannot filter rows with these conditions."))
             return
         }
-        filterState = next
-        runQuery()
+        var committed = next
+        committed.markRevertPoint()
+        filterState = committed
+        if runsAfterPause {
+            scheduleQuery()
+        } else {
+            runQuery()
+        }
     }
 
     func updateSort(_ state: SortState) {
@@ -103,9 +116,10 @@ extension DataFileController {
         let revision = nextQueryRevision()
         let predicate = currentPredicate()
         let sortKeys = currentSortKeys()
+        let shownKeys = shownRowKeys
         gridModel.clearSelection()
         pageOffset = 0
-        guard !predicate.isTrivial || !sortKeys.isEmpty else {
+        guard !predicate.isTrivial || !sortKeys.isEmpty || shownKeys != nil else {
             setQueryTask(nil)
             setQueryRunning(false)
             setDisplayKeys(nil)
@@ -126,6 +140,9 @@ extension DataFileController {
                     reporter(fraction * (1 - sortShare))
                 }
                 var keys = rows.map { table.key(atRow: $0) }
+                if let shownKeys {
+                    keys = keys.filter { shownKeys.contains($0) }
+                }
                 if !sortKeys.isEmpty {
                     keys = try await TabularSorter.sortedKeys(keys, in: table, by: sortKeys) { fraction in
                         reporter(1 - sortShare + fraction * sortShare)
@@ -175,14 +192,6 @@ extension DataFileController {
                 parts.append(.any(filters))
             }
         }
-        let search = trimmedSearchText
-        if !search.isEmpty {
-            let hidden = columnLayout.hiddenColumns
-            let columns = zip(columnNames.ids, columnNames.displayNames)
-                .filter { !hidden.contains($0.1) }
-                .map(\.0)
-            parts.append(.search(TabularSearch(text: search, columns: columns)))
-        }
         switch parts.count {
         case 0: return .always
         case 1: return parts[0]
@@ -191,6 +200,14 @@ extension DataFileController {
     }
 
     func cellPredicate(for filter: TableFilter) -> TabularRowPredicate? {
+        if filter.matchesAnyColumn {
+            let hidden = columnLayout.hiddenColumns
+            let columns = zip(columnNames.ids, columnNames.displayNames)
+                .filter { !hidden.contains($0.1) }
+                .map(\.0)
+            let text = filter.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .search(TabularSearch(text: text, columns: columns))
+        }
         guard !filter.isRawSQL, let id = columnNames.id(forName: filter.columnName) else { return nil }
         let kind = kind(of: id)
         let allowsNull = allowsNullLiterals && kind != .text

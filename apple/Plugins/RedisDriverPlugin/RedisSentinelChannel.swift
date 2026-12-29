@@ -56,6 +56,8 @@ final class RedisSentinelChannel: RedisCommandChannel, @unchecked Sendable {
 
     var isConnected: Bool { current?.isConnected ?? false }
 
+    var holdsOpenBlock: Bool { current?.holdsOpenBlock ?? false }
+
     func pubSubConnection() -> RedisPluginConnection? { current }
 
     private var current: RedisPluginConnection? {
@@ -101,7 +103,7 @@ final class RedisSentinelChannel: RedisCommandChannel, @unchecked Sendable {
         current?.cancelCurrentQuery()
     }
 
-    func serverVersion() -> String? { current?.serverVersion() }
+    func serverRelease() -> RedisServerRelease? { current?.serverRelease() }
 
     func currentDatabase() -> Int { current?.currentDatabase() ?? database }
 

@@ -27,6 +27,7 @@ internal struct ConnectionBundleExporter {
     private let connections: ConnectionStorage
     private let groups: GroupStorage
     private let tags: TagStorage
+    private let projects: ProjectStorage
     private let profiles: CredentialProfileStorage
     private let sshProfiles: SSHProfileStorage
     private let favorites: SQLFavoriteManager
@@ -41,8 +42,10 @@ internal struct ConnectionBundleExporter {
         sshProfiles: SSHProfileStorage = .shared,
         favorites: SQLFavoriteManager = .shared,
         registry: PluginMetadataRegistry = .shared,
-        appVersion: String = ConnectionBundleExporter.bundledAppVersion
+        appVersion: String = ConnectionBundleExporter.bundledAppVersion,
+        projects: ProjectStorage = .shared
     ) {
+        self.projects = projects
         self.connections = connections
         self.groups = groups
         self.tags = tags
@@ -171,7 +174,11 @@ internal struct ConnectionBundleExporter {
         guard let profileId = connection.sshProfileId, let profile = sshProfiles.profile(for: profileId) else {
             return connection.sshConfig
         }
-        return profile.toSSHConfiguration()
+        // The file on the server is the connection's own, which a profile doesn't hold.
+        var config = profile.toSSHConfiguration()
+        config.remoteFilePath = connection.sshConfig.remoteFilePath
+        config.remoteFileAccess = connection.sshConfig.remoteFileAccess
+        return config
     }
 
     private func shareableAdditionalFields(
@@ -227,7 +234,8 @@ internal struct ConnectionBundleExporter {
                     groupId: connection.groupId,
                     tagIds: connection.tagIds,
                     credentialProfileId: connection.credentialMode.profileId,
-                    credentials: includesCredentials ? credentials(for: connection) : nil
+                    credentials: includesCredentials ? credentials(for: connection) : nil,
+                    projectId: connection.projectId
                 )
             },
             groups: groups.loadGroups().map { group in
@@ -236,7 +244,8 @@ internal struct ConnectionBundleExporter {
                     name: group.name,
                     color: group.color.isDefault ? nil : group.color.rawValue,
                     iconName: group.iconName,
-                    parentId: group.parentId
+                    parentId: group.parentId,
+                    projectId: group.projectId
                 )
             },
             tags: tags.loadTags().map { tag in
@@ -267,6 +276,14 @@ internal struct ConnectionBundleExporter {
                     keyword: favorite.keyword,
                     folderId: favorite.folderId,
                     connectionId: favorite.connectionId
+                )
+            },
+            projects: projects.loadProjects().map { project in
+                BundleExportInput.Project(
+                    id: project.id,
+                    name: project.name,
+                    color: project.color.isDefault ? nil : project.color.rawValue,
+                    iconName: project.iconName
                 )
             }
         )

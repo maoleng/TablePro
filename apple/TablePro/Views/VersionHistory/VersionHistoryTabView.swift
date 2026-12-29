@@ -11,7 +11,6 @@ internal struct VersionHistoryTabView: View {
     let tabId: UUID
     let databaseType: DatabaseType
     let exportFileName: String
-    let onOpenInEditor: (String) -> Void
 
     @StateObject private var viewModel: VersionHistoryViewModel
 
@@ -19,13 +18,11 @@ internal struct VersionHistoryTabView: View {
         tabId: UUID,
         subject: VersionHistorySubject,
         databaseType: DatabaseType,
-        exportFileName: String,
-        onOpenInEditor: @escaping (String) -> Void
+        exportFileName: String
     ) {
         self.tabId = tabId
         self.databaseType = databaseType
         self.exportFileName = exportFileName
-        self.onOpenInEditor = onOpenInEditor
         _viewModel = StateObject(wrappedValue: VersionHistoryFactory.makeViewModel(for: subject))
     }
 
@@ -44,13 +41,11 @@ internal struct VersionHistoryTabView: View {
     private var content: some View {
         switch viewModel.listState {
         case .failed(let message):
-            UnavailableStateView {
-                Label(String(localized: "History Unavailable"), systemImage: "clock.arrow.circlepath")
-            } description: {
-                Text(message)
-            } actions: {
-                Button(String(localized: "Try Again")) { viewModel.reload() }
-            }
+            StatePane(.failed(PaneState.Failure(
+                title: String(localized: "Couldn't Read the Version History"),
+                message: message,
+                primary: PaneAction(String(localized: "Try Again")) { viewModel.reload() }
+            )))
         case .loading where viewModel.page.entries.isEmpty:
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -64,12 +59,13 @@ internal struct VersionHistoryTabView: View {
             ) {
                 VersionHistoryListPane(viewModel: viewModel)
             } secondary: {
+                // The split hosts each pane in a root of its own, which the environment does not reach.
                 VersionHistoryDetailPane(
                     viewModel: viewModel,
                     databaseType: databaseType,
-                    exportFileName: exportFileName,
-                    onOpenInEditor: onOpenInEditor
+                    exportFileName: exportFileName
                 )
+                .environment(\.shownCodeTabId, tabId)
             }
         }
     }

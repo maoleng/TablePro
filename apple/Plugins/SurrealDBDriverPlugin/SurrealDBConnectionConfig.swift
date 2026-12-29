@@ -36,9 +36,9 @@ public struct SurrealDBConnectionConfig: Sendable {
     public let access: String
     public let useTLS: Bool
     public let skipTLSVerify: Bool
+    public let ssl: SSLConfiguration
     // Behind a tunnel the URL names its loopback forward, so URLSession's own check would test 127.0.0.1.
     public let tunneledServerName: String?
-    public let verifiesHostname: Bool
 
     public init(config: DriverConnectionConfig) {
         let fields = config.additionalFields
@@ -53,9 +53,8 @@ public struct SurrealDBConnectionConfig: Sendable {
         self.access = fields[Self.accessField] ?? ""
         self.useTLS = config.ssl.isEnabled
         self.skipTLSVerify = fields[Self.skipTLSVerifyField] == "true"
-            || (config.ssl.isEnabled && !config.ssl.verifiesCertificate)
-        self.tunneledServerName = skipTLSVerify || !config.ssl.verifiesCertificate ? nil : config.tunneledServerName
-        self.verifiesHostname = config.ssl.verifiesHostname
+        self.ssl = config.ssl
+        self.tunneledServerName = config.tunneledServerName
     }
 
     public var baseURL: URL? {
@@ -103,6 +102,12 @@ public enum SurrealServerVersion {
         let minorDigits = parts[1].prefix { $0.isNumber }
         guard let minor = Int(minorDigits) else { return nil }
         return (major, minor)
+    }
+
+    // "surrealdb-2.1.0" gives "2.1.0", and a pre-release or build suffix is dropped.
+    public static func release(_ raw: String) -> String? {
+        let number = raw.drop { !$0.isNumber }.prefix { $0.isNumber || $0 == "." }
+        return number.isEmpty ? nil : String(number)
     }
 
     public static func isSupported(_ raw: String) -> Bool {

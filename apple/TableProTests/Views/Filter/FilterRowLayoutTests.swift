@@ -20,7 +20,7 @@ struct FilterRowLayoutTests {
     private func row(_ filter: TableFilter, focusedId: Binding<UUID?> = .constant(nil)) -> FilterRowView {
         FilterRowView(
             filter: .constant(filter),
-            columns: Self.columns,
+            columnMenu: FilterColumnMenu.build(columns: Self.columns, fieldPaths: [], order: .table),
             completions: [],
             caseMatching: .inMemory,
             enumValuesByColumn: Self.enumValues,
@@ -71,12 +71,11 @@ struct FilterRowLayoutTests {
         #expect(Set(starts).count == 1, "value fields start at \(starts)")
     }
 
-    @Test("A raw condition starts where the other rows' operator does")
-    func rawConditionStartsAtTheOperatorColumn() throws {
+    @Test("A search over every column starts its value where the other rows' value does")
+    func anyColumnSearchSharesTheValueColumn() throws {
         let value = try #require(valueFields(in: row(Self.textEquals), width: 700).first).minX
-        let raw = try #require(valueFields(in: row(TableFilter.rawCondition("id = 1")), width: 700).first).minX
-        let operatorStart = value - FilterControlMetrics.operatorWidth(reservesCaseIndicator: true) - FilterRowView.spacing
-        #expect(raw == operatorStart, "a raw condition starts at \(raw), the operator column at \(operatorStart)")
+        let search = try #require(valueFields(in: row(.anyColumnSearch("a")), width: 700).first).minX
+        #expect(search == value, "a search starts at \(search), the value column at \(value)")
     }
 
     @Test("A row never grows past the pane at the pane's narrowest")
@@ -157,14 +156,6 @@ struct FilterRowLayoutTests {
         #expect(Set(starts).count == 1, "rule values start at \(starts)")
     }
 
-    @Test("A long raw condition wraps onto more lines instead of hiding past the first")
-    func rawConditionGrowsWithItsText() throws {
-        let condition = "status = 'active' AND created_at >= '2024-01-01' AND (owner_id IN (1, 2, 3) OR team = 'core')"
-        let raw = TableFilter.rawCondition(condition)
-        let field = try #require(valueFields(in: row(raw), width: 420).first)
-        #expect(field.height > FilterValueTextField.singleLineHeight(for: .small) + 1, "raw field is \(field.height)pt tall")
-    }
-
     @Test("The operator slot fits every operator's pull-down as SwiftUI draws it")
     func operatorSlotFitsEveryOperator() {
         let slot = FilterControlMetrics.operatorWidth(reservesCaseIndicator: false)
@@ -197,10 +188,9 @@ struct FilterRowLayoutTests {
         let starts = try [scoped, badged, Self.textEquals].map { filter in
             let view = FilterRowView(
                 filter: .constant(filter),
-                columns: Self.columns,
+                columnMenu: FilterColumnMenu.build(columns: Self.columns, fieldPaths: paths, order: .table),
                 completions: [],
                 caseMatching: .inMemory,
-                columnMenu: FilterColumnMenu.build(columns: Self.columns, fieldPaths: paths),
                 fieldPaths: paths,
                 reservesElementScope: true,
                 onAdd: {},

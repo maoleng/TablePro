@@ -146,6 +146,10 @@ nonisolated final class MySQLDriver: DatabaseDriver, SessionDatabaseReporting, C
     }
 
     func connect() async throws {
+        // The kill connection only ever dials the host the session connected to.
+        guard !MySQLHostArgument.isConnectionString(host) else {
+            throw MySQLError.connectionFailed(MySQLHostArgument.refusalMessage)
+        }
         try await LocalNetworkPermission.shared.ensureAccess(for: host)
         try await actor.connect(
             host: host, port: port, user: user, password: password, database: database,
@@ -314,7 +318,9 @@ nonisolated final class MySQLDriver: DatabaseDriver, SessionDatabaseReporting, C
             banner: serverVersion
         )
         let catalog = await catalogDefaults(table: table, database: schema, source: source)
-        return MySQLColumnListing.columns(fromShowFullColumns: raw.rows, catalogDefaults: catalog, source: source)
+        return MySQLColumnListing.columns(
+            fromShowFullColumns: raw.rows, catalogDefaults: catalog, source: source, encoding: connectionEncoding
+        )
     }
 
     // A catalog that refuses leaves the defaults SHOW FULL COLUMNS reported, as on the Mac.
@@ -824,8 +830,10 @@ private actor MySQLActor {
     private static let connectSeconds = 15
     // Bounds the sign-in and the setup statements after it; `completeConnect` gives the session its own.
     private static let signInSocketSeconds: UInt32 = 30
+    // Over TLS a closed or silent socket reads as CR_SSL_CONNECTION_ERROR.
     private static let connectionLossCodes: Set<UInt32> = [
-        UInt32(CR_SERVER_GONE_ERROR), UInt32(CR_SERVER_LOST), UInt32(CR_SERVER_LOST_EXTENDED)
+        UInt32(CR_SERVER_GONE_ERROR), UInt32(CR_SERVER_LOST), UInt32(CR_SERVER_LOST_EXTENDED),
+        UInt32(CR_SSL_CONNECTION_ERROR)
     ]
 
     private var encoding: MySQLConnectionEncoding = .utf8
@@ -1031,6 +1039,13 @@ private actor MySQLActor {
         showTextIsBinary && mysqlStatementListsServerMetadata(query)
     }
 
+    private func resultReader(of result: UnsafeMutablePointer<MYSQL_RES>, for query: String) -> MySQLResultReader {
+        MySQLResultReader(
+            fields: mysql_fetch_fields(result), count: Int(mysql_num_fields(result)), encoding: encoding,
+            binaryStringsAreText: binaryStringsAreText(in: query)
+        )
+    }
+
     // Closing the session ends a read-only transaction on the server.
     func close() {
         killer.detach()
@@ -1156,13 +1171,9 @@ private actor MySQLActor {
             )
         }
 
-        let fieldCount = Int(mysql_num_fields(result))
-        let described = MariaDBCharacterSet.describeColumns(
-            of: mysql_fetch_fields(result), count: fieldCount, encoding: encoding,
-            binaryStringsAreText: binaryStringsAreText(in: query)
-        )
-        let columns = described.names
-        let columnTypes = described.typeNames
+        let reader = resultReader(of: result, for: query)
+        let columns = reader.columns.names
+        let columnTypes = reader.columns.typeNames
 
         var rows: [[String?]] = []
         let maxRows = 100_000
@@ -1173,7 +1184,7 @@ private actor MySQLActor {
             }
 
             let lengths = mysql_fetch_lengths(result)
-            rows.append(described.row(encoding: encoding) { index in
+            rows.append(reader.row { index in
                 guard let value = row[index] else { return nil }
                 return UnsafeRawBufferPointer(start: value, count: Int(clamping: lengths?[index] ?? 0))
             }.map(legacyText))
@@ -1255,14 +1266,11 @@ private actor MySQLActor {
                 executionTime: Date().timeIntervalSince(start)
             )
         }
-        let described = MariaDBCharacterSet.describeColumns(
-            of: mysql_fetch_fields(result), count: Int(mysql_num_fields(result)), encoding: encoding,
-            binaryStringsAreText: binaryStringsAreText(in: query)
-        )
+        let reader = resultReader(of: result, for: query)
         var rows: [[PluginCellValue]] = []
         while let row = mysql_fetch_row(result) {
             let lengths = mysql_fetch_lengths(result)
-            rows.append(described.row(encoding: encoding) { index in
+            rows.append(reader.row { index in
                 guard let value = row[index] else { return nil }
                 return UnsafeRawBufferPointer(start: value, count: Int(clamping: lengths?[index] ?? 0))
             })
@@ -1270,7 +1278,7 @@ private actor MySQLActor {
         mysql_free_result(result)
         try consumeTrailingResults(of: mysql)
         return PluginQueryResult(
-            columns: described.names, columnTypeNames: described.typeNames, rows: rows, rowsAffected: 0,
+            columns: reader.columns.names, columnTypeNames: reader.columns.typeNames, rows: rows, rowsAffected: 0,
             executionTime: Date().timeIntervalSince(start)
         )
     }
@@ -1282,7 +1290,7 @@ private actor MySQLActor {
 
     // Nil once the result has no rows left.
     func fetchExportRows(_ stream: MySQLStreamID, limit: Int) throws -> [[PluginCellValue]]? {
-        guard let mysql, stream.generation == streamGeneration, let result = streamingResult else {
+        guard let mysql, stream.generation == streamGeneration, let result = streamingResult, let reader = streamingReader else {
             throw CancellationError()
         }
         var rows: [[PluginCellValue]] = []
@@ -1293,7 +1301,7 @@ private actor MySQLActor {
                 return rows.isEmpty ? nil : rows
             }
             let lengths = mysql_fetch_lengths(result)
-            rows.append(streamingDecoding.row(encoding: encoding) { index in
+            rows.append(reader.row { index in
                 guard let value = row[index] else { return nil }
                 return UnsafeRawBufferPointer(start: value, count: Int(clamping: lengths?[index] ?? 0))
             })
@@ -1309,7 +1317,7 @@ private actor MySQLActor {
     private var streamingResult: UnsafeMutablePointer<MYSQL_RES>?
     private var streamGeneration: UInt64 = 0
     private var streamingColumns: [ColumnInfo] = []
-    private var streamingDecoding = MySQLResultColumns()
+    private var streamingReader: MySQLResultReader?
     private var streamingStatement: SentStatement?
     // Set from START TRANSACTION READ ONLY until the ROLLBACK after the statement's last result.
     private var holdsReadOnlyTransaction = false
@@ -1363,15 +1371,12 @@ private actor MySQLActor {
         streamingResult = result
         streamingStatement = sent
 
-        let described = MariaDBCharacterSet.describeColumns(
-            of: mysql_fetch_fields(result), count: Int(mysql_num_fields(result)), encoding: encoding,
-            binaryStringsAreText: binaryStringsAreText(in: query)
-        )
-        streamingDecoding = described
-        let columns = described.names.enumerated().map { index, name in
+        let reader = resultReader(of: result, for: query)
+        streamingReader = reader
+        let columns = reader.columns.names.enumerated().map { index, name in
             ColumnInfo(
                 name: name,
-                typeName: described.typeNames[index],
+                typeName: reader.columns.typeNames[index],
                 isPrimaryKey: false,
                 isNullable: true,
                 defaultValue: nil,
@@ -1387,7 +1392,7 @@ private actor MySQLActor {
     /// A stream that a newer `beginStream` or a close has ended stops short, so it reports as cut off rather
     /// than complete.
     func fetchNextRow(_ stream: MySQLStreamID, options: StreamOptions, columns: [ColumnInfo]) throws -> [Cell]? {
-        guard let mysql, stream.generation == streamGeneration, let result = streamingResult else {
+        guard let mysql, stream.generation == streamGeneration, let result = streamingResult, let reader = streamingReader else {
             throw CancellationError()
         }
         let errorBefore = mysql_errno(mysql)
@@ -1397,13 +1402,20 @@ private actor MySQLActor {
         }
 
         let lengths = mysql_fetch_lengths(result)
-        let values = streamingDecoding.row(encoding: encoding) { index in
+        let values = reader.row { index in
             guard let value = row[index] else { return nil }
             return UnsafeRawBufferPointer(start: value, count: Int(clamping: lengths?[index] ?? 0))
         }
 
+        let key = LazyCellKey(options.lazyContext, columnNames: columns.map(\.name))
+        // A BIT arrives as its raw bytes, so BIT 53 is the text "5", which names another row. The decoded value names it.
+        let primaryKey = key?.primaryKey { index in
+            if case .text(let text) = values[index] { return text }
+            return row[index].map { mysqlSessionText(cString: $0, encoding: encoding) }
+        }
+
         return zip(values, columns).map { value, column in
-            let ref = makeCellRef(column: column.name, row: row, options: options, columns: columns)
+            let ref = key?.ref(column: column.name, primaryKey: primaryKey)
             switch value {
             case .null:
                 return .null
@@ -1520,7 +1532,7 @@ private actor MySQLActor {
         streamingResult = nil
         streamingStatement = nil
         streamingColumns = []
-        streamingDecoding = MySQLResultColumns()
+        streamingReader = nil
     }
 
     // MARK: - Stopping a statement
@@ -1589,19 +1601,6 @@ private actor MySQLActor {
         let code = mysql_errno(mysql)
         guard code != 0, code != errorBefore else { return nil }
         return queryFailure(of: mysql)
-    }
-
-    private func makeCellRef(column: String, row: MYSQL_ROW, options: StreamOptions, columns: [ColumnInfo]) -> CellRef? {
-        guard let lazyContext = options.lazyContext, !lazyContext.primaryKeyColumns.isEmpty else { return nil }
-
-        var pkComponents: [PrimaryKeyComponent] = []
-        for pkColumn in lazyContext.primaryKeyColumns {
-            guard let columnIndex = columns.firstIndex(where: { $0.name == pkColumn }) else { return nil }
-            guard let cValue = row[columnIndex] else { return nil }
-            let value = mysqlSessionText(cString: cValue, encoding: encoding)
-            pkComponents.append(PrimaryKeyComponent(column: pkColumn, value: value))
-        }
-        return CellRef(table: lazyContext.table, column: column, primaryKey: pkComponents)
     }
 }
 

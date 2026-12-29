@@ -4,7 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::null;
 use std::slice;
 
-use crate::results::Cursor;
+use crate::results::{Cursor, GridDateFormat};
 use crate::syntax;
 
 /// One window of a result set, valid until the cursor's next fetch or
@@ -110,6 +110,25 @@ pub unsafe extern "C" fn tablepro_cursor_fetch_lines(
     fetched.unwrap_or(null())
 }
 
+/// Lays out the dates, timestamps and clocks of every later window from
+/// `cursor` as `format` says, a `GridDateFormat` number: 0 ISO, 1 ISO
+/// date, 2 US long, 3 US short, 4 EU long, 5 EU short; any other is ISO.
+/// A cell's kind and `raw` stay as they were. A cursor starts at ISO.
+///
+/// # Safety
+///
+/// `cursor` is null or a cursor `ResultSet::open_cursor` returned and no
+/// one freed, used by one thread at a time.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tablepro_cursor_set_date_format(cursor: *mut TpCursor, format: u32) {
+    // SAFETY: the caller passes null or a live cursor no other thread uses.
+    if let Some(cursor) = unsafe { cursor.as_mut() } {
+        cursor
+            .cursor
+            .set_date_format(GridDateFormat::from_number(format).into());
+    }
+}
+
 /// # Safety
 ///
 /// `cursor` is null or a cursor `ResultSet::open_cursor` returned, freed
@@ -141,8 +160,8 @@ pub struct TpSyntaxToken {
 /// token covers at least one unit.
 ///
 /// `grammar` is 0 PostgreSQL, 1 MySQL, 2 SQLite, 3 SQL Server,
-/// 4 ClickHouse, 5 DuckDB, 6 CQL, 7 Redis, 8 MongoDB; the last two have no
-/// tokens. `backslash_escapes` is 0 off, 1 on, anything else the
+/// 4 ClickHouse, 5 DuckDB, 6 CQL, 7 Oracle, 8 Redis, 9 MongoDB; the last
+/// two have no tokens. `backslash_escapes` is 0 off, 1 on, anything else the
 /// grammar's default. Null pointers, an unknown grammar or a panic
 /// write nothing and return 0.
 ///
@@ -234,5 +253,50 @@ pub unsafe extern "C" fn tablepro_script_statements(
     match counted {
         Ok(Some(counted)) => u32::try_from(counted).unwrap_or(0),
         Ok(None) | Err(_) => 0,
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use std::mem::{align_of, offset_of, size_of};
+
+    use super::{
+        TpCursor, TpWindow, tablepro_cursor_fetch, tablepro_cursor_fetch_lines, tablepro_cursor_free,
+        tablepro_cursor_set_date_format,
+    };
+
+    // Pins the four cursor signatures the hand-written header declares. A changed argument or return type stops this
+    // compiling, which is the cue to update apple/Packages/TableProFFI/CHeaders/window_abi.h in step.
+    #[test]
+    fn the_cursor_functions_keep_the_signatures_the_hand_written_header_declares() {
+        let fetch: unsafe extern "C" fn(*mut TpCursor, u64, u32, u32, u32, u32) -> *const TpWindow =
+            tablepro_cursor_fetch;
+        let lines: unsafe extern "C" fn(*mut TpCursor, u64, u32, u32, u32, u32) -> *const TpWindow =
+            tablepro_cursor_fetch_lines;
+        let dates: unsafe extern "C" fn(*mut TpCursor, u32) = tablepro_cursor_set_date_format;
+        let free: unsafe extern "C" fn(*mut TpCursor) = tablepro_cursor_free;
+        let _ = (fetch, lines, dates, free);
+    }
+
+    // Pins the C layout that apple/Packages/TableProFFI/CHeaders/window_abi.h declares by hand. A field reordered,
+    // resized or added here without that header changing would let the Swift reader read a window wrong. Windows reads
+    // the same ABI through csbindgen, which regenerates from this struct. The Apple and Windows targets are 64-bit.
+    #[test]
+    fn tp_window_keeps_the_c_layout_the_hand_written_header_declares() {
+        assert_eq!(offset_of!(TpWindow, first_row), 0);
+        assert_eq!(offset_of!(TpWindow, total_rows), 8);
+        assert_eq!(offset_of!(TpWindow, row_count), 16);
+        assert_eq!(offset_of!(TpWindow, first_column), 20);
+        assert_eq!(offset_of!(TpWindow, column_count), 24);
+        assert_eq!(offset_of!(TpWindow, finished), 28);
+        assert_eq!(offset_of!(TpWindow, column_kinds), 32);
+        assert_eq!(offset_of!(TpWindow, cell_kinds), 40);
+        assert_eq!(offset_of!(TpWindow, nulls), 48);
+        assert_eq!(offset_of!(TpWindow, truncated), 56);
+        assert_eq!(offset_of!(TpWindow, raw), 64);
+        assert_eq!(offset_of!(TpWindow, offsets), 72);
+        assert_eq!(offset_of!(TpWindow, text), 80);
+        assert_eq!(size_of::<TpWindow>(), 88);
+        assert_eq!(align_of::<TpWindow>(), 8);
     }
 }

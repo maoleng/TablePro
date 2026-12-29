@@ -14,7 +14,6 @@ struct QueryLiveActivityWidget: Widget {
                         .font(.title3)
                         .foregroundStyle(.tint)
                         .frame(width: 32, height: 32)
-                        .background(.tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 7))
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     elapsedText(context.state, isStale: context.isStale)
@@ -60,7 +59,6 @@ struct QueryLiveActivityWidget: Widget {
                 .font(.title2)
                 .foregroundStyle(.tint)
                 .frame(width: 36, height: 36)
-                .background(.tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(context.attributes.connectionName)
@@ -172,15 +170,15 @@ struct QueryLiveActivityWidget: Widget {
         if count == 1 {
             return String(localized: "1 row")
         }
-        return String(format: String(localized: "%lld rows"), Int64(count))
+        return String.localizedStringWithFormat(String(localized: "%lld rows"), Int64(count))
     }
 
     private func formatElapsed(_ seconds: TimeInterval) -> String {
         if seconds < 60 {
-            return String(format: "%.1fs", seconds)
+            return Duration.seconds(seconds)
+                .formatted(.units(allowed: [.seconds], width: .narrow, fractionalPart: .show(length: 1)))
         }
-        let minutes = Int(seconds) / 60
-        let secs = Int(seconds) % 60
-        return String(format: "%d:%02d", minutes, secs)
+        // Whole seconds, as the running clock beside it counts them.
+        return Duration.seconds(Int(seconds)).formatted(.time(pattern: .minuteSecond))
     }
 }

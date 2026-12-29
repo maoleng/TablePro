@@ -32,11 +32,22 @@
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
   </PropertyGroup>
 
+  <!-- PostHog's public project key, which only the release workflow passes; without it the app sends no usage data. -->
+  <ItemGroup Condition="'$(PostHogProjectKey)' != ''">
+    <AssemblyMetadata Include="PostHogProjectKey" Value="$(PostHogProjectKey)" />
+  </ItemGroup>
+
   <ItemGroup>
     <Manifest Include="$(ApplicationManifest)" />
     <Content Include="Assets\**" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="$(RepositoryRoot)apple/TablePro/Resources/SampleDatabases/Chinook.sqlite"
+    <Content Include="$(RepositoryRoot)core/resources/Chinook.sqlite"
              Link="Assets\Samples\Chinook.sqlite"
+             CopyToOutputDirectory="PreserveNewest" />
+    <!-- The terminal's libraries and pseudo console host ask for their notices to travel with every copy. -->
+    <Content Include="Licenses\*.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- Its license asks for the notice to travel with every copy. -->
+    <Content Include="$(RepositoryRoot)core/resources/Chinook.LICENSE"
+             Link="Assets\Samples\Chinook.LICENSE"
              CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
@@ -55,6 +66,7 @@
     <ProjectReference Include="../TablePro.DataGrid/TablePro.DataGrid.csproj" />
     <ProjectReference Include="../TablePro.Editor/TablePro.Editor.csproj" />
     <ProjectReference Include="../TablePro.Interop/TablePro.Interop.csproj" />
+    <ProjectReference Include="../TablePro.Terminal/TablePro.Terminal.csproj" />
   </ItemGroup>
 
 </Project>

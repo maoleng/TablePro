@@ -124,6 +124,21 @@ pub enum DriverError {
     #[error("{} is not a database file", .path.display())]
     NotADatabase { path: PathBuf },
 
+    /// The file is encrypted, or holds no database at all, which look the
+    /// same without the key. The app asks for the key and connects again.
+    #[error("{} is encrypted or damaged, and no key was given", .path.display())]
+    FileKeyRequired { path: PathBuf },
+
+    /// The key does not open the file, whichever settings it was written
+    /// with. The app asks for another one.
+    #[error("the key does not open {}", .path.display())]
+    FileKeyRefused { path: PathBuf },
+
+    /// A statement reached for a file outside the database, which the
+    /// connection keeps the engine from until the user allows it.
+    #[error("this connection reaches no file outside the database")]
+    FileAccessOff { path: Option<PathBuf> },
+
     /// The file system refused for a reason other than permission, such
     /// as a full disk or a read-only mount. The kind is kept rather than
     /// the error, so the variant stays comparable and cloneable.
@@ -178,6 +193,9 @@ impl DriverError {
             Self::FileAccessDenied { .. } => "driver.file_access_denied",
             Self::FileExists { .. } => "driver.file_exists",
             Self::NotADatabase { .. } => "driver.not_a_database",
+            Self::FileKeyRequired { .. } => "driver.file_key_required",
+            Self::FileKeyRefused { .. } => "driver.file_key_refused",
+            Self::FileAccessOff { .. } => "driver.file_access_off",
             Self::FileIo { .. } => "driver.file_io",
             Self::Busy(..) => "driver.busy",
             Self::EditorSessionBusy => "driver.editor_session_busy",
@@ -224,6 +242,9 @@ impl DriverError {
             | Self::FileAccessDenied { .. }
             | Self::FileExists { .. }
             | Self::NotADatabase { .. }
+            | Self::FileKeyRequired { .. }
+            | Self::FileKeyRefused { .. }
+            | Self::FileAccessOff { .. }
             | Self::FileIo { .. } => ErrorCategory::File,
             Self::Busy(_) | Self::EditorSessionBusy => ErrorCategory::Busy,
             Self::Config(_) | Self::Unsupported { .. } | Self::DatabaseNotFound { .. } => ErrorCategory::Configuration,
@@ -289,6 +310,20 @@ mod tests {
         assert_eq!(there.category(), ErrorCategory::File);
         assert_eq!(there.code(), "driver.file_exists");
         assert!(there.to_string().contains("/data/app.sqlite3"), "{there}");
+    }
+
+    #[test]
+    fn a_file_the_connection_keeps_out_is_a_file_problem_with_its_own_code() {
+        let kept_out = DriverError::FileAccessOff {
+            path: Some(PathBuf::from("/home/me/data.csv")),
+        };
+
+        assert_eq!(kept_out.category(), ErrorCategory::File);
+        assert_eq!(kept_out.code(), "driver.file_access_off");
+        assert_eq!(
+            DriverError::FileAccessOff { path: None }.code(),
+            "driver.file_access_off"
+        );
     }
 
     #[test]

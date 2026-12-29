@@ -35,18 +35,13 @@ final class DataFileWindowController: NSWindowController, NSWindowDelegate, NSTo
     private let windowBackdrop: ThemeWindowBackdrop
 
     init(document: DataFileDocument) {
-        let window = ContentWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1_100, height: 680),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
+        let window = SecondaryWindowShell.makeWindow(
+            identifier: WindowIdentifier.dataFile,
+            size: NSSize(width: 1_100, height: 680),
+            minSize: NSSize(width: 560, height: 360)
         )
-        window.minSize = NSSize(width: 560, height: 360)
         window.tabbingIdentifier = Self.tabbingIdentifier
-        window.titleVisibility = .visible
-        window.isReleasedWhenClosed = false
         window.isRestorable = false
-        window.identifier = NSUserInterfaceItemIdentifier(WindowIdentifier.dataFile)
 
         splitController = DataFileSplitViewController(document: document)
         dataFileDocument = document
@@ -74,9 +69,9 @@ final class DataFileWindowController: NSWindowController, NSWindowDelegate, NSTo
         toolbar.allowsUserCustomization = false
         toolbar.autosavesConfiguration = false
         window.toolbar = toolbar
-        window.toolbarStyle = .unified
 
-        document.controller.$searchText
+        document.controller.$filterState
+            .map(\.quickSearchText)
             .removeDuplicates()
             .sink { [weak self] text in
                 guard let field = self?.searchItem?.searchField, field.stringValue != text else { return }
@@ -98,6 +93,10 @@ final class DataFileWindowController: NSWindowController, NSWindowDelegate, NSTo
         (contentViewController as? DataFileSplitViewController)?.dismissTransientUI()
     }
 
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        (window as? ContentWindow)?.fullScreenEntryDidFail()
+    }
+
     func focusSearchField() {
         searchItem?.beginSearchInteraction()
     }
@@ -113,7 +112,7 @@ final class DataFileWindowController: NSWindowController, NSWindowDelegate, NSTo
                             action: #selector(DataFileSplitViewController.addRow(_:)))
         case .dataFileDeleteRows:
             return makeItem(itemIdentifier, label: String(localized: "Delete"), symbol: "minus",
-                            action: #selector(DataFileSplitViewController.dataFileDeleteSelectedRows(_:)))
+                            action: #selector(DataFileSplitViewController.deleteSelectedRows(_:)))
         case .dataFileFilters:
             return makeItem(itemIdentifier, label: String(localized: "Filters"), symbol: ToolbarSymbols.filter(),
                             action: #selector(DataFileSplitViewController.toggleFilterBar(_:)))
@@ -160,9 +159,8 @@ final class DataFileWindowController: NSWindowController, NSWindowDelegate, NSTo
     }
 
     @objc private func searchFieldChanged(_ sender: NSSearchField) {
-        guard let controller = dataFileDocument?.controller else { return }
-        controller.searchText = sender.stringValue
-        controller.scheduleQuery()
+        guard let controller = dataFileDocument?.controller, controller.searchText != sender.stringValue else { return }
+        controller.setQuickSearch(sender.stringValue)
     }
 
     private func makeColumnsItem(_ identifier: NSToolbarItem.Identifier) -> NSToolbarItem {

@@ -9,12 +9,14 @@ use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use tablepro_account::AccountStatus;
+use tablepro_account::support::Referrer;
 use tablepro_core::column::{ColumnType, ResultColumn};
-use tablepro_core::{EditorSession, ResultEvent, Truncation, Value};
+use tablepro_core::{EditorSession, ResultBatch, ResultEvent, Truncation, Value};
 use tablepro_test_support::{FakeEditorSession, FakeReply, FakeRun, Replies};
 
 use super::{served_table, shell_of};
-use crate::test_support::{descendants, wait_until};
+use crate::test_support::{descendants, drain_main_context, licensed_sign_in, wait_until};
 use crate::ui::SessionWindowInput;
 use crate::ui::session_window::tests::{Script, TestWindow, WAIT, editors};
 use crate::ui::workspace::{WorkspaceShell, WorkspaceTab};
@@ -92,6 +94,31 @@ fn each_pane_owns_its_header_bar() {
         }),
         "the main menu is not in the sidebar's header bar"
     );
+}
+
+/// The two did the same thing by the look of them: one reads the
+/// selected tab again, the other the table list.
+#[gtk4::test]
+fn each_refresh_sits_with_what_it_reads_again() {
+    let test = TestWindow::connected("TwoRefreshes");
+    let shell = shell_of(&test.workspace());
+    let imp = shell.imp();
+
+    assert!(imp.refresh_tables_button.is_ancestor(&imp.sidebar_bar.get()));
+    assert!(
+        crate::test_support::find_by_action_name(&imp.sidebar_header.get(), "win.refresh-tables").is_none(),
+        "a second Refresh in the sidebar's header"
+    );
+}
+
+#[gtk4::test]
+fn the_header_leaves_save_to_the_tab() {
+    let test = TestWindow::connected("HeaderWithoutSave");
+    let shell = shell_of(&test.workspace());
+    let header = shell.imp().content_header.get();
+
+    assert!(crate::test_support::find_by_action_name(&header, "win.refresh-page").is_some());
+    assert!(crate::test_support::find_by_action_name(&header, "win.save-changes").is_none());
 }
 
 #[gtk4::test]
@@ -274,22 +301,6 @@ fn wide_window_shows_tab_bar() {
     assert!(!imp.split_view.is_collapsed());
 }
 
-#[gtk4::test]
-fn save_changes_leaves_the_narrow_header() {
-    for (name, width, height, shown) in [("NarrowSave", 360, 294, false), ("WideSave", 1200, 760, true)] {
-        let test = sized(name, width, height);
-        let workspace = test.workspace();
-        let shell = shell_of(&workspace);
-        let imp = shell.imp();
-        let narrow = (!shown).then(|| imp.narrow_breakpoint.get());
-        wait_until(Duration::from_secs(2), || {
-            imp.breakpoint_bin.width() > 0 && imp.breakpoint_bin.current_breakpoint() == narrow
-        })
-        .expect("the breakpoint for the width");
-        assert_eq!(imp.save_changes_button.is_visible(), shown, "{name}");
-    }
-}
-
 fn fits_the_floor(root: &gtk::Widget) {
     let (min_width, ..) = root.measure(gtk::Orientation::Horizontal, -1);
     let (min_height, ..) = root.measure(gtk::Orientation::Vertical, 360);
@@ -464,15 +475,43 @@ fn primary_menu_has_no_quit() {
         "app.manage-shared-links",
         "app.preferences",
         "app.shortcuts",
+        "app.help",
+        "app.support",
         "app.about",
     ] {
         assert!(actions.iter().any(|action| action == expected), "{expected} is missing");
     }
+    assert_eq!(
+        &actions[actions.len().saturating_sub(4)..],
+        ["app.preferences", "app.shortcuts", "app.help", "app.about"],
+        "the main menu does not end with Preferences, Keyboard Shortcuts, Help and About TablePro"
+    );
     assert!(!actions.iter().any(|action| action == "app.quit"), "the menu has Quit");
     assert!(
         test.app.menu_by_id("tab_overview_menu").is_some(),
         "the overview's menu is missing"
     );
+}
+
+// app.support takes the referrer code, so the item without one would open nothing.
+#[gtk4::test]
+fn the_main_menu_opens_support_tablepro_with_its_own_referrer() {
+    let test = TestWindow::picker("PrimaryMenuSupport");
+    let menu = test.app.menu_by_id("primary_menu").expect("the primary menu");
+
+    let target = (0..menu.n_items())
+        .filter_map(|section| menu.item_link(section, "section"))
+        .find_map(|items| {
+            (0..items.n_items()).find_map(|item| {
+                let action = items.item_attribute_value(item, "action", None)?.get::<String>()?;
+                if action != "app.support" {
+                    return None;
+                }
+                items.item_attribute_value(item, "target", None)?.get::<String>()
+            })
+        });
+
+    assert_eq!(target, Some(Referrer::Support.code()));
 }
 
 #[gtk4::test]
@@ -485,7 +524,12 @@ fn application_and_session_commands_have_separate_native_menus() {
     let primary = test.app.menu_by_id("primary_menu").expect("the primary menu");
     let mut app_actions = Vec::new();
     collect_actions(primary.upcast_ref(), &mut app_actions);
-    assert_eq!(app_actions.len(), 11);
+    // The Project submenu's New Project…, and the radio item of All Connections above it, are two of them.
+    assert_eq!(app_actions.len(), 17);
+    assert!(
+        app_actions.iter().any(|action| action == "win.setup-guide"),
+        "the menu has the Setup Guide"
+    );
     let button = session_menu_button(&test);
     assert!(!button.is_primary(), "F10 belongs to Main Menu");
     crate::test_support::assert_labelled(&button).expect("the menu's accessible name");
@@ -496,7 +540,9 @@ fn application_and_session_commands_have_separate_native_menus() {
         "win.show-history",
         "win.show-saved-queries",
         "win.export-database",
+        "win.backup-database",
         "win.import-sql-file",
+        "win.server-processes",
         "win.disconnect",
     ] {
         assert!(
@@ -544,11 +590,11 @@ fn the_session_menu_changes_safe_mode_through_its_radio_item() {
     button.popup();
     let menu = button.popover().expect("the session menu");
     click_menu_item(&menu, "Safe Mode");
-    click_menu_item(&menu, "Confirm Writes");
+    click_menu_item(&menu, "Ask First");
     wait_until(WAIT, || {
         test.window
             .front_session()
-            .is_some_and(|(_, session)| session.safe_mode() == tablepro_core::SafeModeLevel::ConfirmWrites)
+            .is_some_and(|(_, session)| session.safe_mode() == tablepro_core::SafeModeLevel::Alert)
     })
     .expect("the selected level to reach the session");
     assert_eq!(
@@ -597,7 +643,7 @@ fn two_rows() -> Arc<dyn EditorSession> {
     let mut runs = Replies::default();
     runs.always(FakeRun::completed(vec![
         ResultEvent::ResultSetStarted { columns },
-        ResultEvent::Rows(vec![vec![Value::Int(1)], vec![Value::Int(2)]]),
+        ResultEvent::Rows(ResultBatch::from_rows(vec![vec![Value::Int(1)], vec![Value::Int(2)]])),
         ResultEvent::ResultSetFinished {
             retained: 2,
             total_rows: Some(2),
@@ -859,7 +905,8 @@ fn the_sidebar_add_menu_makes_objects_in_the_session_in_front() {
     let shell = shell_of(&test.workspace());
     let imp = shell.imp();
     let (bar, button) = (imp.sidebar_bar.get(), imp.sidebar_add_button.get());
-    wait_until(WAIT, || bar.is_revealed()).expect("the bar under the tree");
+    wait_until(WAIT, || button.is_visible()).expect("the Add button under the tree");
+    assert!(bar.is_revealed());
     crate::test_support::assert_labelled(&button).expect("the Add button is named");
     let target = crate::ui::session_target::to_variant(&test.key());
     let offered = button
@@ -876,12 +923,62 @@ fn the_sidebar_add_menu_makes_objects_in_the_session_in_front() {
     );
 
     imp.scope_toggle.set_active_name(Some("favorites"));
-    assert!(!bar.is_revealed(), "the bar makes tables under Favorites");
+    assert!(!bar.is_revealed(), "the bar makes tables under Saved Queries");
     imp.scope_toggle.set_active_name(Some("tables"));
     assert!(bar.is_revealed());
 
     WidgetExt::activate_action(&button, "win.new-table-in", Some(&target)).expect("the window's action");
     wait_until(WAIT, || shell.tab_view().n_pages() == 1).expect("a new table's tab");
+}
+
+#[gtk4::test]
+fn the_sidebar_header_shows_a_heart_beside_the_main_menu_only_to_someone_who_has_not_paid() {
+    let test = TestWindow::connected("SidebarSupportHeart");
+    let shell = shell_of(&test.workspace());
+    let heart = shell.imp().support_button.get();
+    let account = test.drive_account();
+
+    // A license the restore brings shows no heart at all.
+    account.status.send_replace(licensed_sign_in());
+    drain_main_context();
+    let before_restore = heart.get_visible();
+    account.restoring.send_replace(true);
+    drain_main_context();
+    let paid = heart.get_visible();
+    account.status.send_replace(AccountStatus::SignedOut);
+    wait_until(WAIT, || heart.get_visible()).expect("the heart for someone who has not paid");
+    account.status.send_replace(licensed_sign_in());
+    wait_until(WAIT, || !heart.get_visible()).expect("the heart gone once they paid");
+
+    assert!(!before_restore, "the heart showed before the account restored");
+    assert!(!paid, "the heart showed to someone who paid");
+    assert_eq!(heart.action_name().as_deref(), Some("app.support"));
+    assert_eq!(
+        heart.action_target_value().and_then(|target| target.get::<String>()),
+        Some(Referrer::Sidebar.code())
+    );
+    assert!(
+        heart.is_ancestor(&shell.imp().sidebar_header.get()),
+        "the heart is not in the sidebar's header bar"
+    );
+    assert!(
+        heart
+            .next_sibling()
+            .and_downcast::<gtk::MenuButton>()
+            .is_some_and(|menu| menu.is_primary()),
+        "the heart is not just left of the main menu"
+    );
+    assert_eq!(heart.icon_name().as_deref(), Some(crate::ui::icons::SUPPORT));
+    assert_eq!(heart.tooltip_text().as_deref(), Some("Support TablePro"));
+    crate::test_support::assert_labelled(&heart).expect("the heart is named");
+    assert!(
+        heart.has_css_class("tp-support-heart"),
+        "the heart has no colour of its own"
+    );
+    assert!(
+        include_str!("../../../../../../data/resources/style.css").contains(".tp-support-heart {"),
+        "tp-support-heart has no rule in style.css"
+    );
 }
 
 #[gtk4::test]
@@ -896,7 +993,8 @@ fn a_read_only_connection_has_no_add_menu() {
 
     assert_eq!(test.workspace().creation_menu().map(|menu| menu.n_items()), Some(0));
     assert!(!imp.sidebar_add_button.is_visible());
-    assert!(!imp.sidebar_bar.is_revealed());
+    assert!(imp.sidebar_bar.is_revealed(), "the bar went with its Refresh");
+    assert!(imp.refresh_tables_button.is_visible());
 }
 
 #[gtk4::test]
@@ -921,7 +1019,7 @@ fn the_schemas_button_chooses_what_the_sidebar_lists_and_keeps_it() {
         .catalog()
         .commit(vec![schema("public"), schema("sales")], Vec::new());
     wait_until(WAIT, || button.is_visible()).expect("the Schemas button");
-    assert_eq!(button.label().as_deref(), Some("Schemas"));
+    assert_eq!(button.label().as_deref(), Some("Sc_hemas"));
     assert!(bar.is_revealed());
     assert!(!banner.is_revealed());
 

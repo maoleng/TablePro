@@ -1,11 +1,11 @@
 # 0005: Shipping the app: a self-contained, Native AOT MSIX bundle, signed with Artifact Signing, on winget
 
-- **Status**: Accepted; the package version, the beta channel and updates amended by [0020](0020-app-installer-updates.md)
+- **Status**: Accepted; the package version, the beta channel and updates amended by [0020](0020-app-installer-updates.md); the Microsoft Store channel amended 2026-12-17, and its updates by [0061](0061-the-store-updates-a-store-install.md)
 - **Date**: 2026-11-04
 
 ## Context
 
-The app built as an unpackaged Debug build for its UI tests and nothing else: no release build, no signing, no installer. The maintainer fixed the shape on 2026-11-03: MSIX, winget, signing with Azure Artifact Signing, Windows 10 1809 and later and Windows 11 on x64 and Arm64, and the unpackaged development build kept as it is. TablePro ships from GitHub Releases and winget, not the Microsoft Store.
+The app built as an unpackaged Debug build for its UI tests and nothing else: no release build, no signing, no installer. The maintainer fixed the shape on 2026-11-03: MSIX, winget, signing with Azure Artifact Signing, Windows 10 1809 and later and Windows 11 on x64 and Arm64, and the unpackaged development build kept as it is. TablePro ships from the Microsoft Store, GitHub Releases and winget.
 
 Two facts in the tree stood against a release: no project set `PublishAot`, though [0001](0001-toolchain-baseline.md) chose Native AOT, and the core linked the dynamic C runtime. And every WinUI project referenced the `Microsoft.WindowsAppSDK` metapackage, though 0001 chose the WinUI package alone.
 
@@ -27,6 +27,7 @@ A release is one MSIX per architecture, built with Native AOT in the Release con
 ## Consequences
 
 - CA1416 checks calls against 10.0.17763.0 in every project; the package check fails a TargetDeviceFamily above 17763, a framework dependency, or a binary that imports the VC++ redistributable. The install jobs target Windows Server 2022, build 20348, the oldest Windows a hosted runner has (`windows-2019` was retired), and Windows 11 Arm64. Nothing ran on build 17763 itself.
+- The package carries the terminal's pseudo console host, `conpty.dll` and `<arch>\OpenConsole.exe` from `Microsoft.Windows.Console.ConPTY`, and libghostty-vt linked into `tablepro_ffi.dll` with the same hybrid CRT; neither needs the VC++ redistributable (`0048-terminal-tabs.md`).
 - `windows.yml` runs the UI tests against the Native AOT publish, over the debug core the test step built (`CargoProfile=dev`). A trim or AOT warning fails the publish, and `TrimmerSingleWarn` is off so each names its own call site.
 - `WinRTProjections.cs` names the concrete engine and tag lists that cross constructor parameters typed as interfaces. CsWinRT 2.2 cannot infer those conversions. It also retains `GridLength` for the Toolkit splitter's unboxing path ([Toolkit issue 612](https://github.com/CommunityToolkit/Windows/issues/612)). Collections passed to WinRT use explicit list construction instead of collection expressions ([CsWinRT issue 1998](https://github.com/microsoft/CsWinRT/issues/1998)).
 - When Native AOT trimmed an object's own class, CsWinRT 2.2 wraps it as the nearest base class it kept (`TypeNameSupport.FindRcwTypeByNameCached`). No code constructed an `OverlappedPresenter`, so `AppWindow.Presenter` came back as `AppWindowPresenter` and every cast to `OverlappedPresenter` failed: a window closed maximized came back normal, no window kept its minimum size and the connection form could be minimized. Each window creates its `OverlappedPresenter` and sets it with `AppWindow.SetPresenter`.
@@ -34,7 +35,7 @@ A release is one MSIX per architecture, built with Native AOT in the Release con
 - A Windows App SDK servicing fix reaches users only through our next release.
 - A Windows App SDK component the app starts to use is a package reference of its own: the metapackage no longer brings it.
 - `WINDOWS_PUBLISHER` fixes the package family name. Changing it later makes Windows install the next version beside the old one.
-- The Store would need its own reserved identity, a second package family.
+- The Store has its own reserved identity and a second package family (amendment, 2026-12-17).
 - MSIX orders versions by four numbers, so the Windows app has no beta channel.
 - The release build restores no Cargo cache, so a tag builds the core's release profile, fat LTO, from cold.
 
@@ -57,3 +58,13 @@ A release is one MSIX per architecture, built with Native AOT in the Release con
 - **`ExcludeAssets` on each unused component.** Seven references, one per package the metapackage and ML declare, each hiding what one of them brings, against one prune that removes them from the graph.
 - **Keeping the metapackage until Toolkit 8.3 is stable.** About 60 MB of each package per architecture, uncompressed, for code the app never activates.
 - **The newest winget schema.** winget-pkgs asks for 1.12, and its older clients read 1.12.
+
+## Amendment: Microsoft Store channel (2026-12-17)
+
+The app ships on the Microsoft Store alongside the existing GitHub Releases and winget channels. The Store re-signs the package with its own certificate, so it ships without buying a code-signing certificate. Azure Artifact Signing is closed to developers in Vietnam, and an external certificate (SSL.com IV + eSigner) can follow for the GitHub Releases and winget channels once it is set up.
+
+The Store assigns its own identity: `WINDOWS_STORE_NAME` and `WINDOWS_STORE_PUBLISHER` in the repository's variables, from Partner Center's product identity page. The Store's package family name differs from the direct-distribution one, so Windows treats them as separate apps. A user who switches channels reinstalls.
+
+`release-windows.yml`'s `store` dispatch input builds with the Store identity, skips signing, and skips the GitHub release, channel files and winget submission. The bundle artifact is uploaded to Partner Center: the first submission is manual, and later ones use the Store submission API from CI.
+
+The app lists as free on the Store. Licenses are sold through the TablePro website, outside the Store commerce system (policy 10.8.1).

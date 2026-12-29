@@ -113,6 +113,51 @@ struct CoordinatorColumnVisibilityTests {
         #expect(tab.columnLayout.hiddenColumns == ["name"])
     }
 
+    @Test("A table's exported rows name its generated columns and no identity, with or without a column read")
+    func exportedRowsNameGeneratedColumns() throws {
+        let (coordinator, tabManager) = makeCoordinator()
+        defer { coordinator.teardown() }
+        let tabId = addTableTab(to: tabManager, tableName: "orders")
+        let tab = try #require(tabManager.tabs.first { $0.id == tabId })
+        coordinator.tabSessionRegistry.setTableRows(
+            TableRows.from(
+                queryRows: [["1", "2"]],
+                columns: ["id", "g"],
+                columnTypes: [.integer(rawType: "INT"), .integer(rawType: "INT")],
+                columnIdentity: ["id": .always],
+                generatedColumns: ["id", "g"]
+            ),
+            for: tabId
+        )
+        #expect(coordinator.exportedRows(of: tab).generatedColumns == ["g"])
+
+        let id = ColumnInfo(name: "id", dataType: "INT", isNullable: false, isPrimaryKey: true, identityKind: .always)
+        coordinator.schemaColumns.store(
+            SchemaColumnStore.Entry(fetchedColumns: [id]),
+            for: coordinator.schemaColumnsKey("orders", scope: coordinator.scope(for: tab))
+        )
+        #expect(coordinator.exportedRows(of: tab).generatedColumns.isEmpty)
+
+        var query = tab
+        query.tabType = .query
+        #expect(coordinator.exportedRows(of: query).generatedColumns.isEmpty)
+    }
+
+    @Test("A page names every column of a table with an invisible key, and any other table keeps `*`")
+    func pageNamesInvisibleColumns() throws {
+        let (coordinator, tabManager) = makeCoordinator()
+        let tabId = addTableTab(to: tabManager, tableName: "orders")
+        let tab = try #require(tabManager.tabs.first { $0.id == tabId })
+        let total = ColumnInfo(name: "total", dataType: "INT", isNullable: true, isPrimaryKey: false)
+        let key = ColumnInfo(name: "my_row_id", dataType: "BIGINT", isNullable: false, isPrimaryKey: true, isInvisible: true)
+
+        let hidden = coordinator.tableQueryColumns(for: tab, builtOn: SchemaColumnStore.Entry(fetchedColumns: [key, total]))
+        #expect(hidden.selectColumns == ["my_row_id", "total"])
+        #expect(hidden.primaryKeys == ["my_row_id"])
+        let plain = coordinator.tableQueryColumns(for: tab, builtOn: SchemaColumnStore.Entry(fetchedColumns: [total]))
+        #expect(plain.selectColumns == nil)
+    }
+
     @Test("hideColumn inserts into the active tab's hidden set")
     func hideColumn() {
         let (coordinator, tabManager) = makeCoordinator()
@@ -446,5 +491,81 @@ struct CoordinatorColumnVisibilityTests {
         #expect(tab.content.query.contains("id"))
         #expect(tab.content.query.contains("name"))
         #expect(tab.content.query.contains("email") == false)
+    }
+
+    // A driver that names its columns, as Oracle before 12c and Teradata do, would keep a column out after Show All
+    // when the rebuild took the loaded rows, which lack it.
+    @Test("Showing every column again rebuilds the query on the table's columns, not the narrower rows on screen")
+    func showingEveryColumnRebuildsOnTheSchema() async {
+        let (coordinator, tabManager) = makeCoordinator()
+        defer { coordinator.teardown() }
+        coordinator.queryBuilder = TableQueryBuilder(
+            databaseType: .mysql, pluginDriver: ColumnNamingBrowseDriver(), pagination: .offset,
+            dialectQuote: SQLEscaping.quoteIdentifier
+        )
+        let tabId = addTableTab(to: tabManager, tableName: "users")
+        guard let tab = tabManager.tabs.first(where: { $0.id == tabId }) else {
+            Issue.record("Expected the table tab")
+            return
+        }
+        coordinator.schemaColumns.store(
+            SchemaColumnStore.Entry(columns: ["id", "name", "email"], primaryKeys: ["id"], columnTypes: [:]),
+            for: coordinator.schemaColumnsKey("users", scope: coordinator.scope(for: tab))
+        )
+        coordinator.tabSessionRegistry.setTableRows(
+            TableRows.from(
+                queryRows: [[.text("1"), .text("Ada")]],
+                columns: ["id", "name"],
+                columnTypes: [.text(rawType: "INT"), .text(rawType: "TEXT")]
+            ),
+            for: tabId
+        )
+
+        #expect(await coordinator.rebuildColumnScopedQuery(forTab: tabId))
+        #expect(tabManager.tabs.first { $0.id == tabId }?.content.query == "BROWSE id, name, email")
+    }
+
+    @Test("A store whose columns are sampled keeps the fields its rows hold that the sample missed")
+    func sampledColumnsKeepTheRowsFields() async {
+        let tabManager = QueryTabManager()
+        let coordinator = MainContentCoordinator(
+            connection: TestFixtures.makeConnection(type: .mongodb),
+            tabManager: tabManager,
+            toolbarState: ConnectionToolbarState()
+        )
+        defer { coordinator.teardown() }
+        coordinator.queryBuilder = TableQueryBuilder(
+            databaseType: .mongodb, pluginDriver: ColumnNamingBrowseDriver(), pagination: .offset,
+            dialectQuote: SQLEscaping.quoteIdentifier
+        )
+        let tabId = addTableTab(to: tabManager, tableName: "users")
+        guard let tab = tabManager.tabs.first(where: { $0.id == tabId }) else {
+            Issue.record("Expected the table tab")
+            return
+        }
+        coordinator.schemaColumns.store(
+            SchemaColumnStore.Entry(columns: ["_id", "name"], primaryKeys: ["_id"], columnTypes: [:]),
+            for: coordinator.schemaColumnsKey("users", scope: coordinator.scope(for: tab))
+        )
+        coordinator.tabSessionRegistry.setTableRows(
+            TableRows.from(
+                queryRows: [[.text("1"), .text("Ada"), .text("x")]],
+                columns: ["_id", "name", "sparseA"],
+                columnTypes: [.text(rawType: nil), .text(rawType: nil), .text(rawType: nil)]
+            ),
+            for: tabId
+        )
+
+        #expect(await coordinator.rebuildColumnScopedQuery(forTab: tabId))
+        #expect(tabManager.tabs.first { $0.id == tabId }?.content.query == "BROWSE _id, name, sparseA")
+    }
+}
+
+private final class ColumnNamingBrowseDriver: PluginDriverStub, @unchecked Sendable {
+    func buildBrowseQuery(
+        table: String, schema: String?, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String],
+        limit: Int, offset: Int
+    ) -> String? {
+        "BROWSE \(columns.joined(separator: ", "))"
     }
 }

@@ -3,12 +3,16 @@
 //  TablePro
 //
 
+import AppKit
 import SwiftUI
 import TableProTheme
 
-internal enum TextDiffLayout: Hashable {
+internal enum TextDiffLayout: String, Hashable {
     case split
     case unified
+
+    // Version History's diff follows View > Changes, one choice for every history tab.
+    static let preferenceKey = "versionHistoryDiffLayout"
 }
 
 internal struct TextDiffView: View {
@@ -16,7 +20,9 @@ internal struct TextDiffView: View {
     internal let beforeLabel: String
     internal let afterLabel: String
     internal let layout: TextDiffLayout
-    internal var textFont: Font = .system(.caption, design: .monospaced)
+    internal var textStyle: NSFont.TextStyle = .caption1
+    // Each line in the editor's colors, keyed by its text; a line missing here shows plain until it is colored.
+    internal var highlightedLines: [String: AttributedString] = [:]
 
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @ObservedObject private var themeEngine = ThemeEngine.shared
@@ -24,15 +30,16 @@ internal struct TextDiffView: View {
     private static let outline = RoundedRectangle(cornerRadius: 4)
 
     internal var body: some View {
+        let textFont = Font(themeEngine.editorFonts.font(for: textStyle))
         switch layout {
         case .split:
-            splitBody
+            splitBody(textFont: textFont)
         case .unified:
-            unifiedBody
+            unifiedBody(textFont: textFont)
         }
     }
 
-    private var splitBody: some View {
+    private func splitBody(textFont: Font) -> some View {
         LazyVStack(spacing: 0) {
             HStack(spacing: 0) {
                 columnHeader(beforeLabel)
@@ -40,8 +47,8 @@ internal struct TextDiffView: View {
             }
             ForEach(Array(pairs.enumerated()), id: \.offset) { _, pair in
                 HStack(spacing: 0) {
-                    diffCell(pair.before, kind: pair.kind, side: .before)
-                    diffCell(pair.after, kind: pair.kind, side: .after)
+                    diffCell(pair.before, kind: pair.kind, side: .before, textFont: textFont)
+                    diffCell(pair.after, kind: pair.kind, side: .after, textFont: textFont)
                 }
             }
         }
@@ -49,7 +56,7 @@ internal struct TextDiffView: View {
         .themeBackground(.editorBackground, native: Color.clear, in: Self.outline)
     }
 
-    private var unifiedBody: some View {
+    private func unifiedBody(textFont: Font) -> some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(DiffComputer.computeUnified(from: pairs)) { line in
                 HStack(spacing: 6) {
@@ -57,7 +64,7 @@ internal struct TextDiffView: View {
                         .font(.system(.caption2, design: .monospaced))
                         .frame(width: 12)
                         .accessibilityHidden(true)
-                    Text(verbatim: line.text)
+                    Text(highlightedLines[line.text] ?? AttributedString(line.text))
                         .font(textFont)
                         .textSelection(.enabled)
                     Spacer(minLength: 0)
@@ -83,13 +90,18 @@ internal struct TextDiffView: View {
             .padding(.vertical, 3)
     }
 
-    private func diffCell(_ text: String?, kind: DiffPair.Kind, side: SqlWalkthroughAnchor.Side) -> some View {
+    private func diffCell(
+        _ text: String?,
+        kind: DiffPair.Kind,
+        side: SqlWalkthroughAnchor.Side,
+        textFont: Font
+    ) -> some View {
         HStack(spacing: 4) {
             Text(verbatim: SplitDiffMarker.resolve(kind: kind, side: side)?.glyph ?? " ")
                 .font(.system(.caption2, design: .monospaced))
                 .frame(width: 10)
                 .accessibilityHidden(true)
-            Text(verbatim: text ?? "")
+            Text(text.flatMap { highlightedLines[$0] } ?? AttributedString(text ?? ""))
                 .font(textFont)
                 .textSelection(.enabled)
             Spacer(minLength: 0)

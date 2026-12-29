@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import TableProMSSQLCore
 import TableProPluginKit
 
 extension MSSQLPluginDriver {
@@ -13,6 +14,10 @@ extension MSSQLPluginDriver {
 
     func fetchRoutineDDL(_ routine: PluginRoutineInfo) async throws -> String {
         try await exportCatalog.fetchRoutineDDL(routine)
+    }
+
+    func fetchRoutineDDLForExport(_ routine: PluginRoutineInfo) async throws -> String {
+        try await exportCatalog.fetchRoutineDDLForExport(routine)
     }
 
     func generateDropRoutineSQL(name: String, signature: String?, schema: String?, isFunction: Bool) -> String? {
@@ -27,5 +32,34 @@ extension MSSQLPluginDriver {
 
     func fetchTriggerDDL(_ trigger: PluginTriggerInfo) async throws -> String {
         try await exportCatalog.fetchTriggerDDL(trigger)
+    }
+
+    func fetchTriggerDDLForExport(_ trigger: PluginTriggerInfo) async throws -> String {
+        try await exportCatalog.fetchTriggerDDLForExport(trigger)
+    }
+}
+
+extension MSSQLPluginDriver: PluginRoutineRunning {
+    func canRunRoutine(_ routine: PluginRoutineInfo) -> Bool {
+        !MSSQLRoutineSignature.namesAggregate(routine.argumentSignature)
+    }
+
+    func routineCallForm(for routine: PluginRoutineInfo) async throws -> PluginRoutineCallForm {
+        let call = try await exportCatalog.routineCall(for: routine)
+        return PluginRoutineCallForm(
+            parameters: call.parameters.map {
+                PluginRoutineParameter(
+                    name: $0.name,
+                    typeName: $0.typeName,
+                    // sys.parameters.has_default_value is set for CLR routines only.
+                    defaultValue: $0.isOutput ? .none : .unknown,
+                    startsNull: $0.isOutput
+                )
+            },
+            // The server lets no function change data.
+            isRepeatable: call.form != .procedure
+        ) { markers in
+            call.statement(markers: markers)
+        }
     }
 }

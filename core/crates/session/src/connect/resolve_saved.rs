@@ -3,10 +3,11 @@ use std::path::PathBuf;
 use secrecy::SecretString;
 use tablepro_core::credentials::CredentialInteraction;
 use tablepro_core::{
-    AuthMode, Credentials, DriverError, DriverRegistry, FileEndpoint, NetworkEndpoint, QueryTimeout, WorkspaceSettings,
+    AuthMode, ConfigError, Credentials, DriverError, DriverRegistry, FileEndpoint, NetworkOptions, QueryTimeout,
+    WorkspaceSettings,
 };
 use tablepro_ssh::{SshAuth, SshConfig, SshDestination};
-use tablepro_storage::{CredentialDemand, SavedConnection, SavedSshAuth, SavedSshConfig};
+use tablepro_storage::{CredentialDemand, SavedConnection, SavedSshAuth, SavedSshConfig, SshJumpAuth, SshJumpHost};
 
 use super::{ConnectError, ConnectRequest, ConnectionMetadata, CredentialSource, RefreshedRequest, RequestTarget};
 
@@ -31,14 +32,27 @@ fn saved_request(saved: &SavedConnection, drivers: &DriverRegistry) -> Result<Co
     let driver = drivers
         .get(&saved.driver_id)
         .ok_or_else(|| ConnectError::UnknownDriver(saved.driver_id.clone()))?;
+    // The file is on the SSH host, so opening the local path of the same name would open another database.
+    if saved.ssh.as_ref().is_some_and(SavedSshConfig::opens_remote_file) {
+        return Err(DriverError::from(ConfigError::RemoteFileOverSsh).into());
+    }
+    if saved.opens_elsewhere() {
+        return Err(DriverError::from(ConfigError::DuckDbNotAFile).into());
+    }
     let target = if driver.capabilities().is_file_based() {
-        let endpoint = FileEndpoint::open_existing(PathBuf::from(&saved.database)).map_err(DriverError::from)?;
+        let endpoint = FileEndpoint::open_existing(PathBuf::from(&saved.database))
+            .map_err(DriverError::from)?
+            .allowing_file_access(saved.allows_file_access());
         RequestTarget::File(endpoint)
     } else {
-        let endpoint = NetworkEndpoint::new(&saved.host, saved.port).map_err(DriverError::from)?;
+        let endpoint = driver
+            .capabilities()
+            .network_endpoint(&saved.host, saved.port)
+            .map_err(DriverError::from)?;
         let ssh = saved
             .ssh
             .as_ref()
+            .filter(|ssh| ssh.enabled)
             .map(ssh_config)
             .transpose()
             .map_err(|problem| DriverError::from(tablepro_core::TransportError::Ssh(problem.into())))?;
@@ -53,11 +67,16 @@ fn saved_request(saved: &SavedConnection, drivers: &DriverRegistry) -> Result<Co
             endpoint,
             ssh,
             credentials,
-            database: Some(saved.database.clone()).filter(|name| !name.trim().is_empty()),
+            database: Some(saved.database_to_open().to_owned()).filter(|name| !name.trim().is_empty()),
             tls: saved.tls.clone(),
-            options: saved.options.clone(),
+            options: NetworkOptions {
+                oracle: saved.oracle_login(),
+                ..saved.options.clone()
+            },
         }
     };
+    // No app on the core asks before a read or for proof yet, so a level that does runs as Read-Only.
+    let safe_mode = saved.safe_mode.enforced();
     Ok(ConnectRequest {
         metadata: ConnectionMetadata {
             id: saved.id,
@@ -66,9 +85,10 @@ fn saved_request(saved: &SavedConnection, drivers: &DriverRegistry) -> Result<Co
         },
         driver,
         target,
-        workspace_settings: WorkspaceSettings::workspace(saved.safe_mode.blocks_writes())
+        workspace_settings: WorkspaceSettings::workspace(safe_mode.blocks_writes())
             .with_editor_timeout(QueryTimeout::from_seconds(saved.query_timeout_secs)),
-        safe_mode: saved.safe_mode,
+        safe_mode,
+        connect_timeout: saved.connect_timeout(),
     })
 }
 
@@ -76,12 +96,14 @@ fn saved_request(saved: &SavedConnection, drivers: &DriverRegistry) -> Result<Co
 /// secrets yet.
 pub fn ssh_config(saved: &SavedSshConfig) -> Result<SshConfig, tablepro_core::SshDestinationProblem> {
     let destination = SshDestination::new(&saved.host, saved.port, saved.username.clone())?;
-    let mut jump_hosts = Vec::new();
-    for entry in &saved.jump_hosts {
-        jump_hosts.extend(SshDestination::parse_jump_list(entry)?);
-    }
+    let jump_hosts = saved
+        .jump_hosts
+        .iter()
+        .map(jump_destination)
+        .collect::<Result<_, _>>()?;
     let auth = match &saved.auth {
-        SavedSshAuth::Agent => SshAuth::Agent,
+        // Both transports try the none method first, so a server that asks for nothing lets the tunnel in.
+        SavedSshAuth::Agent | SavedSshAuth::None => SshAuth::Agent,
         SavedSshAuth::PrivateKey { path, .. } => SshAuth::PrivateKey {
             path: path.clone(),
             passphrase: None,
@@ -98,6 +120,14 @@ pub fn ssh_config(saved: &SavedSshConfig) -> Result<SshConfig, tablepro_core::Ss
     })
 }
 
+// A hop with a key of its own is refused rather than signed in to with another key: -J takes only where a hop goes.
+fn jump_destination(hop: &SshJumpHost) -> Result<SshDestination, tablepro_core::SshDestinationProblem> {
+    if hop.auth == Some(SshJumpAuth::PrivateKey) {
+        return Err(tablepro_core::SshDestinationProblem::JumpHostKey { host: hop.host.clone() });
+    }
+    SshDestination::new(&hop.host, hop.port, hop.username.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -105,7 +135,7 @@ mod tests {
     use secrecy::ExposeSecret;
     use tablepro_core::credentials::{SecretKind, SecretVault};
     use tablepro_core::{
-        ConfigError, SshDestinationPart, SshDestinationProblem, SshFailure, TlsConfig, TransportError,
+        SafeModeLevel, SshDestinationPart, SshDestinationProblem, SshFailure, TlsConfig, TransportError,
     };
     use tablepro_storage::{KeyringCredentials, KeyringError};
     use tablepro_test_support::{ConnectionScript, FakeDriver, FakeSecretVault};
@@ -142,20 +172,116 @@ mod tests {
             last_opened_at: None,
             color: None,
             group_id: None,
+            project_id: None,
             order: 0,
             tags: Vec::new(),
             icon: None,
             options: Default::default(),
+            details: Default::default(),
+            device: Default::default(),
+            unknown: Default::default(),
         }
     }
 
     fn bastion(auth: SavedSshAuth) -> SavedSshConfig {
         SavedSshConfig {
-            host: "bastion.example.com".to_owned(),
             port: Some(2222),
             username: Some("deploy".to_owned()),
-            jump_hosts: vec!["ops@jump1:2200,jump2".to_owned()],
-            auth,
+            jump_hosts: SshJumpHost::parse_list("ops@jump1:2200,jump2"),
+            ..SavedSshConfig::new("bastion.example.com", auth)
+        }
+    }
+
+    async fn resolve_unattended(saved: &SavedConnection) -> Result<RefreshedRequest, ConnectError> {
+        resolve_saved(
+            saved,
+            &drivers(),
+            &NoStoredCredentials,
+            CredentialInteraction::Unattended,
+            CredentialDemand::default(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_saved_connect_timeout_bounds_the_connect_and_none_leaves_the_policy_alone() {
+        let mut timed = saved(None);
+        timed.set_connect_timeout_secs(Some(45));
+
+        let request = resolve_unattended(&timed).await.unwrap().request;
+        let plain = resolve_unattended(&saved(None)).await.unwrap().request;
+
+        assert_eq!(request.connect_timeout, Some(std::time::Duration::from_secs(45)));
+        assert_eq!(plain.connect_timeout, None);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_switched_off_is_not_dialed_and_none_auth_tries_the_agent() {
+        let mut off = saved(Some(bastion(SavedSshAuth::Agent)));
+        if let Some(ssh) = off.ssh.as_mut() {
+            ssh.enabled = false;
+        }
+        let none = saved(Some(bastion(SavedSshAuth::None)));
+
+        let request = resolve_unattended(&off).await.unwrap().request;
+        let RequestTarget::Network { ssh, .. } = request.target else {
+            panic!("expected a network target");
+        };
+        assert!(ssh.is_none(), "a tunnel switched off was dialed");
+        let request = resolve_unattended(&none).await.unwrap().request;
+        let RequestTarget::Network { ssh: Some(ssh), .. } = request.target else {
+            panic!("expected a network target over ssh");
+        };
+        assert!(matches!(ssh.auth, SshAuth::Agent));
+    }
+
+    #[tokio::test]
+    async fn a_hop_with_its_own_key_and_a_remote_file_are_refused() {
+        let mut keyed = saved(Some(bastion(SavedSshAuth::Agent)));
+        let mut remote = saved(Some(bastion(SavedSshAuth::Agent)));
+        if let Some(ssh) = keyed.ssh.as_mut() {
+            ssh.jump_hosts[0].auth = Some(SshJumpAuth::PrivateKey);
+        }
+        if let Some(ssh) = remote.ssh.as_mut() {
+            ssh.remote_file.path = Some("~/app.db".to_owned());
+        }
+
+        assert_eq!(
+            resolve_unattended(&keyed).await.unwrap_err(),
+            ConnectError::Driver(DriverError::Transport(TransportError::Ssh(
+                SshFailure::InvalidDestination {
+                    problem: SshDestinationProblem::JumpHostKey {
+                        host: "jump1".to_owned()
+                    }
+                }
+            )))
+        );
+        assert_eq!(
+            resolve_unattended(&remote).await.unwrap_err(),
+            ConnectError::Driver(DriverError::Config(ConfigError::RemoteFileOverSsh))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_level_that_asks_for_more_than_this_app_can_runs_read_only() {
+        for (level, runs) in [
+            (SafeModeLevel::Silent, SafeModeLevel::Silent),
+            (SafeModeLevel::Alert, SafeModeLevel::Alert),
+            (SafeModeLevel::AlertFull, SafeModeLevel::ReadOnly),
+            (SafeModeLevel::SafeMode, SafeModeLevel::ReadOnly),
+            (SafeModeLevel::SafeModeFull, SafeModeLevel::ReadOnly),
+        ] {
+            let mut connection = saved(None);
+            connection.safe_mode = level;
+
+            let request = resolve_unattended(&connection).await.unwrap().request;
+
+            assert_eq!(request.safe_mode, runs, "{level:?}");
+            assert_eq!(
+                request.workspace_settings.read_only,
+                runs == SafeModeLevel::ReadOnly,
+                "{level:?}"
+            );
         }
     }
 
@@ -378,6 +504,148 @@ mod tests {
             panic!("a file driver resolved to a network target");
         };
         assert_eq!(endpoint.path(), std::path::Path::new("/srv/app.db"));
+    }
+
+    #[tokio::test]
+    async fn a_file_reaches_other_files_only_when_the_connection_allows_it() {
+        let mut drivers = DriverRegistry::new();
+        drivers.register(Arc::new(FakeDriver::connecting(
+            &FakeDriver::FILE_CAPABILITIES,
+            ConnectionScript::default(),
+        )));
+        let mut file = saved(None);
+        file.database = "/srv/app.db".to_owned();
+        let mut reaches = Vec::new();
+        for allowed in [None, Some(false), Some(true)] {
+            if let Some(allowed) = allowed {
+                file.set_allows_file_access(allowed);
+            }
+            let refreshed = resolve_saved(
+                &file,
+                &drivers,
+                &NoStoredCredentials,
+                CredentialInteraction::Unattended,
+                CredentialDemand::default(),
+            )
+            .await
+            .unwrap();
+            let RequestTarget::File(endpoint) = refreshed.request.target else {
+                panic!("a file driver resolved to a network target");
+            };
+            reaches.push(endpoint.allows_file_access());
+        }
+
+        assert_eq!(reaches, [false, false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_file_on_the_ssh_host_is_refused_rather_than_opened_here() {
+        let mut drivers = DriverRegistry::new();
+        drivers.register(Arc::new(FakeDriver::connecting(
+            &FakeDriver::FILE_CAPABILITIES,
+            ConnectionScript::default(),
+        )));
+        let mut remote = saved(Some(bastion(SavedSshAuth::Agent)));
+        remote.database = "/srv/app.db".to_owned();
+        if let Some(ssh) = remote.ssh.as_mut() {
+            ssh.remote_file.path = Some("/srv/app.db".to_owned());
+        }
+
+        let refused = resolve_saved(
+            &remote,
+            &drivers,
+            &NoStoredCredentials,
+            CredentialInteraction::Unattended,
+            CredentialDemand::default(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            refused,
+            ConnectError::Driver(DriverError::Config(ConfigError::RemoteFileOverSsh))
+        );
+    }
+
+    #[test]
+    fn duckdb_on_a_server_or_in_motherduck_is_refused_rather_than_opening_its_old_file() {
+        let mut drivers = DriverRegistry::new();
+        drivers.register(Arc::new(
+            FakeDriver::connecting(&FakeDriver::FILE_CAPABILITIES, ConnectionScript::default()).with_id("duckdb"),
+        ));
+        let requested = |mode: Option<&str>| {
+            let mut duckdb = saved(None);
+            duckdb.driver_id = "duckdb".to_owned();
+            duckdb.database = tablepro_test_support::fake_db_path().display().to_string();
+            if let Some(mode) = mode {
+                let fields = &mut duckdb.details.additional_fields;
+                fields.insert("duckdbMode".to_owned(), mode.to_owned());
+            }
+            saved_request(&duckdb, &drivers)
+        };
+
+        for mode in ["remote", "motherduck", "a mode to come"] {
+            assert_eq!(
+                requested(Some(mode)).err(),
+                Some(ConnectError::Driver(DriverError::Config(ConfigError::DuckDbNotAFile))),
+                "{mode}"
+            );
+        }
+        for mode in [None, Some(""), Some("local")] {
+            assert!(requested(mode).is_ok(), "{mode:?}");
+        }
+    }
+
+    // Read through the store, as an app reads it: the record's own `database` stays beside the Mac's file it opens.
+    #[test]
+    fn a_local_duckdb_connection_from_the_mac_opens_the_mac_s_file() {
+        let mut drivers = DriverRegistry::new();
+        drivers.register(Arc::new(
+            FakeDriver::connecting(&FakeDriver::FILE_CAPABILITIES, ConnectionScript::default()).with_id("duckdb"),
+        ));
+        let root = tempfile::tempdir().unwrap();
+        let store = tablepro_storage::ConnectionStore::new(&tablepro_storage::StoragePaths::under(
+            root.path(),
+            "tablepro-test",
+            "app.tablepro.Test",
+        ));
+        let recorded = root.path().join("old.duckdb").display().to_string();
+        let mac_file = root.path().join("sales.duckdb").display().to_string();
+
+        for (database, mode) in [
+            ("", None),
+            (recorded.as_str(), Some("")),
+            (recorded.as_str(), Some("local")),
+        ] {
+            let mut duckdb = saved(None);
+            duckdb.driver_id = "duckdb".to_owned();
+            duckdb.database = database.to_owned();
+            let fields = &mut duckdb.details.additional_fields;
+            fields.insert("duckdbFilePath".to_owned(), mac_file.clone());
+            if let Some(mode) = mode {
+                fields.insert("duckdbMode".to_owned(), mode.to_owned());
+            }
+            store.upsert_blocking(duckdb.clone()).unwrap();
+            let loaded = store
+                .load_blocking()
+                .unwrap()
+                .iter()
+                .find(|held| held.id == duckdb.id)
+                .cloned()
+                .unwrap();
+
+            let request = saved_request(&loaded, &drivers).unwrap();
+
+            let RequestTarget::File(endpoint) = request.target else {
+                panic!("a file driver resolved to a network target");
+            };
+            assert_eq!(
+                endpoint.path().to_str(),
+                Some(mac_file.as_str()),
+                "{database:?} {mode:?}"
+            );
+            assert_eq!(loaded.recorded_database(), database, "{mode:?}");
+        }
     }
 
     #[test]

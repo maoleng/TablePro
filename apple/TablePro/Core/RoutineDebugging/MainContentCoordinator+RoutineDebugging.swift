@@ -41,6 +41,22 @@ extension MainContentCoordinator {
         }
     }
 
+    // The ended run's routine and database again, its start sheet filled with what it ran with. The new run's tab takes
+    // the ended one's place.
+    func debugAgain(inTab tabId: UUID) {
+        guard let ended = RoutineDebugSessions.shared.controller(forTab: tabId),
+              let tab = tabManager.tabs.first(where: { $0.id == tabId })
+        else { return }
+        let pick = RoutineDebugPick(target: ended.plan.target, scope: DatabaseScope(
+            connectionId: connectionId,
+            database: tab.tableContext.databaseName,
+            schema: tab.tableContext.schemaName
+        ))
+        launchDebugging(previous: ended.choice, replacing: tabId) { flow, setup in
+            await flow.run(pick, setup: setup)
+        }
+    }
+
     // Read once, at the click; a database the row does not name is the one being browsed.
     func routineDebugPick(
         for target: PluginDebugTarget,
@@ -62,8 +78,8 @@ extension MainContentCoordinator {
         let databaseManager = services.databaseManager
         launchDebugging { [weak self] flow, setup in
             await flow.choose(setup: setup) { chooserSetup in
-                guard let window = self?.contentWindow else { return nil }
-                let target = await RoutineDebugChooserSheet.present(on: window, setup: chooserSetup) {
+                guard let self else { return nil }
+                let target = await RoutineDebugChooserSheet.present(on: self, setup: chooserSetup) {
                     guard AppModuleSettings.shared.isEnabled(.routineDebugger) else { throw CancellationError() }
                     return try await databaseManager.withMetadataDriver(scope: listed) { driver in
                         try await Self.metadataDebugger(driver).debugTargets(schema: listed.schema)
@@ -91,12 +107,14 @@ extension MainContentCoordinator {
 
     // The setup is tracked until the flow ends, so turning the module off dismisses whatever it has on screen.
     private func launchDebugging(
+        previous: RoutineDebugStartChoice? = nil,
+        replacing endedTabId: UUID? = nil,
         _ body: @escaping @MainActor (RoutineDebugStartFlow, RoutineDebugSetup) async -> Void
     ) {
         // Read before anything waits: a disconnect or reconnect while a sheet is up makes this start stale.
         let generation = RoutineDebugSessions.shared.admissionGeneration(for: connectionId)
         let setup = RoutineDebugSetup()
-        let flow = startFlow(generation: generation)
+        let flow = startFlow(generation: generation, previous: previous, replacing: endedTabId)
         RoutineDebugSessions.shared.beginSetup(setup)
         Task {
             await body(flow, setup)
@@ -104,7 +122,11 @@ extension MainContentCoordinator {
         }
     }
 
-    private func startFlow(generation: Int) -> RoutineDebugStartFlow {
+    private func startFlow(
+        generation: Int,
+        previous: RoutineDebugStartChoice?,
+        replacing endedTabId: UUID?
+    ) -> RoutineDebugStartFlow {
         let databaseManager = services.databaseManager
         let options = RoutineDebugOptionStore()
         let connectionId = connectionId
@@ -117,11 +139,12 @@ extension MainContentCoordinator {
                 }
             },
             presentStartSheet: { [weak self] plan, setup in
-                guard let window = self?.contentWindow else { return nil }
+                guard let self else { return nil }
                 let choice = await RoutineDebugStartSheet.present(
                     plan: plan,
+                    previous: previous,
                     rememberedOption: { fieldId in options.value(for: fieldId, connectionId: connectionId) },
-                    on: window,
+                    on: self,
                     setup: setup
                 )
                 if let choice {
@@ -131,14 +154,18 @@ extension MainContentCoordinator {
             },
             reportFailure: { [weak self] target, error in
                 guard !(error is CancellationError) else { return }
-                AlertHelper.showErrorSheet(
-                    title: String(format: String(localized: "Can't Debug %@"), target.name),
+                AlertHelper.showError(
+                    title: String(format: String(localized: "Couldn't Debug “%@”"), RoutineDebugController.shortName(of: target.name)),
                     message: RoutineDebugController.message(for: error),
                     window: self?.contentWindow
                 )
             },
             open: { [weak self] plan, choice, scope in
-                self?.openRoutineDebugTab(plan: plan, choice: choice, scope: scope, generation: generation)
+                guard let self else { return }
+                let opened = self.openRoutineDebugTab(plan: plan, choice: choice, scope: scope, generation: generation)
+                if opened, let endedTabId {
+                    self.closeRoutineDebugTab(endedTabId)
+                }
             }
         )
     }
@@ -148,16 +175,16 @@ extension MainContentCoordinator {
         choice: RoutineDebugStartChoice,
         scope: DatabaseScope,
         generation: Int
-    ) {
+    ) -> Bool {
         // Read again: the connection may have reconnected, or the module gone off, while the sheet was up.
-        guard let debugger = routineDebugger else { return }
+        guard let debugger = routineDebugger else { return false }
         guard RoutineDebugSessions.shared.admits(connectionId, generation: generation) else {
-            AlertHelper.showErrorSheet(
-                title: String(format: String(localized: "Can't Debug %@"), plan.target.name),
+            AlertHelper.showError(
+                title: String(format: String(localized: "Couldn't Debug “%@”"), plan.target.name),
                 message: RoutineDebugError.connectionChanged.localizedDescription,
                 window: contentWindow
             )
-            return
+            return false
         }
         let tabId = UUID()
         let preparationSetup = RoutineDebugSetup()
@@ -186,7 +213,7 @@ extension MainContentCoordinator {
             tabId: tabId,
             connectionId: connectionId,
             generation: generation
-        ) else { return }
+        ) else { return false }
         tabManager.addRoutineDebugTab(
             id: tabId,
             title: QueryTabManager.routineDebugTitle(for: plan.target.name),
@@ -194,6 +221,7 @@ extension MainContentCoordinator {
             schemaName: scope.schema
         )
         controller.start()
+        return true
     }
 
     private func closeRoutineDebugTab(_ tabId: UUID) {

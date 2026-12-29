@@ -2,11 +2,6 @@
 //  CompareSQLLiteralTests.swift
 //  TableProTests
 //
-//  The PluginKit default renders binary as `X'89504E47'`, a bit-string literal. MySQL, MariaDB,
-//  SQLite and ClickHouse accept it. PostgreSQL rejects it with "column is of type bytea but
-//  expression is of type bit", SQL Server wants `0x`, and Oracle wants `HEXTORAW`. No shipped
-//  driver overrides `sqlLiteral(for:)`, so the spelling is decided per engine here.
-//
 
 import Foundation
 @testable import TablePro
@@ -20,6 +15,12 @@ private final class NoBackslashEscapesDriver: PluginDriverStub, @unchecked Senda
     var serverVersion: String? { nil }
     var sessionLexicalState: PluginSessionLexicalState? {
         PluginSessionLexicalState(determined: [.backslashEscapesInSingleQuotes, .backslashEscapesInDoubleQuotes], enabled: [])
+    }
+}
+
+private final class TypedLiteralDriver: PluginDriverStub, @unchecked Sendable {
+    func literal(for value: PluginCellValue, valueType: String) -> String? {
+        value.asText == "x" ? nil : "\(valueType)<\(value.asText ?? "")>"
     }
 }
 
@@ -93,16 +94,14 @@ struct CompareSQLLiteralTests {
         #expect(literal == "unhex('89504E47')")
     }
 
-    /// A compare script runs its own statements, so a plain literal on a SQL Server database with
-    /// a non-Unicode collation writes `?` into the target rather than the text it compared.
+    // Without `N`, a non-Unicode collation writes `?` into the target.
     @Test
     func textLiteralsCarryTheSQLServerPrefix() {
         #expect(CompareSQLLiteral.prefixed("'日本語'", databaseType: .mssql) == "N'日本語'")
         #expect(CompareSQLLiteral.prefixed("'abc'", databaseType: .mysql) == "'abc'")
     }
 
-    /// `sqlLiteral(for:)` answers `NULL` for a null and passes a number through unquoted. `N` in
-    /// front of either is a syntax error.
+    // `N` in front of `NULL` or a bare number is a syntax error.
     @Test
     func onlyQuotedLiteralsTakeThePrefix() {
         #expect(CompareSQLLiteral.prefixed("NULL", databaseType: .mssql) == "NULL")
@@ -151,8 +150,32 @@ struct CompareSQLLiteralTests {
         #expect(CompareSQLLiteral.binaryLiteral(for: Data(), databaseType: .oracle) == "EMPTY_BLOB()")
     }
 
-    /// An engine this build does not name falls back to the driver's own spelling rather than
-    /// guessing at one, which is why the helper returns nil instead of a default.
+    // Measured on DM 8.1: `X'ABCD'` is the integer 43981, so a sync stored other bytes without an error.
+    @Test
+    func damengWritesAZeroXConstant() {
+        #expect(CompareSQLLiteral.binaryStyle(for: .dameng) == .zeroXEmptyAsString)
+        #expect(CompareSQLLiteral.binaryLiteral(for: png, databaseType: .dameng) == "0x89504E47")
+        #expect(CompareSQLLiteral.binaryLiteral(for: Data([0x00]), databaseType: .dameng) == "0x00")
+    }
+
+    // A bare `0x` is -2007 on DM 8.1, and `''` stores an empty value rather than NULL.
+    @Test
+    func damengWritesAnEmptyValueAsAnEmptyString() {
+        #expect(CompareSQLLiteral.binaryLiteral(for: Data(), databaseType: .dameng) == "''")
+    }
+
+    @Test
+    func aDamengBinaryCellGoesThroughTheSameSpelling() {
+        let driver = NoBackslashEscapesDriver()
+        #expect(CompareSQLLiteral.literal(
+            for: .bytes(png), columnType: nil, databaseType: .dameng, driver: driver
+        ) == "0x89504E47")
+        #expect(CompareSQLLiteral.literal(
+            for: .bytes(Data()), columnType: nil, databaseType: .dameng, driver: driver
+        ) == "''")
+    }
+
+    // Nil hands the value to the driver's own spelling.
     @Test
     func anUnnamedEngineHasNoOpinion() {
         #expect(CompareSQLLiteral.binaryLiteral(for: png, databaseType: DatabaseType(rawValue: "Whatever")) == nil)
@@ -163,5 +186,19 @@ struct CompareSQLLiteralTests {
         let literal = try #require(CompareSQLLiteral.binaryLiteral(for: Data(), databaseType: .postgresql))
 
         #expect(literal == "decode('', 'hex')")
+    }
+
+    @Test
+    func theDriverWritesAValueOfATypeItKnows() {
+        let driver = TypedLiteralDriver()
+        let made = ColumnType.timestamp(rawType: "TIMESTAMP(0)")
+        for keptInScript in [true, false] {
+            #expect(CompareSQLLiteral.literal(
+                for: "2020", columnType: made, databaseType: .oracle, driver: driver, keptInScript: keptInScript
+            ) == "TIMESTAMP(0)<2020>")
+        }
+        #expect(CompareSQLLiteral.literal(for: .null, columnType: made, databaseType: .oracle, driver: driver) == "NULL")
+        #expect(CompareSQLLiteral.literal(for: "x", columnType: made, databaseType: .oracle, driver: driver) == "'x'")
+        #expect(CompareSQLLiteral.literal(for: "a", columnType: nil, databaseType: .oracle, driver: driver) == "'a'")
     }
 }

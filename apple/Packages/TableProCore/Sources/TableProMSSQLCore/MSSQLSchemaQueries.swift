@@ -23,6 +23,12 @@ public enum MSSQLSchemaQueries {
         SQLQuoting.identifier(schema, quote: .bracket) + "." + SQLQuoting.identifier(table, quote: .bracket)
     }
 
+    // db-lib's `dbuse` sends a name that starts with `[` and ends with `]` as written, so `[a];DROP TABLE t;--]` runs a
+    // second statement. Quoted here, every name reaches it as one identifier.
+    public static func dbuseName(_ database: String) -> String {
+        SQLQuoting.identifier(database, quote: .bracket)
+    }
+
     // Both views are scoped to a database. `size` counts 8 KB pages and with ANSI_WARNINGS off an int overflow reads NULL.
     public static func databaseMetadata(database: String) -> String {
         let qualified = SQLQuoting.identifier(database, quote: .bracket)
@@ -134,12 +140,8 @@ public enum MSSQLSchemaQueries {
     private static func columnDefinition(_ column: MSSQLColumnRow, databaseCollation: String?) throws -> String {
         let name = SQLQuoting.identifier(column.name, quote: .bracket)
         if column.isComputed {
-            guard let expression = column.computedDefinition.flatMap(MSSQLDefinitionText.expression) else {
-                throw MSSQLDefinitionRefusal.computedColumn(column.name)
-            }
-            // NOT NULL is allowed on a computed column only with PERSISTED.
-            guard column.isPersisted else { return "\(name) AS \(expression)" }
-            return "\(name) AS \(expression) PERSISTED" + (column.isNullable ? "" : " NOT NULL")
+            let computed = MSSQLComputedColumn(expression: column.computedDefinition, isPersisted: column.isPersisted)
+            return try "\(name) \(computed.clause(column: column.name, isNullable: column.isNullable))"
         }
         let type = column.displayType.uppercased()
         guard MSSQLDefinitionText.isColumnType(type) else {
@@ -307,6 +309,8 @@ public enum MSSQLSchemaQueries {
 
     public static let currentSchema = "SELECT SCHEMA_NAME()"
     public static let serverVersion = "SELECT @@VERSION"
+    // What a connect asks, in one round trip: each function above, and `MSSQLPrincipalQueries.currentDatabase`.
+    public static let openedSession = "SELECT DB_NAME(), SCHEMA_NAME(), @@VERSION"
     public static let beginTransaction = "BEGIN TRANSACTION"
     public static let commitTransaction = "COMMIT TRANSACTION"
     public static let rollbackTransaction = "ROLLBACK TRANSACTION"
@@ -332,33 +336,32 @@ public enum MSSQLSchemaQueries {
         tables(in: .schema(schema))
     }
 
-    /// The same listing over one schema, a named set of them, or every schema `schemas` returns. The
-    /// last filters by that query itself rather than dropping the schema predicate, so a table is
-    /// listed here exactly when its schema is listed there. Both multi-schema listings project each
-    /// row's schema as a third column.
+    // The all-schemas scope filters by the `schemas` query itself, so a table is listed here exactly when its schema
+    // is listed there. The comment is `MS_Description`, the property Edit Comment writes, joined by name through
+    // sys.objects: an OBJECT_ID per row was 1.4 to 1.6 times slower over 3,007 objects on SQL Server 2022.
     public static func tables(in scope: MSSQLTableListingScope) -> String {
         let schemaFilter: String
-        let schemaColumn: String
         let orderBy: String
         switch scope {
         case .schema(let schema):
             schemaFilter = "t.TABLE_SCHEMA = \(MSSQLStringLiteral.quoted(schema))"
-            schemaColumn = ""
             orderBy = "t.TABLE_NAME"
         case .schemas(let schemas):
             schemaFilter = schemas.isEmpty
                 ? "1 = 0"
                 : "t.TABLE_SCHEMA IN (\(schemas.map(MSSQLStringLiteral.quoted).joined(separator: ", ")))"
-            schemaColumn = ", t.TABLE_SCHEMA"
             orderBy = "t.TABLE_SCHEMA, t.TABLE_NAME"
         case .allSchemas:
             schemaFilter = "t.TABLE_SCHEMA IN (\n\(listedSchemaNames)\n)"
-            schemaColumn = ", t.TABLE_SCHEMA"
             orderBy = "t.TABLE_SCHEMA, t.TABLE_NAME"
         }
         return """
-            SELECT t.TABLE_NAME, t.TABLE_TYPE\(schemaColumn)
+            SELECT t.TABLE_NAME, t.TABLE_TYPE, t.TABLE_SCHEMA, CAST(ep.value AS NVARCHAR(MAX)) AS TABLE_COMMENT
             FROM INFORMATION_SCHEMA.TABLES t
+            LEFT JOIN sys.schemas s ON s.name = t.TABLE_SCHEMA
+            LEFT JOIN sys.objects o ON o.schema_id = s.schema_id AND o.name = t.TABLE_NAME
+            LEFT JOIN sys.extended_properties ep
+                ON ep.class = 1 AND ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
             WHERE \(schemaFilter)
               AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')
             ORDER BY \(orderBy)
@@ -413,7 +416,7 @@ public enum MSSQLSchemaQueries {
             """
     }
 
-    public static let allColumnsTableNameIndex = 16
+    public static let allColumnsTableNameIndex = 17
 
     // A `rowversion` column reports its type as `timestamp`, and a system-versioned period or ledger column reports a
     // `GeneratedAlwaysType` above zero. Neither is identity or computed, and the server refuses a written value for
@@ -435,7 +438,8 @@ public enum MSSQLSchemaQueries {
                     WHEN COLUMNPROPERTY(\(columnObjectID), c.COLUMN_NAME, 'GeneratedAlwaysType') > 0 THEN 1
                     ELSE 0
                 END AS IS_SERVER_GENERATED,
-        \(columnDefinitionSelectList)
+        \(columnDefinitionSelectList),
+                CAST(ep.value AS NVARCHAR(MAX)) AS COLUMN_COMMENT
         """
 
     // The parts a CREATE TABLE restates, after the flags every reader takes, read the same way for a `#name` table.
@@ -455,6 +459,8 @@ public enum MSSQLSchemaQueries {
         LEFT JOIN sys.default_constraints dc ON dc.object_id = sc.default_object_id
         LEFT JOIN sys.computed_columns cc ON cc.object_id = sc.object_id AND cc.column_id = sc.column_id
         LEFT JOIN sys.identity_columns idc ON idc.object_id = sc.object_id AND idc.column_id = sc.column_id
+        LEFT JOIN sys.extended_properties ep
+            ON ep.class = 1 AND ep.major_id = sc.object_id AND ep.minor_id = sc.column_id AND ep.name = 'MS_Description'
         """
 
     // A `#name` table lives in `tempdb` whatever database the session is on.
@@ -660,11 +666,13 @@ public struct MSSQLTableRow: Sendable, Equatable {
     public let name: String
     public let isView: Bool
     public let schema: String?
+    public let comment: String?
 
-    public init(name: String, isView: Bool, schema: String? = nil) {
+    public init(name: String, isView: Bool, schema: String? = nil, comment: String? = nil) {
         self.name = name
         self.isView = isView
         self.schema = schema
+        self.comment = comment
     }
 }
 
@@ -685,6 +693,7 @@ public struct MSSQLColumnRow: Sendable, Equatable {
     public let isPersisted: Bool
     public let identitySeed: String?
     public let identityIncrement: String?
+    public let comment: String?
 
     public init(
         name: String,
@@ -702,7 +711,8 @@ public struct MSSQLColumnRow: Sendable, Equatable {
         computedDefinition: String? = nil,
         isPersisted: Bool = false,
         identitySeed: String? = nil,
-        identityIncrement: String? = nil
+        identityIncrement: String? = nil,
+        comment: String? = nil
     ) {
         self.name = name
         self.dataType = dataType
@@ -720,6 +730,7 @@ public struct MSSQLColumnRow: Sendable, Equatable {
         self.isPersisted = isPersisted
         self.identitySeed = identitySeed
         self.identityIncrement = identityIncrement
+        self.comment = comment
     }
 
     /// Whether the server refuses any value written to the column, which is what the host treats as generated.
@@ -828,7 +839,8 @@ public extension MSSQLSchemaQueries {
     static func parseTableRow(_ row: [String?]) -> MSSQLTableRow? {
         guard let name = row[safe: 0] ?? nil else { return nil }
         let typeRaw = (row[safe: 1] ?? nil) ?? "BASE TABLE"
-        return MSSQLTableRow(name: name, isView: typeRaw == "VIEW", schema: row[safe: 2] ?? nil)
+        let comment = (row[safe: 3] ?? nil).flatMap { $0.isEmpty ? nil : $0 }
+        return MSSQLTableRow(name: name, isView: typeRaw == "VIEW", schema: row[safe: 2] ?? nil, comment: comment)
     }
 
     static func parseColumnRow(_ row: [String?]) -> MSSQLColumnRow? {
@@ -849,7 +861,8 @@ public extension MSSQLSchemaQueries {
             computedDefinition: row[safe: 12] ?? nil,
             isPersisted: (row[safe: 13] ?? nil) == "1",
             identitySeed: row[safe: 14] ?? nil,
-            identityIncrement: row[safe: 15] ?? nil
+            identityIncrement: row[safe: 15] ?? nil,
+            comment: (row[safe: 16] ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         )
     }
 

@@ -1,28 +1,35 @@
 import SwiftUI
+import TableProFFI
 
 internal struct AccountFeaturesPage: View {
     @ObservedObject var access: FeatureAccess
 
-    private var offersPurchase: Bool {
-        !access.state.isSignedIn && access.state.entitlement == nil && access.state.legacy == nil
+    nonisolated static func purchaseOffer(state: AccountState) -> LicensePurchaseOffer? {
+        guard state.server.isProduction, !state.isSignedIn, state.entitlement == nil else { return nil }
+        return LicensePurchase.offer(.settings, state: state)
     }
 
     var body: some View {
         Form {
             Section {
                 ForEach(ProFeature.allCases, id: \.self) { feature in
-                    AccountFeatureRow(feature: feature, isIncluded: access.isAvailable(feature))
+                    AccountFeatureRow(feature: feature, gate: LicensePresentation.gate(for: feature, state: access.state))
+                }
+            } footer: {
+                FormFooter {
+                    if let footnote = LicensePresentation.featuresFootnote(state: access.state) {
+                        Text(footnote)
+                    }
                 }
             }
 
             Section {
-                if offersPurchase {
+                if let offer = Self.purchaseOffer(state: access.state) {
                     LabeledContent {
-                        Link(String(localized: "View Plans…"), destination: SupportLinks.pricing(.licenseSettings))
+                        LicensePurchaseLink(offer: offer)
                             .buttonStyle(.bordered)
                             .fixedSize()
-                            .countsUpgradeClicks(from: .licenseSettings)
-                            .accessibilityIdentifier("account-view-plans")
+                            .accessibilityIdentifier("account-buy-license")
                     } label: {
                         Text("Paid plans")
                         Text("Compare what each plan includes.")
@@ -48,7 +55,8 @@ internal struct AccountFeaturesPage: View {
 
 private struct AccountFeatureRow: View {
     let feature: ProFeature
-    let isIncluded: Bool
+    // nil when the feature is included; otherwise what its gate says, so a company's license never reads as a plan to buy.
+    let gate: LicenseNotice?
 
     var body: some View {
         HStack(spacing: 10) {
@@ -68,16 +76,7 @@ private struct AccountFeatureRow: View {
 
             Spacer(minLength: 12)
 
-            if isIncluded {
-                Label {
-                    Text("Included")
-                        .foregroundStyle(.secondary)
-                } icon: {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                }
-                .fixedSize()
-            } else {
+            if let gate {
                 Label {
                     Text("Not included")
                 } icon: {
@@ -85,7 +84,17 @@ private struct AccountFeatureRow: View {
                 }
                 .foregroundStyle(.secondary)
                 .fixedSize()
-                .accessibilityLabel(Text(feature.paidPlanRequirement))
+                .help(gate.title)
+                .accessibilityLabel(Text(gate.title))
+            } else {
+                Label {
+                    Text("Included")
+                        .foregroundStyle(.secondary)
+                } icon: {
+                    Image(systemName: NoticeSeverity.success.symbolName)
+                        .foregroundStyle(NoticeSeverity.success.tint)
+                }
+                .fixedSize()
             }
         }
         .accessibilityElement(children: .combine)

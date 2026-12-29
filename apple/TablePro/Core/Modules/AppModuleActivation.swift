@@ -1,6 +1,6 @@
 import AppKit
 
-// The one writer of a module's state outside tests: the Extensions pane and Reset All Settings, both a click in TablePro.
+// The one writer of a module's state outside tests: the Plugins pane and Reset All Settings, both a click in TablePro.
 @MainActor
 enum AppModuleActivation {
     static func setEnabled(_ enabled: Bool, for module: AppModule, settings: AppModuleSettings = .shared) {
@@ -18,12 +18,14 @@ enum AppModuleActivation {
         MainWindowToolbar.applyModuleChange()
         if !enabled {
             stopWork(of: module)
+        } else if module == .terminal {
+            Task { await TerminalCredentialRoot.sweep() }
         }
     }
 
     static func resetToDefaults(settings: AppModuleSettings = .shared) {
         for module in AppModule.allCases {
-            setEnabled(settings.defaultEnabled(module), for: module, settings: settings)
+            setEnabled(module.isOnByDefault, for: module, settings: settings)
         }
     }
 
@@ -35,6 +37,9 @@ enum AppModuleActivation {
             LiveMessageSessions.shared.endAll(closingTabs: true)
         case .compareSync:
             CompareSyncRunRegistry.shared.endAll()
+        case .terminal:
+            TerminalSessions.shared.endAll(closingTabs: true)
+            TerminalNotifier.shared.tearDown()
         }
     }
 }

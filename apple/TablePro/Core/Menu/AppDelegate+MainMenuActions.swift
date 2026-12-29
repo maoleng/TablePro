@@ -1,4 +1,5 @@
 import AppKit
+import TableProFFI
 import TableProHTTP
 
 /// Commands that belong to the app rather than to any one window. They sit on the
@@ -9,16 +10,16 @@ extension AppDelegate: NSMenuItemValidation {
         NSApplication.shared.orderFrontStandardAboutPanel(options: [.credits: AboutPanelCredits.attributedString()])
     }
 
-    @objc func showAcknowledgements(_ sender: Any?) {
-        AcknowledgementsWindowController.present()
-    }
-
     @objc func showSupport(_ sender: Any?) {
-        SupportWindowController.present()
+        SupportWindowController.present(from: .support)
     }
 
-    @objc func showWelcomeSheet(_ sender: Any?) {
-        WelcomeRouter.shared.route(.showWelcomeSheet)
+    @objc func showSetupGuide(_ sender: Any?) {
+        SetupGuidePresenter.shared.presentFromMenu()
+    }
+
+    @objc func showKeyboardShortcuts(_ sender: Any?) {
+        WindowOpener.shared.openSettings(tab: .keyboard)
     }
 
     @objc func checkForUpdates(_ sender: Any?) {
@@ -26,7 +27,16 @@ extension AppDelegate: NSMenuItemValidation {
     }
 
     @objc func manageSharedLinks(_ sender: Any?) {
-        _ = WebPageOpener.open(AccountServices.shared.configuration.portalSharedLinks, scope: .httpsOrLoopbackHTTP)
+        guard ShareAvailability.isAvailable else { return }
+        _ = WebPageOpener.open(AccountServices.shared.portal.portalSharedLinks, scope: .httpsOrLoopbackHTTP)
+    }
+
+    // The sender names its team in `representedObject`. Conflicts open in the welcome window, which every window reaches.
+    @objc func publishSavedQueriesToTeam(_ sender: NSMenuItem) {
+        guard let teamID = sender.representedObject as? String else { return }
+        TeamLibrarySavedQueriesPublishing.publish(to: teamID) {
+            WelcomeRouter.shared.route(.resolveTeamLibraryConflicts)
+        }
     }
 
     @objc func openMCPActivity(_ sender: Any?) {
@@ -89,32 +99,33 @@ extension AppDelegate: NSMenuItemValidation {
         WelcomeRouter.shared.route(.openProjectFolder)
     }
 
+    // The sender names its project in `representedObject`; All Connections carries none.
+    @objc func selectConnectionProject(_ sender: NSMenuItem) {
+        ConnectionScope.shared.setActiveProject(sender.representedObject as? UUID)
+    }
+
+    @objc func newConnectionProject(_ sender: Any?) {
+        WelcomeRouter.shared.route(.newProject)
+    }
+
+    @objc func manageConnectionProjects(_ sender: Any?) {
+        WelcomeRouter.shared.route(.manageProjects)
+    }
+
     @objc func openSampleDatabase(_ sender: Any?) {
         SampleDatabaseLauncher.open()
     }
 
-    @objc func resetSampleDatabase(_ sender: Any?) {
-        SampleDatabaseLauncher.reset()
-    }
-
-    @objc func openWebsite(_ sender: Any?) {
-        open(MainMenuLink.website)
+    @objc func openGettingStarted(_ sender: Any?) {
+        open(MainMenuLink.gettingStarted)
     }
 
     @objc func openDocumentation(_ sender: Any?) {
         open(MainMenuLink.documentation)
     }
 
-    @objc func openIntegrationsDirectory(_ sender: Any?) {
-        open(MainMenuLink.integrations)
-    }
-
     @objc func openChangelog(_ sender: Any?) {
         WhatsNewWindowController.present()
-    }
-
-    @objc func openGitHubRepository(_ sender: Any?) {
-        open(MainMenuLink.repository)
     }
 
     @objc func reportAnIssue(_ sender: Any?) {
@@ -147,6 +158,8 @@ extension AppDelegate: NSMenuItemValidation {
             return UpdateCenter.shared.isPrimaryActionEnabled
         case #selector(reopenClosedTab(_:)):
             return !RecentlyClosedTabStore.shared.entries.isEmpty
+        case #selector(manageSharedLinks(_:)):
+            return ShareAvailability.isAvailable
         default:
             return true
         }
@@ -157,35 +170,46 @@ enum MainMenuLink {
     static let changelog = "https://docs.tablepro.app/changelog"
     static let website = "https://tablepro.app"
     static let documentation = "https://docs.tablepro.app"
-    static let integrations = "https://tablepro.app/integrations"
+    static let gettingStarted = "https://docs.tablepro.app/quickstart"
     static let repository = "https://github.com/TableProApp/TablePro"
     static let issues = "https://github.com/TableProApp/TablePro/issues"
+    // The About panel opens its links through NSWorkspace, so the in-app window is reached through the URL scheme.
+    static let acknowledgements = "tablepro://acknowledgements"
 }
 
-/// The About panel's credits line, kept out of the delegate so the menu action stays
-/// a single call.
 enum AboutPanelCredits {
     static func attributedString() -> NSAttributedString {
         let style: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11),
+            .font: NSFont.preferredFont(forTextStyle: .subheadline),
             .foregroundColor: NSColor.secondaryLabelColor
         ]
         let credits = NSMutableAttributedString()
-        let links: [(String, String)] = [
-            ("Website", MainMenuLink.website),
-            ("GitHub", MainMenuLink.repository),
-            (String(localized: "Documentation"), MainMenuLink.documentation),
-            (String(localized: "Sponsor"), SupportLinks.sponsors(.aboutPanel).absoluteString)
+        // Two lines, so the panel's width never wraps a separator to the start of a line.
+        let lines: [[(String, String)]] = [
+            [
+                (String(localized: "Website"), MainMenuLink.website),
+                ("GitHub", MainMenuLink.repository),
+                (String(localized: "Documentation"), MainMenuLink.documentation)
+            ],
+            [
+                (String(localized: "Sponsor"), SupportLinks.sponsors(.about).absoluteString),
+                (String(localized: "Acknowledgements"), MainMenuLink.acknowledgements)
+            ]
         ]
-        for (index, link) in links.enumerated() {
-            if index > 0 {
-                credits.append(NSAttributedString(string: "  |  ", attributes: style))
+        for (lineIndex, links) in lines.enumerated() {
+            if lineIndex > 0 {
+                credits.append(NSAttributedString(string: "\n", attributes: style))
             }
-            let attributed = NSMutableAttributedString(string: link.0, attributes: style)
-            if let url = URL(string: link.1) {
-                attributed.addAttribute(.link, value: url, range: NSRange(location: 0, length: attributed.length))
+            for (index, link) in links.enumerated() {
+                if index > 0 {
+                    credits.append(NSAttributedString(string: "  |  ", attributes: style))
+                }
+                let attributed = NSMutableAttributedString(string: link.0, attributes: style)
+                if let url = URL(string: link.1) {
+                    attributed.addAttribute(.link, value: url, range: NSRange(location: 0, length: attributed.length))
+                }
+                credits.append(attributed)
             }
-            credits.append(attributed)
         }
         let centered = NSMutableParagraphStyle()
         centered.alignment = .center

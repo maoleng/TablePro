@@ -14,8 +14,9 @@ use secrecy::SecretString;
 use tablepro_ffi::window_abi::{TpCursor, TpWindow, tablepro_cursor_fetch, tablepro_cursor_free};
 use tablepro_ffi::{
     ColumnSort, CompletionKindTag, Core, CoreError, DatabaseSession, EndpointInfo, FileOpenRequest, HostConfig,
-    HostSecretError, HostSecrets, ObjectKindTag, ObjectScopeArg, QueryEditor, RunEvent, RunListener, RunOutcome,
-    RunSettings, SecretItemTag, SecretKindTag, SessionHealthTag, TableName, TransactionStateTag, ValueKind,
+    HostSecretError, HostSecrets, ObjectKindTag, ObjectScopeArg, ProfileKindTag, QueryEditor, RunEvent, RunListener,
+    RunOutcome, RunSettings, SavedQueryDraft, SecretDeletionTag, SecretItemTag, SecretKindTag, SessionHealthTag,
+    TableName, TransactionStateTag, ValueKind,
 };
 
 struct NoSecrets;
@@ -39,6 +40,10 @@ impl HostSecrets for NoSecrets {
 
     fn delete_connection(&self, _: String) -> Result<(), HostSecretError> {
         Ok(())
+    }
+
+    fn delete_profile(&self, _: String, _: ProfileKindTag) -> Result<SecretDeletionTag, HostSecretError> {
+        Ok(SecretDeletionTag::Deleted)
     }
 
     fn load_item(&self, _: SecretItemTag) -> Result<Option<SecretString>, HostSecretError> {
@@ -80,6 +85,7 @@ fn request(path: &Path, create: bool) -> FileOpenRequest {
         driver_id: None,
         read_only: false,
         create,
+        key: None,
     }
 }
 
@@ -152,12 +158,14 @@ fn free(cursor: u64) {
 }
 
 #[test]
-fn every_engine_of_the_first_release_is_listed_and_sqlite_opens_files() {
+fn every_engine_is_listed_and_sqlite_opens_files() {
     let drivers = core().drivers();
 
-    assert_eq!(drivers.len(), 9);
+    assert_eq!(drivers.len(), 12);
     let sqlite = drivers.iter().find(|driver| driver.id == "sqlite").unwrap();
-    assert!(matches!(&sqlite.endpoint, EndpointInfo::File { suffixes } if suffixes.contains(&"sqlite3".to_owned())));
+    assert!(
+        matches!(&sqlite.endpoint, EndpointInfo::File { suffixes, .. } if suffixes.contains(&"sqlite3".to_owned()))
+    );
 }
 
 #[tokio::test]
@@ -305,6 +313,7 @@ async fn a_new_file_never_replaces_one_made_after_the_path_was_checked() {
                     driver_id: Some(engine.to_owned()),
                     read_only: false,
                     create: true,
+                    key: None,
                 },
                 None,
             )
@@ -518,8 +527,8 @@ async fn a_result_that_cannot_run_again_sorts_the_rows_it_holds() {
     assert!(matches!(run.outcome().await.unwrap(), RunOutcome::Completed { .. }));
     let set = run.result_set(0).unwrap();
 
-    let by_note = set.sorted(1, true).unwrap();
-    let by_number = set.sorted(2, false).unwrap();
+    let by_note = set.sorted(1, true, None).await.unwrap();
+    let by_number = set.sorted(2, false, None).await.unwrap();
     let notes: Vec<_> = (0..by_note.row_count())
         .map(|row| by_note.cell_text(row, 1).unwrap())
         .collect();
@@ -538,7 +547,7 @@ async fn a_result_that_cannot_run_again_sorts_the_rows_it_holds() {
         Some("Ada"),
         "the set itself keeps its order"
     );
-    assert!(set.sorted(3, true).is_err());
+    assert!(set.sorted(3, true, None).await.is_err());
 }
 
 #[tokio::test]
@@ -574,12 +583,52 @@ async fn a_run_reports_the_transaction_it_leaves_open() {
     };
 
     let (_, began, _) = run(&editor, "BEGIN", RunSettings::default()).await;
-    let lost = editor.is_lost();
+    let lost = editor.loss().is_some();
     let (_, rolled_back, _) = run(&editor, "ROLLBACK", RunSettings::default()).await;
 
     assert_eq!(finished(&began), TransactionStateTag::InTransaction);
     assert_eq!(finished(&rolled_back), TransactionStateTag::Idle);
     assert!(!lost);
+}
+
+#[tokio::test]
+async fn a_check_of_a_live_session_leaves_its_open_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_core, session, editor) = fixture(dir.path()).await;
+    run(&editor, "BEGIN", RunSettings::default()).await;
+    run(
+        &editor,
+        "INSERT INTO people (name) VALUES ('Linus')",
+        RunSettings::default(),
+    )
+    .await;
+
+    session.check_connection();
+    session.reachability(false);
+    let changed = tokio::time::timeout(
+        Duration::from_secs(1),
+        session.health_change(SessionHealthTag::Online, None),
+    )
+    .await;
+    let (_, kept, _) = run(
+        &editor,
+        "DELETE FROM people WHERE name = 'Linus'",
+        RunSettings::default(),
+    )
+    .await;
+
+    assert!(changed.is_err(), "the session did not stay online: {changed:?}");
+    assert!(editor.loss().is_none());
+    assert!(
+        matches!(
+            kept.last(),
+            Some(RunEvent::Finished {
+                transaction: TransactionStateTag::InTransaction,
+                ..
+            })
+        ),
+        "{kept:?}"
+    );
 }
 
 #[tokio::test]
@@ -623,7 +672,7 @@ async fn completion_offers_the_files_tables_and_the_columns_of_an_alias() {
 
     let text = "SELECT * FROM pe";
     let tables = session
-        .complete(text.to_owned(), units(text), false, None, None)
+        .complete(text.to_owned(), units(text), false, None, None, None)
         .await
         .unwrap()
         .unwrap();
@@ -643,7 +692,7 @@ async fn completion_offers_the_files_tables_and_the_columns_of_an_alias() {
     );
 
     let columns = session
-        .complete("SELECT p. FROM people p".to_owned(), 9, false, None, None)
+        .complete("SELECT p. FROM people p".to_owned(), 9, false, None, None, None)
         .await
         .unwrap()
         .unwrap();
@@ -668,17 +717,17 @@ async fn completion_waits_for_a_letter_where_anything_goes_and_never_opens_in_a_
 
     let text = "SELECT ";
     let unasked = session
-        .complete(text.to_owned(), units(text), false, None, None)
+        .complete(text.to_owned(), units(text), false, None, None, None)
         .await
         .unwrap();
     let asked = session
-        .complete(text.to_owned(), units(text), true, None, None)
+        .complete(text.to_owned(), units(text), true, None, None, None)
         .await
         .unwrap()
         .unwrap();
     let text = "SELECT 'pe";
     let in_string = session
-        .complete(text.to_owned(), units(text), true, None, None)
+        .complete(text.to_owned(), units(text), true, None, None, None)
         .await
         .unwrap();
 
@@ -693,11 +742,79 @@ async fn completion_waits_for_a_letter_where_anything_goes_and_never_opens_in_a_
     assert!(page.items.iter().any(|item| item.label == "people"));
     assert_eq!(
         asked
-            .rank("sel".to_owned(), 1)
+            .rank("sele".to_owned(), 1)
             .items
             .first()
             .map(|item| item.insert_text.clone()),
         Some("select".to_owned())
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn completion_offers_the_built_in_snippets_and_the_keywords_only_where_a_statement_can_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        HostConfig {
+            client_version: "test".to_owned(),
+            storage_dir: Some(dir.path().display().to_string()),
+        },
+        Box::new(NoSecrets),
+    )
+    .unwrap();
+    let session = core
+        .open_file(request(&dir.path().join("app.sqlite"), true), None)
+        .await
+        .unwrap();
+    let store = core.saved_query_database().await.unwrap().saved_queries();
+    let template = "SELECT COUNT(*) FROM ${1:people};";
+    let draft = SavedQueryDraft {
+        connection_id: None,
+        connection_name: String::new(),
+        name: "Count rows".to_owned(),
+        sql: template.to_owned(),
+    };
+    let id = store.save(draft, false).await.unwrap().unwrap();
+    store.set_keyword(id, Some("cnt".to_owned())).await.unwrap();
+
+    let text = "SELECT 1; cnt";
+    let statement = session
+        .complete(text.to_owned(), units(text), false, None, Some(store.clone()), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let text = "SELECT * FROM cnt";
+    let table = session
+        .complete(text.to_owned(), units(text), false, None, Some(store), None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let page = statement.rank("cnt".to_owned(), 5);
+    let keyword = page.items.first().unwrap();
+    assert_eq!(
+        (keyword.label.as_str(), keyword.kind, keyword.insert_text.as_str()),
+        ("cnt", CompletionKindTag::Snippet, template)
+    );
+    assert_eq!(keyword.snippet_name.as_deref(), Some("Count rows"));
+    let built_in = statement.rank("ins".to_owned(), 1);
+    let insert = built_in.items.first().unwrap();
+    assert_eq!(
+        (insert.label.as_str(), insert.kind),
+        ("ins", CompletionKindTag::Snippet)
+    );
+    assert!(
+        insert.insert_text.starts_with("INSERT INTO ${1:table_name}"),
+        "{}",
+        insert.insert_text
+    );
+    assert!(
+        table
+            .rank(String::new(), 1000)
+            .items
+            .iter()
+            .all(|item| item.kind != CompletionKindTag::Snippet),
+        "a snippet was offered where a table goes"
     );
     session.close().await.unwrap();
 }
@@ -709,7 +826,7 @@ async fn completion_in_a_database_the_catalog_does_not_describe_offers_none_of_i
 
     let text = "SELECT * FROM pe";
     let elsewhere = session
-        .complete(text.to_owned(), units(text), true, Some("other".to_owned()), None)
+        .complete(text.to_owned(), units(text), true, Some("other".to_owned()), None, None)
         .await
         .unwrap()
         .unwrap();

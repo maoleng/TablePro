@@ -35,6 +35,21 @@ struct SQLImportStatementsTests {
         #expect(dollar.parameterTypeNames == nil)
     }
 
+    @Test("Overriding the system value goes between the columns and the values, in both INSERT forms")
+    func overridingSystemValue() throws {
+        let overriding = SQLImportStatements(
+            databaseTypeId: "PostgreSQL",
+            qualifiedTableName: "\"t\"",
+            parameterStyle: .dollar,
+            quoteIdentifier: { "\"\($0)\"" },
+            overridesSystemValue: true
+        )
+        let one = try #require(overriding.insertStatement(columns: ["id"], values: ["1"]))
+        let many = try #require(overriding.insertStatement(columns: ["id"], rows: [["1"], ["2"]]))
+        #expect(one.sql == "INSERT INTO \"t\" (\"id\") OVERRIDING SYSTEM VALUE VALUES ($1)")
+        #expect(many.sql == "INSERT INTO \"t\" (\"id\") OVERRIDING SYSTEM VALUE VALUES ($1), ($2)")
+    }
+
     @Test("A keyed update numbers its SET and WHERE placeholders as one list")
     func keyedUpdateNumbersAcrossClauses() throws {
         let update = try #require(statements("PostgreSQL", style: .dollar).keyedUpdateStatement(
@@ -62,6 +77,20 @@ struct SQLImportStatementsTests {
         #expect(insert.sql == "INSERT INTO \"t\" (\"flags\", \"name\") VALUES (CAST(? AS UNSIGNED), ?)")
         #expect(insert.parameters == ["5", "x"])
         #expect(insert.parameterTypeNames == [nil, "varchar(10)"])
+    }
+
+    @Test("A SQL Server key column of type sql_variant is named, and no other engine's or type's")
+    func typedKey() {
+        let types = ["id": "int", "v": "sql_variant"]
+        func statements(_ engine: String) -> SQLImportStatements {
+            SQLImportStatements(
+                databaseTypeId: engine, qualifiedTableName: "t", parameterStyle: .questionMark,
+                quoteIdentifier: { $0 }, columnTypeNames: types
+            )
+        }
+        #expect(statements("SQL Server").keyWithTypedValues(in: ["id", "v"]) == "v")
+        #expect(statements("SQL Server").keyWithTypedValues(in: ["id"]) == nil)
+        #expect(statements("SQLite").keyWithTypedValues(in: ["v"]) == nil)
     }
 
     @Test("Blank text for a BIT column goes as empty text bound to the column")
@@ -118,5 +147,13 @@ struct SQLImportStatementsTests {
         #expect(statements().deleteAllRowsStatement() == "DELETE FROM \"t\"")
         let truncating = statements(rowDelete: { table, _ in "TRUNCATE TABLE \(table)" })
         #expect(truncating.deleteAllRowsStatement() == "TRUNCATE TABLE \"t\"")
+    }
+
+    @Test("Clearing columns touches only the rows that hold a value")
+    func clearColumns() {
+        #expect(statements().clearColumnsStatement(["a"]) == "UPDATE \"t\" SET \"a\" = NULL WHERE \"a\" IS NOT NULL")
+        #expect(statements().clearColumnsStatement(["a", "b"])
+            == "UPDATE \"t\" SET \"a\" = NULL, \"b\" = NULL WHERE \"a\" IS NOT NULL OR \"b\" IS NOT NULL")
+        #expect(statements().clearColumnsStatement([]) == nil)
     }
 }

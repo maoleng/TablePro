@@ -5,27 +5,23 @@
 
 import AppKit
 
-/// A top pane over a collapsible bottom pane, divider thin and remembered.
 @MainActor
 internal final class CollapsibleSplitController: ResizeCursorSplitViewController {
     nonisolated static let defaultTopMinimumThickness: CGFloat = 100
     nonisolated static let defaultBottomMinimumThickness: CGFloat = 150
 
-    /// What a split using the defaults needs before its own constraints become unsatisfiable.
-    /// An enclosing split whose pane hosts one of these must not promise less than this.
-    nonisolated static var combinedMinimumThickness: CGFloat {
-        defaultTopMinimumThickness + defaultBottomMinimumThickness + 10
-    }
+    // What the bottom pane takes the first time it opens, before anyone has dragged the divider.
+    nonisolated static let firstOpenShare: CGFloat = 0.58
 
     let topItem: NSSplitViewItem
     let bottomItem: NSSplitViewItem
-    /// The divider is draggable and double-clickable, so AppKit owns the collapsed state as much as the
-    /// owner does; a change the user makes is reported back rather than snapped away on the next update.
+    // AppKit owns the collapsed state as much as the owner does, so a user's change is reported, not snapped back.
     var onUserCollapseChange: ((Bool) -> Void)?
 
     private var lastCollapsedState: Bool
     private var collapseObservation: NSKeyValueObservation?
     private var isApplyingProgrammatically = false
+    private var hasBottomHeight: Bool
 
     init(
         top: NSViewController,
@@ -41,6 +37,9 @@ internal final class CollapsibleSplitController: ResizeCursorSplitViewController
         bottomItem.canCollapse = true
         bottomItem.minimumThickness = bottomMinimumThickness
         lastCollapsedState = isBottomCollapsed
+        // A saved height at the minimum is what AppKit opened the pane at, not one somebody chose.
+        let savedHeight = SplitViewAutosaveName.savedBottomHeight(autosaveName) ?? 0
+        hasBottomHeight = savedHeight > bottomMinimumThickness
         super.init(nibName: nil, bundle: nil)
 
         splitView.isVertical = false
@@ -56,6 +55,7 @@ internal final class CollapsibleSplitController: ResizeCursorSplitViewController
             MainActor.assumeIsolated {
                 guard let self, !self.isApplyingProgrammatically else { return }
                 self.lastCollapsedState = observedItem.isCollapsed
+                self.hasBottomHeight = self.hasBottomHeight || !observedItem.isCollapsed
                 self.onUserCollapseChange?(observedItem.isCollapsed)
             }
         }
@@ -69,11 +69,42 @@ internal final class CollapsibleSplitController: ResizeCursorSplitViewController
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        guard !hasBottomHeight, !bottomItem.isCollapsed, firstOpenHeight > bottomItem.minimumThickness else { return }
+        hasBottomHeight = true
+        splitView.setPosition(splitView.bounds.height - splitView.dividerThickness - firstOpenHeight, ofDividerAt: 0)
+    }
+
+    private var firstOpenHeight: CGFloat {
+        let height = splitView.bounds.height
+        return min(height * Self.firstOpenShare, height - topItem.minimumThickness - splitView.dividerThickness)
+    }
+
     func setBottomCollapsed(_ collapsed: Bool) {
         guard collapsed != lastCollapsedState else { return }
         lastCollapsedState = collapsed
         isApplyingProgrammatically = true
         defer { isApplyingProgrammatically = false }
-        bottomItem.animator().isCollapsed = collapsed
+        if collapsed || hasBottomHeight {
+            bottomItem.animator().isCollapsed = collapsed
+        } else {
+            openBottomForTheFirstTime()
+        }
+    }
+
+    // A pane nobody has sized has no height to return to, so AppKit opens it at its minimum, four rows of a result.
+    // The minimum is what it animates to, so it is the first height until the pane is open.
+    private func openBottomForTheFirstTime() {
+        hasBottomHeight = true
+        let minimum = bottomItem.minimumThickness
+        bottomItem.minimumThickness = max(minimum, firstOpenHeight)
+        NSAnimationContext.runAnimationGroup { _ in
+            bottomItem.animator().isCollapsed = false
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                self?.bottomItem.minimumThickness = minimum
+            }
+        }
     }
 }

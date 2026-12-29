@@ -10,6 +10,8 @@ import Combine
 @MainActor
 final class DataGridViewController: NSViewController, DataGridMountedView {
     private(set) var model: DataGridModel
+    // Bumped by adopt(). A sheet or file-panel callback that began under the outgoing model captures this and drops when it no longer matches, so a tab switch mid-sheet never confirms into the new model.
+    private(set) var adoptionEpoch = 0
     let presenter: DataGridCellPresenter
     let container = DataGridContainerView()
     let editingState = DataGridEditingState()
@@ -42,6 +44,7 @@ final class DataGridViewController: NSViewController, DataGridMountedView {
     var reorderToolTipOwner: NSString?
     var isFittingHeightScheduled = false
     var pendingPageReveal: NSRect?
+    var lastViewportHeight: CGFloat?
     var isRevealingInGrid = false
     var isLiveScrolling = false
     var isTrackingSelectionDrag = false
@@ -66,7 +69,7 @@ final class DataGridViewController: NSViewController, DataGridMountedView {
     var main: DataGridPane { container.main }
     var frozen: DataGridPane { container.frozen }
     var panes: [DataGridPane] { container.panes }
-    var gridHasFocus: Bool { container.gridHasFocus }
+    var gridHasFocus: Bool { container.gridHasFocus || model.configuration.drawsFocused }
 
     // A table that is not wrapping never sees heightOfRow, so it stays the fixed-pitch table it has always been.
     override func responds(to aSelector: Selector!) -> Bool {
@@ -107,6 +110,7 @@ final class DataGridViewController: NSViewController, DataGridMountedView {
         applyTableSettings()
         applyWrapMode()
         reloadAll()
+        updateEmptyStateView()
         needsViewportRestore = model.store.viewportAnchor != nil
         // Attaching publishes the summary state, which SwiftUI refuses inside the update that made this view.
         DispatchQueue.main.async { [weak self] in
@@ -119,9 +123,16 @@ final class DataGridViewController: NSViewController, DataGridMountedView {
     func adopt(_ newModel: DataGridModel) {
         guard newModel !== model else { return }
         _ = commitCellEditing()
+        // The value window follows rows of the outgoing model, which this grid stops hearing about.
+        releasePoppedOutEditor()
+        // Its Apply resolves the column against `self.model`, so a filter left open would hit the new model's column.
+        dismissValueFilterPopover()
+        // A value load in flight for the outgoing model must not run its command's retry against the new one.
+        menuState.loader.invalidate()
         saveViewportAnchor()
         model.detach(self)
         model = newModel
+        adoptionEpoch &+= 1
         presenter.adopt(newModel)
         drawnSelection = .empty
         resultColumnIDs = []
@@ -131,11 +142,17 @@ final class DataGridViewController: NSViewController, DataGridMountedView {
         pendingPageReveal = nil
         wrapState.geometry = nil
         mount()
+        // The summary state is shared across the tab models, so attach() no-ops on the swap; recompute for the new selection.
+        selectionSummaryTracker.selectionDidChange()
     }
+
+    // False once adopt() has swapped the model since `epoch` was captured: a sheet or file-panel callback that resolves through self.model must bail.
+    func isCurrentAdoption(_ epoch: Int) -> Bool { adoptionEpoch == epoch }
 
     // A new mount of the same model can arrive before this one goes, so only the current mount writes the anchor.
     func dismantle() {
         _ = commitCellEditing()
+        releasePoppedOutEditor()
         dismissValueFilterPopover()
         if model.mountedView === self {
             saveViewportAnchor()
@@ -187,6 +204,28 @@ final class DataGridViewController: NSViewController, DataGridMountedView {
     // MARK: - DataGridMountedView
 
     var isEditing: Bool { isEditingCell }
+    var holdsUnstagedDraft: Bool { editingState.poppedOutSession?.isEdited == true || holdsRefusedDraft }
+    var holdsRefusedDraft: Bool {
+        let state = editingState
+        return holdsRefusedCellText
+            || state.typedPopoverHoldsOwnDraft
+            || state.typedPopoverSession?.holdsUnstageableDraft == true && state.typedPopoverSpill == nil
+    }
+
+    // A cell editor's text the column takes no value from, as a NOT NULL UUID cell left empty: its commit would end
+    // the editor and beep, and the text would be gone with the cell still reading as unchanged.
+    private var holdsRefusedCellText: Bool {
+        guard let session = editingState.session else { return false }
+        let text: String
+        switch session.editor {
+        case .field:
+            text = currentFieldText()
+        case .textPopover:
+            guard let popover = editingState.textPopover else { return false }
+            text = popover.textView.string
+        }
+        return text != session.originalText && Self.refusesEntry(text, for: session.target, in: model)
+    }
 
     // An open context menu acts on the row ids it was built from, which a reload hands to other rows.
     var holdsTransientUI: Bool {

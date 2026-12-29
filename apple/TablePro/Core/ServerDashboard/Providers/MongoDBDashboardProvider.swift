@@ -126,7 +126,8 @@ struct MongoDBDashboardProvider: ServerDashboardQueryProvider {
                 duration: isActive ? DurationFormatting.string(seconds: secs) : "",
                 query: String(value(row, at: col["command"]).prefix(Self.queryTextLimit)),
                 canKill: false,
-                canCancel: isActive && !opid.isEmpty
+                canCancel: isActive && !opid.isEmpty,
+                activity: isActive ? .running : .idle
             )
         }
     }
@@ -200,7 +201,7 @@ struct MongoDBDashboardProvider: ServerDashboardQueryProvider {
         }
     }
 
-    /// `killOp` stops an operation and leaves its connection open, which is Cancel Query. MongoDB has
+    /// `killOp` stops an operation and leaves its connection open, which is Stop Query. MongoDB has
     /// no command that closes another client's connection.
     func cancelQuerySQL(processId: String) -> String? {
         guard acceptsProcessId(processId) else { return nil }

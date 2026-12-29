@@ -18,13 +18,6 @@ extension MainContentCoordinator {
         return model
     }
 
-    // Every place a Table Health tab goes away comes here, so no report keeps the bulk metadata lane after its tab.
-    func discardTableHealthModels(_ tabIds: [UUID]) {
-        for tabId in tabIds {
-            tableHealthModels.removeValue(forKey: tabId)?.cancel()
-        }
-    }
-
     // A table or schema rename or drop moves or removes history keys while the report on screen still names the
     // old objects: an ignored finding would show again and Ignore would write an id no run reports.
     func refreshTableHealth(inDatabase database: String) {
@@ -55,7 +48,7 @@ extension MainContentCoordinator {
         )
     }
 
-    // File > Export > Export Results… and the Actions menu land here for a Table Health tab.
+    // File > Export > Export Results… lands here for a Table Health tab.
     func openTableHealthExport(forTab tabId: UUID) {
         guard let model = tableHealthModels[tabId] else { return }
         openTableHealthExport(model)
@@ -85,9 +78,9 @@ extension MainContentCoordinator {
             do {
                 try await SQLFileService.writeFile(content: script, to: url, encoding: .utf8)
             } catch {
-                AlertHelper.showErrorSheet(
-                    title: String(localized: "Could Not Save the Fix Script"),
-                    message: error.localizedDescription,
+                AlertHelper.showError(
+                    error,
+                    title: String(localized: "Couldn't Save the Fix Script"),
                     window: self?.contentWindow
                 )
             }

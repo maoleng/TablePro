@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSDockTilePlugIn</key>
+	<string>TableProDockTile.docktileplugin</string>
 	<key>PostHogProjectKey</key>
 	<string>$(POSTHOG_PROJECT_KEY)</string>
 	<key>NSAppleScriptEnabled</key>
@@ -452,6 +454,16 @@
 			<string>com.tablepro.filter-row</string>
 			<key>UTTypeDescription</key>
 			<string>TablePro Filter Row</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.tablepro.dashboard-tile</string>
+			<key>UTTypeDescription</key>
+			<string>TablePro Dashboard Tile</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.data</string>

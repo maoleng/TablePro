@@ -4,7 +4,8 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:editor="using:TablePro.Editor"
-    xmlns:local="using:TablePro.App.Views">
+    xmlns:local="using:TablePro.App.Views"
+    xmlns:toolkit="using:CommunityToolkit.WinUI.Controls">
 
     <Grid>
         <!-- Vim's mode badge, colored by mode as the macOS editor bar colors it. -->
@@ -54,7 +55,12 @@
             IsDynamicOverflowEnabled="True"
             VerticalContentAlignment="Center">
             <CommandBar.Content>
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Grid VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
                     <!-- Shown while Vim mode is on: the mode, or the command line being typed, then the keys still pending. -->
                     <Border
                         x:Name="VimBadge"
@@ -69,6 +75,7 @@
                         <TextBlock
                             x:Name="VimModeText"
                             AutomationProperties.AutomationId="VimMode"
+                            AutomationProperties.LiveSetting="Assertive"
                             FontFamily="Cascadia Mono, Consolas"
                             FontWeight="SemiBold"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
@@ -76,6 +83,7 @@
                     </Border>
                     <TextBlock
                         x:Name="VimKeysText"
+                        Grid.Column="1"
                         Margin="8,0,0,0"
                         VerticalAlignment="Center"
                         AutomationProperties.AutomationId="VimKeys"
@@ -85,13 +93,17 @@
                         Visibility="Collapsed" />
                     <TextBlock
                         x:Name="StatusText"
+                        local:CutText.Tip="{x:Bind StatusText.Text, Mode=OneWay}"
+                        Grid.Column="2"
                         Margin="12,0"
                         VerticalAlignment="Center"
                         AutomationProperties.AutomationId="QueryStatus"
                         AutomationProperties.LiveSetting="Polite"
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                        Style="{StaticResource CaptionTextBlockStyle}" />
-                </StackPanel>
+                        Style="{StaticResource CaptionTextBlockStyle}"
+                        TextTrimming="CharacterEllipsis"
+                        TextWrapping="NoWrap" />
+                </Grid>
             </CommandBar.Content>
             <!-- Shown where the server has more than one database; its label and its menu are set in code. -->
             <AppBarButton
@@ -103,7 +115,9 @@
                 <AppBarButton.Icon><FontIcon Glyph="&#xE1D3;" /></AppBarButton.Icon>
             </AppBarButton>
             <AppBarButton x:Uid="RunButton" x:Name="RunButton" AutomationProperties.AutomationId="RunButton" Icon="Play" Click="OnRun" />
-            <AppBarButton x:Uid="StopButton" x:Name="StopButton" AutomationProperties.AutomationId="StopButton" Icon="Stop" IsEnabled="False" Click="OnStop" />
+            <AppBarButton x:Uid="StopButton" x:Name="StopButton" AutomationProperties.AutomationId="StopButton" IsEnabled="False" Click="OnStop">
+                <AppBarButton.Icon><FontIcon Glyph="&#xE15B;" /></AppBarButton.Icon>
+            </AppBarButton>
             <!-- Shown while the result's rows edit, as a table tab's; Ctrl+S in the grid saves them. -->
             <AppBarSeparator x:Name="EditSeparator" Visibility="Collapsed" />
             <AppBarButton x:Uid="SaveChangesButton" x:Name="SaveChangesButton" AutomationProperties.AutomationId="ResultSaveChangesButton" Icon="Save" IsEnabled="False" Click="OnSaveChanges" Visibility="Collapsed" />
@@ -113,50 +127,67 @@
 
         <editor:SqlEditor x:Name="SqlText" Grid.Row="1" AutomationProperties.AutomationId="SqlEditor" />
 
-        <StackPanel Grid.Row="2">
-            <InfoBar
-                x:Name="FileBar"
-                Margin="8,8,8,0"
-                AutomationProperties.AutomationId="FileChangedBar"
-                CloseButtonClick="OnFileBarClosed"
-                IsOpen="False"
-                Severity="Warning">
-                <InfoBar.ActionButton>
-                    <Button x:Name="FileBarButton" AutomationProperties.AutomationId="FileBarButton" Click="OnFileBarAction" />
-                </InfoBar.ActionButton>
-            </InfoBar>
+        <toolkit:GridSplitter
+            x:Uid="QuerySplitter"
+            Grid.Row="2"
+            Height="8"
+            HorizontalAlignment="Stretch"
+            AutomationProperties.AutomationId="QuerySplitter"
+            ResizeBehavior="PreviousAndNext"
+            ResizeDirection="Rows" />
 
-            <!-- The app ended without a close while this tab held a transaction, which the server then rolled back. -->
-            <InfoBar
-                x:Name="RolledBackBar"
-                Margin="8,8,8,0"
-                AutomationProperties.AutomationId="RolledBackBar"
-                Closed="OnRolledBackBarClosed"
-                IsOpen="False"
-                Severity="Warning"
-                Visibility="Collapsed" />
+        <Grid x:Name="ResultsPart" Grid.Row="3">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
 
-            <!-- The transaction lives on this tab's own connection, so its bar and its end are here. -->
-            <InfoBar
-                x:Name="TransactionBar"
-                Margin="8,8,8,0"
-                AutomationProperties.AutomationId="TransactionBar"
-                IsClosable="False"
-                IsOpen="False">
-                <InfoBar.Content>
-                    <StackPanel Margin="0,0,0,12" Orientation="Horizontal" Spacing="8">
-                        <Button
-                            x:Uid="CommitButton"
-                            x:Name="CommitButton"
-                            AutomationProperties.AutomationId="CommitButton"
-                            Click="OnCommit"
-                            Style="{StaticResource AccentButtonStyle}" />
-                        <Button x:Uid="RollBackButton" x:Name="RollBackButton" AutomationProperties.AutomationId="RollBackButton" Click="OnRollBack" />
-                    </StackPanel>
-                </InfoBar.Content>
-            </InfoBar>
-        </StackPanel>
+            <StackPanel>
+                <InfoBar
+                    x:Name="FileBar"
+                    Margin="8,8,8,0"
+                    AutomationProperties.AutomationId="FileChangedBar"
+                    CloseButtonClick="OnFileBarClosed"
+                    IsOpen="False"
+                    Severity="Warning">
+                    <InfoBar.ActionButton>
+                        <Button x:Name="FileBarButton" AutomationProperties.AutomationId="FileBarButton" Click="OnFileBarAction" />
+                    </InfoBar.ActionButton>
+                </InfoBar>
 
-        <local:ResultsPane x:Name="Results" Grid.Row="3" />
+                <!-- The app ended without a close while this tab held a transaction, which the server then rolled back. -->
+                <InfoBar
+                    x:Name="RolledBackBar"
+                    Margin="8,8,8,0"
+                    AutomationProperties.AutomationId="RolledBackBar"
+                    Closed="OnRolledBackBarClosed"
+                    IsOpen="False"
+                    Severity="Warning"
+                    Visibility="Collapsed" />
+
+                <!-- The transaction lives on this tab's own connection, so its bar and its end are here. -->
+                <InfoBar
+                    x:Name="TransactionBar"
+                    Margin="8,8,8,0"
+                    AutomationProperties.AutomationId="TransactionBar"
+                    AutomationProperties.LiveSetting="Polite"
+                    IsClosable="False"
+                    IsOpen="False">
+                    <InfoBar.Content>
+                        <StackPanel Margin="0,0,0,12" Orientation="Horizontal" Spacing="8">
+                            <Button
+                                x:Uid="CommitButton"
+                                x:Name="CommitButton"
+                                AutomationProperties.AutomationId="CommitButton"
+                                Click="OnCommit"
+                                Style="{StaticResource AccentButtonStyle}" />
+                            <Button x:Uid="RollBackButton" x:Name="RollBackButton" AutomationProperties.AutomationId="RollBackButton" Click="OnRollBack" />
+                        </StackPanel>
+                    </InfoBar.Content>
+                </InfoBar>
+            </StackPanel>
+
+            <local:ResultsPane x:Name="Results" Grid.Row="1" />
+        </Grid>
     </Grid>
 </UserControl>

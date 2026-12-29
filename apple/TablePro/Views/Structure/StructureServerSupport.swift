@@ -10,12 +10,14 @@ struct StructureServerSupport: Equatable, Sendable {
     let unsupportedColumnFields: Set<StructureColumnField>
     let unsupportedIndexTypes: Set<String>
 
-    /// Why this server has no check constraints, even though the engine does. The engine's
-    /// capability flags describe its newest release, and MySQL before 8.0.16 and MariaDB before
-    /// 10.2.1 accept a `CHECK` clause and discard it.
+    // The engine's flags describe its newest release; MySQL before 8.0.16 and MariaDB before 10.2.1 discard a CHECK.
     let checkConstraintRefusal: String?
 
+    // The engine reorders columns, but not on the connected server's release.
+    let columnReorderRefusal: String?
+
     let offersStorageParts: Bool
+    let offersTableAccess: Bool
 
     static let unrestricted = StructureServerSupport(unsupportedColumnFields: [], unsupportedIndexTypes: [])
 
@@ -23,12 +25,16 @@ struct StructureServerSupport: Equatable, Sendable {
         unsupportedColumnFields: Set<StructureColumnField>,
         unsupportedIndexTypes: Set<String>,
         checkConstraintRefusal: String? = nil,
-        offersStorageParts: Bool = false
+        columnReorderRefusal: String? = nil,
+        offersStorageParts: Bool = false,
+        offersTableAccess: Bool = false
     ) {
         self.unsupportedColumnFields = unsupportedColumnFields
         self.unsupportedIndexTypes = Set(unsupportedIndexTypes.map { $0.uppercased() })
         self.checkConstraintRefusal = checkConstraintRefusal
+        self.columnReorderRefusal = columnReorderRefusal
         self.offersStorageParts = offersStorageParts
+        self.offersTableAccess = offersTableAccess
     }
 
     init(driver: (any DatabaseDriver)?) {
@@ -40,7 +46,9 @@ struct StructureServerSupport: Equatable, Sendable {
             unsupportedColumnFields: driver.unsupportedStructureColumnFields,
             unsupportedIndexTypes: driver.unsupportedIndexTypes,
             checkConstraintRefusal: driver.checkConstraintRefusal,
-            offersStorageParts: driver.plugin is any PluginStorageParts
+            columnReorderRefusal: driver.plugin?.schemaOperationRefusal(.reorderColumns),
+            offersStorageParts: driver.plugin is any PluginStorageParts,
+            offersTableAccess: driver.plugin is any PluginTableAccess
         )
     }
 
@@ -53,7 +61,7 @@ struct StructureServerSupport: Equatable, Sendable {
         !unsupportedColumnFields.contains(field)
     }
 
-    /// Exhaustive on purpose: a new tab has to state whether this server can refuse it.
+    // Exhaustive on purpose: a new tab has to state whether this server can refuse it.
     func offers(_ tab: StructureSection) -> Bool {
         switch tab {
         case .checkConstraints:
@@ -69,9 +77,7 @@ struct StructureServerSupport: Equatable, Sendable {
         types.filter { !unsupportedIndexTypes.contains($0.rawValue) }
     }
 
-    /// The Type list for one index: the known types this server offers, then the index's own type
-    /// where it is not among them. A `CLUSTERED`, `DATA_SKIPPING` or `HNSW` row otherwise holds a
-    /// value no menu item matches, and the inspector's picker shows nothing selected.
+    // The index's own type is kept when the server does not offer it, or a `CLUSTERED` or `HNSW` row shows no selection.
     func indexTypeChoices(
         keeping current: EditableIndexDefinition.IndexType
     ) -> [EditableIndexDefinition.IndexType] {

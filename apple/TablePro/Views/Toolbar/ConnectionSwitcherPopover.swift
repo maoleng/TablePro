@@ -14,19 +14,46 @@ enum ConnectionSwitcherFilter {
     // A file connection's database is a whole path, which a short query matches letter by letter.
     private static let hostOrDatabaseWeight = 0.6
 
-    static func matches(_ connection: DatabaseConnection, query: String) -> Bool {
+    // What the Welcome search reads beyond name, host and database. A tag or a group is found by its
+    // own name, so each is a candidate of its own.
+    struct Context {
+        var tagNames: [UUID: String] = [:]
+        var groupPaths: [UUID: [String]] = [:]
+
+        static let empty = Context()
+
+        init() {}
+
+        init(tags: [ConnectionTag], groups: [ConnectionGroup]) {
+            tagNames = Dictionary(tags.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+            let graph = LibraryGroupGraph(groups: groups)
+            groupPaths = Dictionary(
+                groups.map { ($0.id, graph.pathNames(to: $0.id)) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        }
+
+        func secondaryFields(of connection: DatabaseConnection) -> [String] {
+            let path = connection.groupId.flatMap { groupPaths[$0] } ?? []
+            return [connection.host, connection.database, connection.username, connection.libraryTypeName]
+                + connection.tagIds.compactMap { tagNames[$0] }
+                + path
+                + (path.count > 1 ? [path.joined(separator: " ")] : [])
+        }
+    }
+
+    static func matches(_ connection: DatabaseConnection, query: String, context: Context = .empty) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return true }
         return FuzzyMatcher.matches(query: trimmed, candidate: connection.name)
-            || FuzzyMatcher.matches(query: trimmed, candidate: connection.host)
-            || FuzzyMatcher.matches(query: trimmed, candidate: connection.database)
+            || context.secondaryFields(of: connection).contains { FuzzyMatcher.matches(query: trimmed, candidate: $0) }
     }
 
-    static func score(_ connection: DatabaseConnection, query: String) -> Double? {
+    static func score(_ connection: DatabaseConnection, query: String, context: Context = .empty) -> Double? {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         let nameScore = FuzzyMatcher.match(query: trimmed, candidate: connection.name).map { Double($0.score) }
-        let otherScores = [connection.host, connection.database].compactMap { candidate in
+        let otherScores = context.secondaryFields(of: connection).compactMap { candidate in
             FuzzyMatcher.match(query: trimmed, candidate: candidate).map { Double($0.score) * hostOrDatabaseWeight }
         }
         return ([nameScore].compactMap { $0 } + otherScores).max()
@@ -42,13 +69,18 @@ enum ConnectionSwitcherSelection {
     }
 
     // Never the row selected before the query: it can still match through its database path.
-    static func preferred(in entries: [ConnectionSwitcherEntry], query: String, current: UUID?) -> UUID? {
+    static func preferred(
+        in entries: [ConnectionSwitcherEntry],
+        query: String,
+        current: UUID?,
+        context: ConnectionSwitcherFilter.Context = .empty
+    ) -> UUID? {
         guard !query.trimmingCharacters(in: .whitespaces).isEmpty else {
             return entries.first { $0.id == current }?.id ?? entries.first?.id
         }
         var best: (id: UUID, score: Double)?
         for entry in entries {
-            guard let score = ConnectionSwitcherFilter.score(entry.connection, query: query),
+            guard let score = ConnectionSwitcherFilter.score(entry.connection, query: query, context: context),
                   score > (best?.score ?? -.infinity) else { continue }
             best = (entry.id, score)
         }
@@ -90,28 +122,19 @@ struct ConnectionSwitcherPopover: View {
 
     let purpose: ConnectionSwitcherPurpose
 
-    @State private var savedConnections: [DatabaseConnection] = []
-    @State private var groups: [ConnectionGroup] = []
-    @State private var tags: [ConnectionTag] = []
-    @State private var hostedWithoutSession: [DatabaseConnection] = []
-    @State private var statuses: [UUID: ConnectionDisplayStatus] = [:]
+    // Read when the view is made: the panel takes its size before the view appears, so a list loaded later would resize it.
+    @State private var library = ConnectionSwitcherLibrary.current()
     @State private var selectedConnectionId: UUID?
     @State private var searchText = ""
 
-    /// One declaration, read by this view's own frame and by whoever presents it, so the
-    /// surface and its host can never disagree about how big it is.
-    static let contentSize = NSSize(width: 400, height: 460)
+    private var savedConnections: [DatabaseConnection] { library.savedConnections }
+    private var groups: [ConnectionGroup] { library.groups }
+    private var tags: [ConnectionTag] { library.tags }
+    private var hostedWithoutSession: [DatabaseConnection] { library.hostedWithoutSession }
+    private var statuses: [UUID: ConnectionDisplayStatus] { library.statuses }
 
     private var activeSessions: [UUID: ConnectionSession] {
         databaseManager.activeSessions
-    }
-
-    // A connection dialing, lost or failed keeps a footer saying so after its session has gone.
-    private var currentConnection: DatabaseConnection? {
-        guard let id = currentConnectionId else { return nil }
-        if let session = activeSessions[id] { return session.connection }
-        guard ConnectionStatusPresentation(statuses[id] ?? .notConnected).symbol != nil else { return nil }
-        return hostedWithoutSession.first { $0.id == id } ?? savedConnections.first { $0.id == id }
     }
 
     private var sortedSessions: [ConnectionSession] {
@@ -151,11 +174,17 @@ struct ConnectionSwitcherPopover: View {
     }
 
     private var filteredOpen: [ConnectionSwitcherEntry] {
-        openEntries.filter { ConnectionSwitcherFilter.matches($0.connection, query: searchText) }
+        let context = filterContext
+        return openEntries.filter { ConnectionSwitcherFilter.matches($0.connection, query: searchText, context: context) }
     }
 
     private var filteredSaved: [DatabaseConnection] {
-        inactiveSaved.filter { ConnectionSwitcherFilter.matches($0, query: searchText) }
+        let context = filterContext
+        return inactiveSaved.filter { ConnectionSwitcherFilter.matches($0, query: searchText, context: context) }
+    }
+
+    private var filterContext: ConnectionSwitcherFilter.Context {
+        ConnectionSwitcherFilter.Context(tags: tags, groups: groups)
     }
 
     private var orderedIds: [UUID] {
@@ -191,19 +220,11 @@ struct ConnectionSwitcherPopover: View {
             if movedTabTitle == nil {
                 Divider()
 
-                ConnectionActivityFooter(
-                    connection: currentConnection,
-                    status: currentConnectionId.flatMap { statuses[$0] } ?? .notConnected
-                )
-
-                Divider()
-
                 manageButton
             }
         }
-        .frame(width: Self.contentSize.width, height: Self.contentSize.height)
+        .frame(width: ConnectionSwitcherSizing.width)
         .onAppear {
-            reload()
             if selectedConnectionId == nil {
                 selectPreferred()
             }
@@ -230,6 +251,10 @@ struct ConnectionSwitcherPopover: View {
             reload()
             settleSelection()
         }
+        .onReceive(ConnectionScope.shared.scopedSetChanged) { _ in
+            reload()
+            settleSelection()
+        }
         .onChange(of: searchText) { _ in
             selectPreferred()
         }
@@ -251,11 +276,12 @@ struct ConnectionSwitcherPopover: View {
     private var searchField: some View {
         NativeSearchField(
             text: $searchText,
-            placeholder: String(localized: "Search connections"),
+            placeholder: String(localized: "Search"),
             onMoveUp: { moveSelection(by: -1) },
             onMoveDown: { moveSelection(by: 1) },
             onSubmit: { activateSelected() },
-            focusOnAppear: true
+            focusOnAppear: true,
+            accessibilityIdentifier: "connection-switcher-search"
         )
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -263,10 +289,13 @@ struct ConnectionSwitcherPopover: View {
 
     @ViewBuilder
     private var content: some View {
-        if orderedIds.isEmpty {
+        let sections = self.sections
+        if sections.allSatisfy({ $0.items.isEmpty }) {
             emptyState
+                .frame(height: ConnectionSwitcherSizing.stateHeight)
         } else {
-            list
+            list(sections)
+                .frame(height: ConnectionSwitcherSizing.listHeight(for: sections))
         }
     }
 
@@ -289,60 +318,50 @@ struct ConnectionSwitcherPopover: View {
 
     /// The search field keeps focus for the whole flow, so the list is a presentation of that
     /// field's selection rather than a second focusable control. See `FieldDrivenList`.
-    private var list: some View {
+    private func list(_ sections: [FieldDrivenListSection<ConnectionSwitcherEntry>]) -> some View {
         FieldDrivenList(
             sections: sections,
             selection: Binding(
                 get: { selectedConnectionId.map { [$0] } ?? [] },
                 set: { selectedConnectionId = $0.first }
             ),
-            rowHeight: 40,
-            usesSourceListStyle: true,
+            accessibilityLabel: String(localized: "Connections"),
+            rowHeight: ConnectionSwitcherSizing.rowHeight,
             onSingleClickAction: { activate(connectionId: $0) },
             onPrimaryAction: { activate(connectionId: $0) },
             row: { entry in
                 connectionRow(entry)
             }
         )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity)
     }
 
+    @ViewBuilder
     private var emptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-            if searchText.isEmpty {
-                Text(String(localized: "No connections"))
-                    .font(.callout.weight(.medium))
-            } else {
-                Text(String(format: String(localized: "No connections match “%@”"), searchText))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
+        if searchText.isEmpty {
+            StatePane(.empty(PaneState.Empty(
+                title: String(localized: "No Connections"),
+                message: String(localized: "Connections you add in the Welcome window show here."),
+                systemImage: "server.rack"
+            )))
+        } else {
+            StatePane(.filteredEmpty(subject: searchText, clear: { searchText = "" }, edit: nil))
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 12)
     }
 
+    // The library's own command, as a borderless button in the bar under the list rather than a row drawn to look like one.
     private var manageButton: some View {
-        Button {
-            dismiss()
-            WindowOpener.shared.openWelcome()
-        } label: {
-            HStack {
-                Image(systemName: "gear")
-                    .foregroundStyle(.secondary)
-                Text("Manage Connections…")
-                    .foregroundStyle(.primary)
-                Spacer()
+        HStack {
+            Button(String(localized: "Manage Connections")) {
+                dismiss()
+                WindowOpener.shared.openWelcome()
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .contentShape(Rectangle())
+            .buttonStyle(.borderless)
+            .accessibilityIdentifier("connection-switcher-manage")
+            Spacer()
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 
     private func connectionRow(_ entry: ConnectionSwitcherEntry) -> some View {
@@ -362,7 +381,10 @@ struct ConnectionSwitcherPopover: View {
                     Text(connection.name)
                         .font(.body.weight(entry.isActive ? .semibold : .regular))
                         .lineLimit(1)
-                    ConnectionEnvironmentLabel(environment: ConnectionEnvironment.stored(in: connection.additionalFields))
+                    ConnectionEnvironmentLabel(
+                        environment: ConnectionEnvironment.stored(in: connection.additionalFields),
+                        safeMode: connection.safeModeLevel
+                    )
                 }
 
                 HStack(spacing: 6) {
@@ -395,27 +417,17 @@ struct ConnectionSwitcherPopover: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .contentShape(Rectangle())
-        .help(connection.type.displayName)
+        .help(server(of: connection.id)?.text ?? connection.type.displayName)
+    }
+
+    private func server(of connectionId: UUID) -> ServerIdentityPresentation? {
+        activeSessions[connectionId]?.driver?.serverIdentity.map(ServerIdentityPresentation.init)
     }
 
     // MARK: - Selection
 
     private func reload() {
-        let saved = ConnectionStorage.shared.loadConnections()
-        savedConnections = saved
-        groups = GroupStorage.shared.loadGroups()
-        tags = TagStorage.shared.loadTags()
-
-        let hosted = WindowManager.shared.hostedWorkspaces()
-        hostedWithoutSession = ConnectionSwitcherSections.hostedWithoutSession(
-            workspaces: hosted.map { ($0.connectionId, $0.connection) },
-            sessionIds: Set(databaseManager.activeSessions.keys),
-            saved: saved
-        )
-        let openIds = Set(databaseManager.activeSessions.keys).union(hosted.map(\.connectionId))
-        statuses = openIds.reduce(into: [:]) { result, id in
-            result[id] = ConnectionStatusResolver.status(for: id)
-        }
+        library = .current()
     }
 
     private func settleSelection() {
@@ -428,7 +440,8 @@ struct ConnectionSwitcherPopover: View {
         selectedConnectionId = ConnectionSwitcherSelection.preferred(
             in: sections.flatMap(\.items),
             query: searchText,
-            current: currentConnectionId
+            current: currentConnectionId,
+            context: filterContext
         )
     }
 
@@ -458,6 +471,7 @@ struct ConnectionSwitcherPopover: View {
     /// one between windows belongs to the connections strip, which owns that arrangement.
     private func switchTo(connectionId: UUID) {
         let opensNewWindow = NSApp.currentEvent?.modifierFlags.contains(.command) == true
+        let name = sections.flatMap(\.items).first { $0.id == connectionId }?.connection.name
         dismiss()
         Task {
             do {
@@ -471,9 +485,9 @@ struct ConnectionSwitcherPopover: View {
                 await MainActor.run {
                     // A connect failure reports inline in the window's pane; only a failure to open one does here.
                     guard !WindowManager.shared.hasOpenWindow(for: connectionId) else { return }
-                    AlertHelper.showErrorSheet(
-                        title: String(localized: "Connection Failed"),
-                        message: error.localizedDescription,
+                    AlertHelper.showError(
+                        error,
+                        title: ConnectionFailureClassifier.alertTitle(connectionName: name),
                         window: NSApp.keyWindow
                     )
                 }
@@ -482,9 +496,67 @@ struct ConnectionSwitcherPopover: View {
     }
 }
 
+// MARK: - Library
+
+// What the switcher lists besides the live sessions, read from the stores and the open windows.
+private struct ConnectionSwitcherLibrary {
+    let savedConnections: [DatabaseConnection]
+    let groups: [ConnectionGroup]
+    let tags: [ConnectionTag]
+    let hostedWithoutSession: [DatabaseConnection]
+    let statuses: [UUID: ConnectionDisplayStatus]
+
+    @MainActor
+    static func current() -> ConnectionSwitcherLibrary {
+        let saved = ConnectionStorage.shared.loadConnections()
+        let groups = GroupStorage.shared.loadGroups()
+        let hosted = WindowManager.shared.hostedWorkspaces()
+        let sessionIds = Set(DatabaseManager.shared.activeSessions.keys)
+        return ConnectionSwitcherLibrary(
+            savedConnections: ConnectionSwitcherSections.listedSaved(saved, groups: groups, scope: .shared),
+            groups: groups,
+            tags: TagStorage.shared.loadTags(),
+            hostedWithoutSession: ConnectionSwitcherSections.hostedWithoutSession(
+                workspaces: hosted.map { ($0.connectionId, $0.connection) },
+                sessionIds: sessionIds,
+                saved: saved
+            ),
+            statuses: sessionIds.union(hosted.map(\.connectionId)).reduce(into: [:]) { result, id in
+                result[id] = ConnectionStatusResolver.status(for: id)
+            }
+        )
+    }
+}
+
+// MARK: - Sizing
+
+// As tall as its rows, up to a cap where the list starts to scroll, like the database switcher (HIG Popovers).
+internal enum ConnectionSwitcherSizing {
+    static let width: CGFloat = 400
+    static let rowHeight: CGFloat = 40
+    static let stateHeight: CGFloat = 220
+    // With the search field above and the button below, the whole chooser stays within 460 points.
+    static let maximumListHeight: CGFloat = 380
+
+    static func listHeight<Item: Identifiable>(for sections: [FieldDrivenListSection<Item>]) -> CGFloat {
+        min(FieldDrivenListSizing.contentHeight(of: sections, rowHeight: rowHeight), maximumListHeight)
+    }
+}
+
 // MARK: - Sections
 
 internal enum ConnectionSwitcherSections {
+    // The saved rows follow the active project. An open connection is listed from its session or its
+    // window, never from here, so the one on screen stays in the list whatever project is active.
+    @MainActor
+    internal static func listedSaved(
+        _ saved: [DatabaseConnection],
+        groups: [ConnectionGroup],
+        scope: ConnectionScope
+    ) -> [DatabaseConnection] {
+        scope.scoped(connections: saved, groups: groups).connections
+    }
+
     /// `excluding` drops one connection before Recent is capped, so the cap counts only rows that
     /// can be shown.
     internal static func build(
@@ -532,7 +604,7 @@ internal enum ConnectionSwitcherSections {
         var sections = [
             FieldDrivenListSection(
                 id: "active",
-                title: String(localized: "ACTIVE CONNECTIONS"),
+                title: String(localized: "Active Connections"),
                 items: listedActive
             ),
         ]
@@ -541,7 +613,7 @@ internal enum ConnectionSwitcherSections {
             sections.append(
                 FieldDrivenListSection(
                     id: "saved",
-                    title: String(localized: "SAVED CONNECTIONS"),
+                    title: String(localized: "Saved Connections"),
                     items: listedSaved.map(entry)
                 )
             )
@@ -551,14 +623,14 @@ internal enum ConnectionSwitcherSections {
         if !listedFavorites.isEmpty {
             sections.append(FieldDrivenListSection(
                 id: "favorites",
-                title: String(localized: "FAVORITES"),
+                title: String(localized: "Favorites"),
                 items: listedFavorites.map(entry)
             ))
         }
         if !listedRecent.isEmpty {
             sections.append(FieldDrivenListSection(
                 id: "recent",
-                title: String(localized: "RECENT"),
+                title: String(localized: "Recent"),
                 items: listedRecent.map(entry)
             ))
         }
@@ -583,7 +655,7 @@ internal enum ConnectionSwitcherSections {
             sections.append(
                 FieldDrivenListSection(
                     id: "group-\(flat.id)",
-                    title: names.joined(separator: " / ").localizedUppercase,
+                    title: names.joined(separator: " / "),
                     items: connections.map(entry)
                 )
             )
@@ -597,7 +669,7 @@ internal enum ConnectionSwitcherSections {
         sections.append(
             FieldDrivenListSection(
                 id: "ungrouped",
-                title: hasGroups ? String(localized: "UNGROUPED") : String(localized: "SAVED CONNECTIONS"),
+                title: hasGroups ? String(localized: "Ungrouped") : String(localized: "Saved Connections"),
                 items: ungrouped.map(entry)
             )
         )

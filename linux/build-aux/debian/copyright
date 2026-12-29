@@ -7,7 +7,8 @@ Comment: linux/build-aux/packaging/license_metadata.py writes this file. The
  which holds all of Cargo.lock, whatever the target or dependency kind,
  with the license files each crate ships. The code a crate carries from
  another project follows, from linux/build-aux/about/source.json and
- linux/build-aux/about/bundled.
+ linux/build-aux/about/bundled, then the tarballs a crate of the
+ workspace builds from, which the vendor tarball also holds.
 
 Files: *
 Copyright: TablePro Authors
@@ -680,6 +681,21 @@ License: CC0-1.0
  On Debian systems, the complete text of the CC0 1.0 Universal license
  can be found in "/usr/share/common-licenses/CC0-1.0".
 
+Files: core/resources/Chinook.sqlite
+Copyright: 2008-2024 Luis Rocha
+License: Expat
+ Chinook Database
+ --------------------------------------
+ Copyright (c) 2008-2024 Luis Rocha
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+ to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 Files: vendor/adler2-2.0.1/*
 Copyright: Jonas Schievink <jonasschievink@gmail.com>
 License: 0BSD or Apache-2.0 or Expat
@@ -1045,10 +1061,15 @@ Files: vendor/aho-corasick-1.1.5/*
  vendor/csv-1.4.0/*
  vendor/csv-core-0.1.13/*
  vendor/jiff-0.2.37/*
+ vendor/jiff-1.1.1/*
  vendor/jiff-core-0.1.1/*
+ vendor/jiff-core-1.1.1/*
  vendor/jiff-static-0.2.37/*
+ vendor/jiff-static-1.1.1/*
  vendor/jiff-tzdb-0.1.8/*
+ vendor/jiff-tzdb-1.0.0/*
  vendor/jiff-tzdb-platform-0.1.3/*
+ vendor/jiff-tzdb-platform-1.0.0/*
  vendor/memchr-2.8.3/*
  vendor/walkdir-2.5.0/*
 Copyright: 2015 Andrew Gallant
@@ -1103,6 +1124,31 @@ License: Expat or Unlicense
  OTHER DEALINGS IN THE SOFTWARE.
  .
  For more information, please refer to <http://unlicense.org/>
+
+Files: vendor/alloca-0.4.0/*
+Copyright: 2021 Adel Prokurov
+License: Expat
+ MIT License
+ .
+ Copyright (c) 2021 Adel Prokurov
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 
 Files: vendor/allocator-api2-0.2.21/*
 Copyright: Zakarum <zaq.dev@icloud.com>
@@ -1173,13 +1219,15 @@ License: Apache-2.0 or Expat
  IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
  CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+Files: vendor/anes-0.1.6/*
+Copyright: Robert Vojta <rvojta@me.com>
+License: Apache-2.0 or Expat
+
 Files: vendor/anstyle-1.0.14/*
  vendor/env_filter-2.0.0/*
  vendor/env_logger-0.11.11/*
  vendor/serde_spanned-1.1.1/*
- vendor/toml-0.9.12+spec-1.1.0/*
  vendor/toml-1.1.6+spec-1.1.0/*
- vendor/toml_datetime-0.7.5+spec-1.1.0/*
  vendor/toml_datetime-1.1.1+spec-1.1.0/*
  vendor/toml_edit-0.25.15+spec-1.1.0/*
  vendor/toml_parser-1.1.3+spec-1.1.0/*
@@ -1419,14 +1467,15 @@ License: Apache-2.0 or Expat or Zlib
  3. This notice may not be removed or altered from any source distribution.
 
 Files: vendor/argon2-0.6.0/*
- vendor/crypto-bigint-0.7.9/*
+ vendor/crypto-bigint-0.7.11/*
  vendor/phc-0.6.1/*
+ vendor/pkcs1-0.8.0/*
  vendor/pkcs5-0.8.1/*
  vendor/scrypt-0.12.0/*
  vendor/sec1-0.8.1/*
- vendor/spki-0.8.0/*
+ vendor/spki-0.8.1/*
  vendor/ssh-encoding-0.3.0/*
- vendor/ssh-key-0.7.0-rc.11/*
+ vendor/ssh-key-0.7.0-rc.12/*
 Copyright: 2021-2026 The RustCrypto Project Developers
 License: Apache-2.0 or Expat
  On Debian systems, the complete text of the Apache License, Version 2.0
@@ -1620,7 +1669,7 @@ License: Apache-2.0 and Expat
   * Copyright Jörn Horstmann
   * https://github.com/jhorstmann/compact-thrift
 
-Files: vendor/ashpd-0.13.13/*
+Files: vendor/ashpd-0.14.3/*
 Copyright: 2020 Bilal Elmoussaoui
 License: Expat
  MIT License
@@ -1645,9 +1694,10 @@ License: Expat
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 
-Files: vendor/askama-0.14.0/*
- vendor/askama_derive-0.14.0/*
- vendor/askama_parser-0.14.0/*
+Files: vendor/askama-0.16.1/*
+ vendor/askama_derive-0.16.1/*
+ vendor/askama_macros-0.16.1/*
+ vendor/askama_parser-0.16.1/*
 Copyright: 2017-2020 Dirkjan Ochtman
 License: Apache-2.0 or Expat
  On Debian systems, the complete text of the Apache License, Version 2.0
@@ -4134,7 +4184,7 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
-Files: vendor/cargo-platform-0.1.9/*
+Files: vendor/cargo-platform-0.3.5/*
 Copyright: the cargo-platform authors
 License: Apache-2.0 or Expat
  On Debian systems, the complete text of the Apache License, Version 2.0
@@ -4189,7 +4239,7 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
-Files: vendor/cargo_metadata-0.19.2/*
+Files: vendor/cargo_metadata-0.23.1/*
 Copyright: Oliver Schneider <git-spam-no-reply9815368754983@oli-obk.de>
 License: Expat
  Permission is hereby granted, free of charge, to any
@@ -4613,6 +4663,39 @@ License: Apache-2.0 or Expat
  See the License for the specific language governing permissions and
  limitations under the License.
  ~~~~
+
+Files: vendor/ciborium-0.2.2/*
+ vendor/ciborium-io-0.2.2/*
+ vendor/ciborium-ll-0.2.2/*
+Copyright: Nathaniel McCallum <npmccallum@profian.com>
+License: Apache-2.0
+ On Debian systems, the complete text of the Apache License, Version 2.0
+ can be found in "/usr/share/common-licenses/Apache-2.0".
+ .
+    APPENDIX: How to apply the Apache License to your work.
+ .
+       To apply the Apache License to your work, attach the following
+       boilerplate notice, with the fields enclosed by brackets "[]"
+       replaced with your own identifying information. (Don't include
+       the brackets!)  The text should be enclosed in the appropriate
+       comment syntax for the file format. We also recommend that a
+       file or class name and description of purpose be included on the
+       same "printed page" as the copyright notice for easier
+       identification within third-party archives.
+ .
+    Copyright [yyyy] [name of copyright owner]
+ .
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+ .
+        http://www.apache.org/licenses/LICENSE-2.0
+ .
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
 
 Files: vendor/cipher-0.4.4/*
 Copyright: 2016-2020 RustCrypto Developers
@@ -5634,6 +5717,64 @@ License: Apache-2.0 or Expat
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 
+Files: vendor/criterion-0.8.2/*
+ vendor/criterion-plot-0.8.2/*
+Copyright: 2014 Jorge Aparicio
+License: Apache-2.0 or Expat
+ On Debian systems, the complete text of the Apache License, Version 2.0
+ can be found in "/usr/share/common-licenses/Apache-2.0".
+ .
+ APPENDIX: How to apply the Apache License to your work.
+ .
+    To apply the Apache License to your work, attach the following
+    boilerplate notice, with the fields enclosed by brackets "[]"
+    replaced with your own identifying information. (Don't include
+    the brackets!)  The text should be enclosed in the appropriate
+    comment syntax for the file format. We also recommend that a
+    file or class name and description of purpose be included on the
+    same "printed page" as the copyright notice for easier
+    identification within third-party archives.
+ .
+ Copyright [yyyy] [name of copyright owner]
+ .
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+ .
+         http://www.apache.org/licenses/LICENSE-2.0
+ .
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+ .
+ Copyright (c) 2014 Jorge Aparicio
+ .
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
 Files: vendor/critical-section-1.2.0/*
 Copyright: 2022 The critical-section authors
 License: Apache-2.0 or Expat
@@ -6501,11 +6642,12 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
-Files: vendor/curve25519-dalek-5.0.0/*
+Files: vendor/curve25519-dalek-5.1.0/*
 Copyright: 2012 The Go Authors. All rights reserved.
  2019 Bas Westerbaan
  2016-2021 isis agora lovecruft. All rights reserved.
  2016-2021 Henry de Valence. All rights reserved.
+ 2025-2026 The Beneficial AI Foundation. All rights reserved.
 License: BSD-3-Clause
  # Go ed25519
  .
@@ -6573,6 +6715,7 @@ License: BSD-3-Clause
  .
  Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
  Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+ Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
  .
  Redistribution and use in source and binary forms, with or without
  modification, are permitted provided that the following conditions are
@@ -7217,7 +7360,6 @@ License: Apache-2.0 or Expat
  DEALINGS IN THE SOFTWARE.
 
 Files: vendor/digest-0.10.7/*
- vendor/hmac-0.12.1/*
  vendor/hmac-0.13.0/*
 Copyright: 2017 Artyom Pavlov
 License: Apache-2.0 or Expat
@@ -7655,7 +7797,7 @@ License: Apache-2.0 or CC0-1.0 or MIT-0
      party to this document and has no duty or obligation with respect to
      this CC0 or use of the Work.
 
-Files: vendor/ecdsa-0.17.0/*
+Files: vendor/ecdsa-0.17.1/*
  vendor/ed25519-3.0.0/*
  vendor/rfc6979-0.6.0/*
 Copyright: 2018-2022 RustCrypto Developers
@@ -7811,7 +7953,7 @@ License: Apache-2.0 or Expat
 
 Files: vendor/elliptic-curve-0.14.3/*
  vendor/p256-0.14.0/*
- vendor/p521-0.14.0/*
+ vendor/p521-0.14.1/*
  vendor/password-hash-0.6.1/*
 Copyright: 2020-2026 RustCrypto Developers
 License: Apache-2.0 or Expat
@@ -8609,7 +8751,7 @@ License: Apache-2.0 or BSD-1-Clause or Expat
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 
-Files: vendor/field-offset-0.3.6/*
+Files: vendor/field-offset-0.3.8/*
 Copyright: 2016-2021 Diggory Blake, and other contributors.
 License: Apache-2.0 or Expat
  On Debian systems, the complete text of the Apache License, Version 2.0
@@ -9045,7 +9187,7 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
-Files: vendor/fs-err-2.11.0/*
+Files: vendor/fs-err-3.3.3/*
 Copyright: Andrew Hickman <andrew.hickman1@sky.com>
 License: Apache-2.0 or Expat
  On Debian systems, the complete text of the Apache License, Version 2.0
@@ -9276,7 +9418,6 @@ License: Apache-2.0 or Expat
  DEALINGS IN THE SOFTWARE.
 
 Files: vendor/generic-array-0.14.7/*
- vendor/generic-array-1.4.5/*
 Copyright: 2015 Bartłomiej Kamiński
 License: Expat
  The MIT License (MIT)
@@ -11232,8 +11373,7 @@ License: Apache-2.0 or Expat
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 
-Files: vendor/hkdf-0.12.4/*
- vendor/hkdf-0.13.0/*
+Files: vendor/hkdf-0.13.0/*
 Copyright: 2015-2018 Vlad Filippov
  2018-2021 RustCrypto Developers
 License: Apache-2.0 or Expat
@@ -11617,7 +11757,7 @@ License: Expat
  THE SOFTWARE.
 
 Files: vendor/hyper-rustls-0.27.9/*
- vendor/rustls-0.23.46/*
+ vendor/rustls-0.23.49/*
 Copyright: 2016, Joseph Birr-Pixton <jpixton@gmail.com>
  2016 Joseph Birr-Pixton <jpixton@gmail.com>
 License: Apache-2.0 or ISC or Expat
@@ -12852,7 +12992,7 @@ License: Expat
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 
-Files: vendor/libc-0.2.189/*
+Files: vendor/libc-0.2.192/*
 Copyright: The Rust Project Developers
 License: Apache-2.0 or Expat
  On Debian systems, the complete text of the Apache License, Version 2.0
@@ -13571,71 +13711,9 @@ License: BSD-3-Clause and Expat
  OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-Files: vendor/md-5-0.10.6/*
- vendor/sha2-0.10.9/*
-Copyright: 2006-2009 Graydon Hoare
- 2009-2013 Mozilla Foundation
- 2016 Artyom Pavlov
-License: Apache-2.0 or Expat
- On Debian systems, the complete text of the Apache License, Version 2.0
- can be found in "/usr/share/common-licenses/Apache-2.0".
- .
- APPENDIX: How to apply the Apache License to your work.
- .
-    To apply the Apache License to your work, attach the following
-    boilerplate notice, with the fields enclosed by brackets "[]"
-    replaced with your own identifying information. (Don't include
-    the brackets!)  The text should be enclosed in the appropriate
-    comment syntax for the file format. We also recommend that a
-    file or class name and description of purpose be included on the
-    same "printed page" as the copyright notice for easier
-    identification within third-party archives.
- .
- Copyright [yyyy] [name of copyright owner]
- .
- Licensed under the Apache License, Version 2.0 (the "License");
- you may not use this file except in compliance with the License.
- You may obtain a copy of the License at
- .
-    http://www.apache.org/licenses/LICENSE-2.0
- .
- Unless required by applicable law or agreed to in writing, software
- distributed under the License is distributed on an "AS IS" BASIS,
- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- See the License for the specific language governing permissions and
- limitations under the License.
- .
- Copyright (c) 2006-2009 Graydon Hoare
- Copyright (c) 2009-2013 Mozilla Foundation
- Copyright (c) 2016 Artyom Pavlov
- .
- Permission is hereby granted, free of charge, to any
- person obtaining a copy of this software and associated
- documentation files (the "Software"), to deal in the
- Software without restriction, including without
- limitation the rights to use, copy, modify, merge,
- publish, distribute, sublicense, and/or sell copies of
- the Software, and to permit persons to whom the Software
- is furnished to do so, subject to the following
- conditions:
- .
- The above copyright notice and this permission notice
- shall be included in all copies or substantial portions
- of the Software.
- .
- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
- ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
- TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
- PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
- SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
- CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
- IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
- DEALINGS IN THE SOFTWARE.
-
 Files: vendor/md-5-0.11.0/*
  vendor/sha1-0.11.0/*
- vendor/sha2-0.11.0/*
+ vendor/sha2-0.11.3/*
 Copyright: 2016-2026 The RustCrypto Project Developers
  2016 Artyom Pavlov
  2009-2013 Mozilla Foundation
@@ -14592,7 +14670,7 @@ License: Apache-2.0 or Expat or Zlib
 
 Files: vendor/objc2-core-foundation-0.3.2/*
 Copyright: the objc2-core-foundation authors
-License: Apache-2.0 or Expat or Zlib
+License: Apache-2.0
 
 Files: vendor/objc2-core-graphics-0.3.2/*
 Copyright: the objc2-core-graphics authors
@@ -14624,7 +14702,7 @@ License: Apache-2.0 or Expat or Zlib
 
 Files: vendor/objc2-system-configuration-0.3.2/*
 Copyright: the objc2-system-configuration authors
-License: Apache-2.0 or Expat or Zlib
+License: Apache-2.0
 
 Files: vendor/objc2-ui-kit-0.3.2/*
 Copyright: the objc2-ui-kit authors
@@ -14689,12 +14767,37 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
-Files: vendor/oo7-0.6.0/*
+Files: vendor/oo7-0.7.3/*
 Copyright: 2022 Bilal Elmoussaoui, Sophie Herold, Maximiliano Sandoval, Dhanuka Warusadura
 License: Expat
  MIT License
  .
  Copyright (c) 2022 Bilal Elmoussaoui, Sophie Herold, Maximiliano Sandoval, Dhanuka Warusadura
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+
+Files: vendor/oorandom-11.1.5/*
+Copyright: 2019 Simon Heath
+License: Expat
+ The MIT License (MIT)
+ .
+ Copyright (c) 2019 Simon Heath
  .
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -14768,6 +14871,75 @@ License: Apache-2.0 or Expat
  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
+
+Files: vendor/oracledb-26.0.0-beta.7/*
+Copyright: 2026, Oracle and/or its affiliates.
+License: Apache-2.0 or UPL-1.0
+ Copyright (c) 2026, Oracle and/or its affiliates.
+ .
+ This software is dual-licensed to you under the Universal Permissive License
+ (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl and Apache License
+ 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose
+ either license.
+ .
+ If you elect to accept the software under the Apache License, Version 2.0,
+ the following applies:
+ .
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+ .
+    https://www.apache.org/licenses/LICENSE-2.0
+ .
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+ .
+ .
+ The Universal Permissive License (UPL), Version 1.0
+ ===================================================
+ .
+ Subject to the condition set forth below, permission is hereby granted to any
+ person obtaining a copy of this software, associated documentation and/or data
+ (collectively the "Software"), free of charge and under any and all copyright
+ rights in the Software, and any and all patent rights owned or freely
+ licensable by each licensor hereunder covering either (i) the unmodified
+ Software as contributed to or provided by such licensor, or (ii) the Larger
+ Works (as defined below), to deal in both
+ .
+ (a) the Software, and
+ .
+ (b) any piece of software and/or hardware listed in the lrgrwrks.txt file if
+     one is included with the Software (each a "Larger Work" to which the
+     Software is contributed by such licensors),
+ .
+ without restriction, including without limitation the rights to copy, create
+ derivative works of, display, perform, and distribute the Software and make,
+ use, sell, offer for sale, import, export, have made, and have sold the
+ Software and the Larger Work(s), and to sublicense the foregoing rights on
+ either these or other terms.
+ .
+ This license is subject to the following condition:
+ .
+ The above copyright notice and either this complete permission notice or at a
+ minimum a reference to the UPL must be included in all copies or substantial
+ portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+ .
+ .
+ On Debian systems, the complete text of the Apache License, Version 2.0
+ can be found in "/usr/share/common-licenses/Apache-2.0".
+ .
+ Copyright (c) 2026, Oracle and/or its affiliates.
 
 Files: vendor/ordered-stream-0.2.0/*
 Copyright: Daniel De Graaf <code@danieldg.net>
@@ -14907,6 +15079,63 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
+Files: vendor/page_size-0.6.0/*
+Copyright: 2014 The Rust Project Developers
+License: Apache-2.0 or Expat
+ On Debian systems, the complete text of the Apache License, Version 2.0
+ can be found in "/usr/share/common-licenses/Apache-2.0".
+ .
+ APPENDIX: How to apply the Apache License to your work.
+ .
+    To apply the Apache License to your work, attach the following
+    boilerplate notice, with the fields enclosed by brackets "[]"
+    replaced with your own identifying information. (Don't include
+    the brackets!)  The text should be enclosed in the appropriate
+    comment syntax for the file format. We also recommend that a
+    file or class name and description of purpose be included on the
+    same "printed page" as the copyright notice for easier
+    identification within third-party archives.
+ .
+ Copyright [yyyy] [name of copyright owner]
+ .
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+ .
+         http://www.apache.org/licenses/LICENSE-2.0
+ .
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+ .
+ Copyright (c) 2014 The Rust Project Developers
+ .
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
 Files: vendor/pageant-0.2.5/*
 Copyright: Eugene <inbox@null.page>
 License: Apache-2.0
@@ -15014,8 +15243,7 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
-Files: vendor/pbkdf2-0.12.2/*
- vendor/pbkdf2-0.13.0/*
+Files: vendor/pbkdf2-0.13.0/*
 Copyright: 2017 Artyom Pavlov
  2018-2023 The RustCrypto Project Developers
 License: Apache-2.0 or Expat
@@ -15100,7 +15328,6 @@ License: Expat
  SOFTWARE.
 
 Files: vendor/pem-rfc7468-1.0.0/*
- vendor/pkcs1-0.8.0-rc.4/*
 Copyright: 2021-2025 The RustCrypto Project Developers
 License: Apache-2.0 or Expat
  On Debian systems, the complete text of the Apache License, Version 2.0
@@ -15242,7 +15469,7 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
-Files: vendor/pin-project-lite-0.2.17/*
+Files: vendor/pin-project-lite-0.2.19/*
 Copyright: the pin-project-lite authors
 License: Apache-2.0 or Expat
  On Debian systems, the complete text of the Apache License, Version 2.0
@@ -16401,6 +16628,42 @@ License: Apache-2.0
  See the License for the specific language governing permissions and
  limitations under the License.
 
+Files: vendor/pty-process-0.5.4/*
+Copyright: Jesse Luehrs <doy@tozt.net>
+License: Expat
+ This software is Copyright (c) 2021 by Jesse Luehrs.
+ .
+ This is free software, licensed under:
+ .
+   The MIT (X11) License
+ .
+ The MIT License
+ .
+ Permission is hereby granted, free of charge, to any person
+ obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the Software
+ without restriction, including without limitation the rights to
+ use, copy, modify, merge, publish, distribute, sublicense,
+ and/or sell copies of the Software, and to permit persons to
+ whom the Software is furnished to do so, subject to the
+ following conditions:
+ .
+ The above copyright notice and this permission notice shall
+ be included in all copies or substantial portions of the
+ Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT
+ WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+ INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ MERCHANTABILITY, FITNESS FOR A PARTICULAR
+ PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR
+ OTHER DEALINGS IN THE SOFTWARE.
+
 Files: vendor/pulldown-cmark-0.13.6/*
 Copyright: 2015 Google Inc. All rights reserved.
 License: Expat
@@ -16425,6 +16688,56 @@ License: Expat
  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  THE SOFTWARE.
+
+Files: vendor/qrcode-0.15.0/*
+Copyright: 2016 kennytm
+License: Apache-2.0 or Expat
+ On Debian systems, the complete text of the Apache License, Version 2.0
+ can be found in "/usr/share/common-licenses/Apache-2.0".
+ .
+    APPENDIX: How to apply the Apache License to your work.
+ .
+       To apply the Apache License to your work, attach the following
+       boilerplate notice, with the fields enclosed by brackets "[]"
+       replaced with your own identifying information. (Don't include
+       the brackets!)  The text should be enclosed in the appropriate
+       comment syntax for the file format. We also recommend that a
+       file or class name and description of purpose be included on the
+       same "printed page" as the copyright notice for easier
+       identification within third-party archives.
+ .
+    Copyright [yyyy] [name of copyright owner]
+ .
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+ .
+        http://www.apache.org/licenses/LICENSE-2.0
+ .
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+ .
+ Copyright (c) 2016 kennytm
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a copy of
+ this software and associated documentation files (the "Software"), to deal in
+ the Software without restriction, including without limitation the rights to
+ use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software is furnished to do so,
+ subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+ FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Files: vendor/quick-error-1.2.3/*
 Copyright: 2015 The quick-error Developers
@@ -16575,11 +16888,7 @@ License: Expat
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 
-Files: vendor/rand-0.10.2/*
- vendor/rand-0.8.8/*
- vendor/rand-0.9.5/*
- vendor/rand_chacha-0.9.0/*
- vendor/rand_xorshift-0.4.0/*
+Files: vendor/rand-0.10.5/*
 Copyright: assignment is required to contribute to the Rand project.
  2018 Developers of the Rand project
  2014 The Rust Project Developers
@@ -16591,8 +16900,8 @@ License: Apache-2.0 or Expat
  .
  Except as otherwise noted (below and/or in individual files), Rand is
  licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
- <http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
- <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
+ <https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ <LICENSE-MIT> or <https://opensource.org/license/mit>, at your option.
  .
  The Rand project includes code from the Rust project
  published under these same licenses.
@@ -16675,6 +16984,57 @@ License: Apache-2.0 or Expat
  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  See the License for the specific language governing permissions and
  limitations under the License.
+ .
+ Copyright 2018 Developers of the Rand project
+ Copyright (c) 2014 The Rust Project Developers
+ .
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
+Files: vendor/rand-0.8.8/*
+ vendor/rand-0.9.5/*
+ vendor/rand_chacha-0.9.0/*
+ vendor/rand_xorshift-0.4.0/*
+Copyright: assignment is required to contribute to the Rand project.
+ 2018 Developers of the Rand project
+ 2014 The Rust Project Developers
+License: Apache-2.0 or Expat
+ Copyrights in the Rand project are retained by their contributors. No
+ copyright assignment is required to contribute to the Rand project.
+ .
+ For full authorship information, see the version control history.
+ .
+ Except as otherwise noted (below and/or in individual files), Rand is
+ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
+ <http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
+ .
+ The Rand project includes code from the Rust project
+ published under these same licenses.
+ .
+ On Debian systems, the complete text of the Apache License, Version 2.0
+ can be found in "/usr/share/common-licenses/Apache-2.0".
  .
  Copyright 2018 Developers of the Rand project
  Copyright (c) 2014 The Rust Project Developers
@@ -17463,7 +17823,7 @@ License: Apache-2.0 or Expat
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 
-Files: vendor/rsa-0.10.0-rc.18/*
+Files: vendor/rsa-0.10.0/*
 Copyright: RustCrypto Developers
  dignifiedquire <dignifiedquire@gmail.com>
 License: Apache-2.0 or Expat
@@ -17519,7 +17879,7 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
-Files: vendor/russh-0.65.1/*
+Files: vendor/russh-0.65.4/*
 Copyright: Pierre-Étienne Meunier <pe@pijul.org>
 License: Apache-2.0
 
@@ -18603,14 +18963,43 @@ License: Apache-2.0 or Expat
  IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
  CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-Files: vendor/serde-1.0.229/*
- vendor/serde_core-1.0.229/*
- vendor/serde_derive-1.0.229/*
+Files: vendor/serde-1.0.230/*
+ vendor/serde_core-1.0.230/*
+ vendor/serde_derive-1.0.230/*
  vendor/serde_derive_internals-0.29.1/*
  vendor/serde_derive_internals-0.30.0/*
- vendor/serde_json-1.0.151/*
 Copyright: Erick Tryzelaar <erick.tryzelaar@gmail.com>
  David Tolnay <dtolnay@gmail.com>
+License: Apache-2.0 or Expat
+ On Debian systems, the complete text of the Apache License, Version 2.0
+ can be found in "/usr/share/common-licenses/Apache-2.0".
+ .
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
+Files: vendor/serde_json-1.0.157/*
+Copyright: the serde_json authors
 License: Apache-2.0 or Expat
  On Debian systems, the complete text of the Apache License, Version 2.0
  can be found in "/usr/share/common-licenses/Apache-2.0".
@@ -18796,6 +19185,67 @@ License: BSD-3-Clause and Expat
  .
  Copyright (c) 2006-2009 Graydon Hoare
  Copyright (c) 2009-2013 Mozilla Foundation
+ .
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
+Files: vendor/sha2-0.10.9/*
+Copyright: 2006-2009 Graydon Hoare
+ 2009-2013 Mozilla Foundation
+ 2016 Artyom Pavlov
+License: Apache-2.0 or Expat
+ On Debian systems, the complete text of the Apache License, Version 2.0
+ can be found in "/usr/share/common-licenses/Apache-2.0".
+ .
+ APPENDIX: How to apply the Apache License to your work.
+ .
+    To apply the Apache License to your work, attach the following
+    boilerplate notice, with the fields enclosed by brackets "[]"
+    replaced with your own identifying information. (Don't include
+    the brackets!)  The text should be enclosed in the appropriate
+    comment syntax for the file format. We also recommend that a
+    file or class name and description of purpose be included on the
+    same "printed page" as the copyright notice for easier
+    identification within third-party archives.
+ .
+ Copyright [yyyy] [name of copyright owner]
+ .
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+ .
+    http://www.apache.org/licenses/LICENSE-2.0
+ .
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+ .
+ Copyright (c) 2006-2009 Graydon Hoare
+ Copyright (c) 2009-2013 Mozilla Foundation
+ Copyright (c) 2016 Artyom Pavlov
  .
  Permission is hereby granted, free of charge, to any
  person obtaining a copy of this software and associated
@@ -19565,6 +20015,31 @@ License: Apache-2.0 or Expat
  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
+
+Files: vendor/sqlcipher-src-422.0.0+sqlcipher-4.22.0-sqlite-3.55.0-libtomcrypt-1.18.2/*
+Copyright: 2026 Luca Cappelletti
+License: blessing and BSD-3-Clause and Expat
+ MIT License
+ .
+ Copyright (c) 2026 Luca Cappelletti
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 
 Files: vendor/sqlformat-0.5.0/*
 Copyright: Josh Holmer <jholmer.in@gmail.com>
@@ -20720,6 +21195,63 @@ License: CC0-1.0
      party to this document and has no duty or obligation with respect to
      this CC0 or use of the Work.
 
+Files: vendor/tinytemplate-1.2.1/*
+Copyright: 2019 Brook Heisler
+License: Apache-2.0 or Expat
+ On Debian systems, the complete text of the Apache License, Version 2.0
+ can be found in "/usr/share/common-licenses/Apache-2.0".
+ .
+ APPENDIX: How to apply the Apache License to your work.
+ .
+    To apply the Apache License to your work, attach the following
+    boilerplate notice, with the fields enclosed by brackets "[]"
+    replaced with your own identifying information. (Don't include
+    the brackets!)  The text should be enclosed in the appropriate
+    comment syntax for the file format. We also recommend that a
+    file or class name and description of purpose be included on the
+    same "printed page" as the copyright notice for easier
+    identification within third-party archives.
+ .
+ Copyright [yyyy] [name of copyright owner]
+ .
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+ .
+         http://www.apache.org/licenses/LICENSE-2.0
+ .
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+ .
+ Copyright (c) 2019 Brook Heisler
+ .
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
 Files: vendor/tinyvec-1.13.3/*
 Copyright: 2019 Daniel "Lokathor" Gee.
 License: Apache-2.0 or Expat or Zlib
@@ -20827,7 +21359,7 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
-Files: vendor/tokio-1.53.3/*
+Files: vendor/tokio-1.54.2/*
  vendor/tokio-stream-0.1.19/*
  vendor/tokio-util-0.7.19/*
 Copyright: Tokio Contributors
@@ -21750,35 +22282,35 @@ License: Apache-2.0 or Expat
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 
-Files: vendor/uniffi-0.31.2/*
+Files: vendor/uniffi-0.32.2/*
 Copyright: the uniffi authors
 License: MPL-2.0
 
-Files: vendor/uniffi_bindgen-0.31.2/*
+Files: vendor/uniffi_bindgen-0.32.2/*
 Copyright: the uniffi_bindgen authors
 License: MPL-2.0
 
-Files: vendor/uniffi_core-0.31.2/*
+Files: vendor/uniffi_core-0.32.2/*
 Copyright: the uniffi_core authors
 License: MPL-2.0
 
-Files: vendor/uniffi_internal_macros-0.31.2/*
+Files: vendor/uniffi_internal_macros-0.32.2/*
 Copyright: the uniffi_internal_macros authors
 License: MPL-2.0
 
-Files: vendor/uniffi_macros-0.31.2/*
+Files: vendor/uniffi_macros-0.32.2/*
 Copyright: the uniffi_macros authors
 License: MPL-2.0
 
-Files: vendor/uniffi_meta-0.31.2/*
+Files: vendor/uniffi_meta-0.32.2/*
 Copyright: the uniffi_meta authors
 License: MPL-2.0
 
-Files: vendor/uniffi_pipeline-0.31.2/*
+Files: vendor/uniffi_pipeline-0.32.2/*
 Copyright: the uniffi_pipeline authors
 License: MPL-2.0
 
-Files: vendor/uniffi_udl-0.31.2/*
+Files: vendor/uniffi_udl-0.32.2/*
 Copyright: the uniffi_udl authors
 License: MPL-2.0
 
@@ -22080,7 +22612,7 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
-Files: vendor/uuid-1.26.1/*
+Files: vendor/uuid-1.30.0/*
 Copyright: 2014 The Rust Project Developers
  2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
 License: Apache-2.0 or Expat
@@ -22138,6 +22670,10 @@ License: Apache-2.0 or Expat
  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
+
+Files: vendor/uuid-rng-internal-1.30.0/*
+Copyright: uuid-rs contributors
+License: Apache-2.0 or Expat
 
 Files: vendor/valuable-0.1.1/*
 Copyright: the valuable authors
@@ -22750,7 +23286,7 @@ License: CDLA-Permissive-2.0
  of Data, including for example machine learning models and models'
  insights.
 
-Files: vendor/webpki-roots-1.0.10/*
+Files: vendor/webpki-roots-1.0.12/*
 Copyright: the webpki-roots authors
 License: CDLA-Permissive-2.0
  # Community Data License Agreement - Permissive - Version 2.0
@@ -22978,11 +23514,13 @@ Files: vendor/windows-0.62.2/*
  vendor/windows-future-0.3.2/*
  vendor/windows-implement-0.60.2/*
  vendor/windows-interface-0.59.3/*
+ vendor/windows-link-0.101.0/*
  vendor/windows-link-0.2.1/*
  vendor/windows-numerics-0.3.1/*
  vendor/windows-registry-0.6.1/*
  vendor/windows-result-0.4.1/*
  vendor/windows-strings-0.5.1/*
+ vendor/windows-sys-0.101.0/*
  vendor/windows-sys-0.52.0/*
  vendor/windows-sys-0.61.2/*
  vendor/windows-targets-0.52.6/*
@@ -23442,8 +23980,11 @@ License: Expat
  SOFTWARE.
 
 Files: vendor/zbus-5.19.0/*
+ vendor/zbus-6.9.0/*
  vendor/zbus_macros-5.19.0/*
+ vendor/zbus_macros-6.9.0/*
  vendor/zbus_names-4.3.4/*
+ vendor/zbus_utils-6.2.0/*
  vendor/zvariant-5.15.0/*
  vendor/zvariant_derive-5.15.0/*
 Copyright: 2024 Zeeshan Ali Khan & zbus contributors
@@ -23474,7 +24015,7 @@ License: Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
-Files: vendor/zcheapstr-1.1.0/*
+Files: vendor/zcheapstr-1.4.0/*
 Copyright: 2026 Zeeshan Ali Khan & zcheapstr contributors
 License: Expat
  Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
@@ -23701,6 +24242,36 @@ License: Apache-2.0 or Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
+Files: vendor/zgvariant-2.0.0/*
+ vendor/zgvariant_derive-2.0.0/*
+Copyright: 2026 Zeeshan Ali Khan & zgvariant contributors
+License: Expat
+ Copyright (c) 2026 Zeeshan Ali Khan & zgvariant contributors
+ .
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
 Files: vendor/zip-9.0.5/*
 Copyright: 2014 Mathijs van de Nes
 License: Expat
@@ -23776,6 +24347,35 @@ License: Expat
  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
+Files: vendor/zocket-0.2.2/*
+Copyright: 2026 Zeeshan Ali Khan & zocket contributors
+License: Expat
+ Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
+ .
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
 Files: vendor/zopfli-0.8.3/*
 Copyright: 2011 Google Inc.
 License: Apache-2.0
@@ -23806,6 +24406,71 @@ License: Apache-2.0
     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
     See the License for the specific language governing permissions and
     limitations under the License.
+
+Files: vendor/zoter-0.3.0/*
+Copyright: 2026 Zeeshan Ali Khan & zoter contributors
+License: Expat
+ Copyright (c) 2026 Zeeshan Ali Khan & zoter contributors
+ .
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
+Files: vendor/zruntime-0.2.5/*
+Copyright: 2026 Zeeshan Ali Khan & zruntime contributors
+ 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
+License: Expat
+ Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
+ .
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+ .
+ The broadcast channel (`src/broadcast.rs`), its tests (`src/tests/broadcast.rs`) and its
+ benchmark (`benches/broadcast.rs`) come from the async-broadcast crate
+ (https://github.com/smol-rs/async-broadcast), under the license above and this notice:
+ .
+ Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 
 Files: vendor/zvariant_utils-4.2.0/*
 Copyright: Zeeshan Ali Khan <zeeshanak@gnome.org>
@@ -23877,7 +24542,7 @@ License: Apache-2.0 or Expat, and public-domain
  Based on code from ARM, and by Johannes Schneiders, Skip Hovsmith and
  Barry O'Rourke for the mbedTLS project.
 
-Files: vendor/askama_parser-0.14.0/benches/librustdoc/*
+Files: vendor/askama_parser-0.16.1/benches/librustdoc/*
 Copyright: The Rust Project Developers
 License: Apache-2.0 or MIT
  The files in this folder were copied verbatim from [librustdoc/html/templates] in version
@@ -23885,8 +24550,8 @@ License: Apache-2.0 or MIT
  .
  Please find the authors in [their Git history].
  .
- [librustdoc/html/templates]: <https://github.com/rust-lang/rust/tree/master/src/librustdoc/html/templates>
- [their Git history]: <https://github.com/rust-lang/rust/commits/master/src/librustdoc/html/templates>
+ [librustdoc/html/templates]: <https://github.com/rust-lang/rust/tree/main/src/librustdoc/html/templates>
+ [their Git history]: <https://github.com/rust-lang/rust/commits/main/src/librustdoc/html/templates>
 
 Files: vendor/aws-lc-sys-0.45.0/aws-lc/cmake/JoinPaths.cmake
 Copyright: 2020 Jan Tojnar
@@ -24504,7 +25169,7 @@ License: BSD-3-Clause
  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-Files: vendor/crypto-bigint-0.7.9/src/modular/safegcd.rs
+Files: vendor/crypto-bigint-0.7.11/src/modular/safegcd.rs
 Copyright: 2023 Privacy Scaling Explorations Team
 License: Apache-2.0 and Expat
 
@@ -26731,6 +27396,77 @@ License: Apache-2.0 or Expat, and APSL-2.0
  .
  The Original Code and all software distributed under the License are distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES, INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.  Please see the License for the specific language governing rights and limitations under the License."
 
+Files: vendor/sqlcipher-src-422.0.0+sqlcipher-4.22.0-sqlite-3.55.0-libtomcrypt-1.18.2/sqlcipher/*
+Copyright: D. Richard Hipp and the other SQLite authors
+ 2025, ZETETIC LLC
+License: BSD-3-Clause and public-domain
+ Copyright (c) 2025, ZETETIC LLC
+ All rights reserved.
+ .
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are met:
+     * Redistributions of source code must retain the above copyright
+       notice, this list of conditions and the following disclaimer.
+     * Redistributions in binary form must reproduce the above copyright
+       notice, this list of conditions and the following disclaimer in the
+       documentation and/or other materials provided with the distribution.
+     * Neither the name of the ZETETIC LLC nor the
+       names of its contributors may be used to endorse or promote products
+       derived from this software without specific prior written permission.
+ .
+ THIS SOFTWARE IS PROVIDED BY ZETETIC LLC ''AS IS'' AND ANY
+ EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ DISCLAIMED. IN NO EVENT SHALL ZETETIC LLC BE LIABLE FOR ANY
+ DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ .
+ * The author disclaims copyright to this source code.  In place of
+ * a legal notice, here is a blessing:
+ *
+ *    May you do good and not evil.
+ *    May you find forgiveness for yourself and forgive others.
+ *    May you share freely, never taking more than you give.
+
+Files: vendor/sqlcipher-src-422.0.0+sqlcipher-4.22.0-sqlite-3.55.0-libtomcrypt-1.18.2/sqlcipher/libtomcrypt/*
+ vendor/sqlcipher-src-422.0.0+sqlcipher-4.22.0-sqlite-3.55.0-libtomcrypt-1.18.2/sqlcipher/LICENSE-libtomcrypt
+Copyright: Tom St Denis and the other LibTomCrypt authors
+ 2004 Sam Hocevar <sam@hocevar.net>
+License: public-domain or WTFPL
+ LibTomCrypt is licensed under DUAL licensing terms.
+ .
+ Choose and use the license of your needs.
+ .
+ [LICENSE #1]
+ .
+ LibTomCrypt is public domain.  As should all quality software be.
+ .
+ Tom St Denis
+ .
+ [/LICENSE #1]
+ .
+ [LICENSE #2]
+ .
+             DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
+                     Version 2, December 2004
+ .
+  Copyright (C) 2004 Sam Hocevar <sam@hocevar.net>
+ .
+  Everyone is permitted to copy and distribute verbatim or modified
+  copies of this license document, and changing it is allowed as long
+  as the name is changed.
+ .
+             DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
+    TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
+ .
+   0. You just DO WHAT THE FUCK YOU WANT TO.
+ .
+ [/LICENSE #2]
+
 Files: vendor/tower-0.5.3/src/load/peak_ewma.rs
 Copyright: 2017 Twitter, Inc.
 License: Apache-2.0 and Expat
@@ -26802,6 +27538,119 @@ Files: vendor/x11rb-0.14.0/src/cursor/find_cursor.rs
 Copyright: 2013 Michael Stapelberg
  2002 Keith Packard
 License: X11
+
+Files: vendor/ghostty-vt/*
+Copyright: 2024 Mitchell Hashimoto, Ghostty contributors
+ The Highway Project Authors
+ 2026 Jacob Sandlund
+ The Highway Project Authors. All rights reserved.
+ 2023 The Wuffs Authors
+License: Apache-2.0 or BSD-3-Clause, and Apache-2.0 or Expat, and Expat
+ MIT License
+ .
+ Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+ .
+ Copyright (c) The Highway Project Authors. All rights reserved.
+ .
+ Redistribution and use in source and binary forms, with or without modification,
+ are permitted provided that the following conditions are met:
+ .
+ 1.  Redistributions of source code must retain the above copyright notice, this
+     list of conditions and the following disclaimer.
+ .
+ 2.  Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+ .
+ 3.  Neither the name of the copyright holder nor the names of its
+     contributors may be used to endorse or promote products derived from
+     this software without specific prior written permission.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ .
+ Copyright 2023 The Wuffs Authors
+ .
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+ .
+ # uucode license
+ .
+ MIT License
+ .
+ Copyright (c) 2026 Jacob Sandlund
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a copy of
+ this software and associated documentation files (the "Software"), to deal in
+ the Software without restriction, including without limitation the rights to
+ use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+ of the Software, and to permit persons to whom the Software is furnished to do
+ so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+ .
+ ## Other licenses
+ .
+ See [./licenses](./licenses) for licenses of code being used in the repo:
+ .
+ * [LICENSE_Bjoern_Hoehrmann](./licenses/LICENSE_Bjoern_Hoehrmann)
+ * [LICENSE_unicode](./licenses/LICENSE_unicode)
 
 License: Apache-2.0
  On Debian systems, the complete text of the Apache License, Version 2.0

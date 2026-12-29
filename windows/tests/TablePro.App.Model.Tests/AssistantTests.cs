@@ -36,6 +36,43 @@ public sealed class AssistantTests
         Assert.False(await access.PermitAsync(_ => Task.FromResult(true)));
     }
 
+    private const string Address = "db.example.com:5432/shop";
+
+    [Fact]
+    public async Task ANoStaysANoWhenThePolicyOpensUpWhileItIsAsked()
+    {
+        var policy = AiPolicy.Ask;
+        var access = new AssistantAccess(() => Anthropic, () => policy);
+
+        Assert.False(await access.PermitAsync(_ =>
+        {
+            policy = AiPolicy.Allow;
+            return Task.FromResult(false);
+        }));
+    }
+
+    [Fact]
+    public async Task AnAnswerAboutAnotherConnectionHoldsOnlyForTheAddressItNamed()
+    {
+        var access = new AssistantAccess(() => Anthropic, () => AiPolicy.Allow);
+        var other = Guid.NewGuid();
+        Assert.True(await access.PermitOtherAsync(other, "staging:5432/shop", _ => Task.FromResult(true)));
+
+        Assert.False(await access.PermitOtherAsync(other, "production:5432/shop", _ => Task.FromResult(false)));
+    }
+
+    [Fact]
+    public void AConversationWithFullAccessStaysWithItsProvider()
+    {
+        var conversation = new AssistantConversation("system", []);
+        Assert.True(conversation.MayGoTo(Anthropic));
+
+        conversation.KeepTo(Anthropic);
+
+        Assert.True(conversation.MayGoTo(Anthropic with { Model = "another model" }));
+        Assert.False(conversation.MayGoTo(Compatible("http://localhost:11434/v1")));
+    }
+
     [Fact]
     public async Task AskEachTimeAsksOnceAndTheAnswerHolds()
     {
@@ -110,6 +147,58 @@ public sealed class AssistantTests
 
         Assert.False(second);
         Assert.True(await first);
+    }
+
+    [Fact]
+    public async Task AnotherConnectionIsAskedAboutOnceAndApartFromEveryOther()
+    {
+        var access = new AssistantAccess(() => Anthropic, () => AiPolicy.Allow);
+        var (payroll, shop) = (Guid.NewGuid(), Guid.NewGuid());
+        var questions = 0;
+        Task<bool> Ask(AiSettings settings)
+        {
+            questions++;
+            Assert.Equal(Anthropic, settings);
+            return Task.FromResult(true);
+        }
+
+        Assert.True(await access.PermitOtherAsync(payroll, Address, Ask));
+        Assert.True(await access.PermitOtherAsync(payroll, Address, Ask));
+        Assert.Equal(1, questions);
+
+        Assert.False(await access.PermitOtherAsync(shop, Address, _ => Task.FromResult(false)));
+        Assert.True(await access.PermitOtherAsync(shop, Address, Ask));
+        Assert.Equal(2, questions);
+    }
+
+    [Fact]
+    public async Task AnAnswerAboutAnotherConnectionHoldsOnlyForTheServerItNamed()
+    {
+        var settings = Compatible("http://localhost:11434/v1");
+        var access = new AssistantAccess(() => settings, () => AiPolicy.Allow);
+        var other = Guid.NewGuid();
+        Assert.True(await access.PermitOtherAsync(other, Address, _ => Task.FromResult(true)));
+
+        settings = Compatible("http://gpu-box:11434/v1");
+
+        Assert.False(await access.PermitOtherAsync(other, Address, _ => Task.FromResult(false)));
+        Assert.False(await access.PermitOtherAsync(other, Address, _ =>
+        {
+            settings = Compatible("http://third-box:11434/v1");
+            return Task.FromResult(true);
+        }));
+        Assert.False(await access.PermitOtherAsync(other, Address, _ => Task.FromResult(false)));
+    }
+
+    [Fact]
+    public async Task WithoutTheUsersAnswerHereNoOtherConnectionIsAskedAbout()
+    {
+        var access = new AssistantAccess(() => Anthropic, () => AiPolicy.Ask);
+        var asked = false;
+
+        Assert.False(await access.PermitOtherAsync(Guid.NewGuid(), Address, _ => Task.FromResult(asked = true)));
+
+        Assert.False(asked);
     }
 
     [Fact]
@@ -196,9 +285,51 @@ public sealed class AssistantTests
         File.WriteAllText(path, """{ "aiProvider": "Gemini" }""");
 
         Assert.Equal(new AiSettings(AiProvider.OpenAICompatible, "qwen3", AppSettings.DefaultCompatibleAddress), loaded.Assistant);
-        Assert.Equal(AppSettings.DefaultAnthropicModel, loaded.ModelOf(AiProvider.Anthropic));
+        Assert.Equal(string.Empty, loaded.ModelOf(AiProvider.Anthropic));
         Assert.Null(loaded.AssistantFor(AiProvider.Anthropic).Address);
         Assert.Null(new SettingsStore(path).Load().AiProvider);
+    }
+
+    [Fact]
+    public void AnEmptyModelTakesTheCatalogDefaultAndASavedOneStays()
+    {
+        static string? Catalog(AiProvider provider) =>
+            provider == AiProvider.OpenAICompatible ? null : "default-" + provider;
+
+        var chosen = new AppSettings { AiProvider = AiProvider.Anthropic }.WithDefaultModel(Catalog);
+        var saved = new AppSettings { AiProvider = AiProvider.Anthropic, AnthropicModel = "claude-haiku-4-5" }
+            .WithDefaultModel(Catalog);
+        var off = new AppSettings().WithDefaultModel(Catalog);
+        var compatible = new AppSettings { AiProvider = AiProvider.OpenAICompatible }.WithDefaultModel(Catalog);
+
+        Assert.Equal("default-Anthropic", chosen.AnthropicModel);
+        Assert.Equal(string.Empty, chosen.OpenAIModel);
+        Assert.Equal("claude-haiku-4-5", saved.AnthropicModel);
+        Assert.Equal(new AppSettings(), off);
+        Assert.Equal(string.Empty, compatible.CompatibleModel);
+        Assert.Equal("default-Anthropic", chosen.WithDefaultModel(_ => "a later default").AnthropicModel);
+    }
+
+    [Fact]
+    public void AModelShowsItsNameElseItsIdAndASharedNameCarriesTheId()
+    {
+        IReadOnlyList<AiModelInfo> models =
+        [
+            new("gpt-5.5", "GPT-5.5", IsDeprecated: false, IsDefault: true, IsOffline: false),
+            new("gpt-5.5-2026-04-23", "GPT-5.5", IsDeprecated: false, IsDefault: false, IsOffline: false),
+            new("my-tune", null, IsDeprecated: false, IsDefault: false, IsOffline: false),
+            new("gpt-4.1", "GPT-4.1", IsDeprecated: true, IsDefault: false, IsOffline: false),
+        ];
+
+        var choices = AiModelChoice.For(models, label => label + " (deprecated)", (name, id) => $"{name} ({id})");
+
+        Assert.Equal(
+            ["GPT-5.5 (gpt-5.5)", "GPT-5.5 (gpt-5.5-2026-04-23)", "my-tune", "GPT-4.1 (deprecated)"],
+            choices.Select(choice => choice.Label));
+        Assert.Equal("gpt-4.1", AiModelChoice.IdFor(choices, "GPT-4.1 (deprecated)"));
+        Assert.Equal("typed-model", AiModelChoice.IdFor(choices, " typed-model "));
+        Assert.Equal("GPT-4.1 (deprecated)", AiModelChoice.LabelFor(choices, "gpt-4.1"));
+        Assert.Equal("typed-model", AiModelChoice.LabelFor(choices, "typed-model"));
     }
 
     [Fact]

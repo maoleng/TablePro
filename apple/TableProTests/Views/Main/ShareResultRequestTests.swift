@@ -268,8 +268,10 @@ extension GlobalStateSuites {
         func onlyRuleChangesSignalTheSheet() async throws {
             let events = AppEvents()
             let suite = try EphemeralDefaults()
-            let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("share-rules-\(UUID().uuidString).json")
-            defer { try? FileManager.default.removeItem(at: fileURL) }
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("share-rules-\(UUID().uuidString)", isDirectory: true)
+            let fileURL = directory.appendingPathComponent("connections.json")
+            defer { try? FileManager.default.removeItem(at: directory) }
             let storage = ConnectionStorage(
                 fileURL: fileURL, userDefaults: suite.defaults, keychain: InMemoryKeychain(), appEvents: events
             )
@@ -326,9 +328,9 @@ extension GlobalStateSuites {
             tab.columnLayout.hiddenColumns = ["note"]
             let loaded = try load(tab)
             let rows = fixture.coordinator.tabSessionRegistry.tableRows(for: loaded.id)
-            #expect(rows.rows.contains { $0.values.contains(.text("jane@example.com")) })
+            #expect((0..<rows.count).contains { rows.materializedRow(at: $0)!.values.contains(.text("jane@example.com")) })
 
-            fixture.changeManager.recordRowDeletion(rowID: rows.rows[1].id, originalRow: Array(rows.rows[1].values))
+            fixture.changeManager.recordRowDeletion(rowID: rows.rows[1].id, originalRow: Array(rows.materializedRow(at: 1)!.values))
             let shared = try await source()
 
             #expect(shared.columns == ["id", "email"])
@@ -465,14 +467,13 @@ private extension AppServices {
             sshProfileStorage: sshProfileStorage,
             credentialProfileStorage: credentialProfileStorage,
             featureAccess: featureAccess,
-            syncMetadataStorage: syncMetadataStorage,
             favoritesExpansionState: favoritesExpansionState,
             linkedFolderWatcher: linkedFolderWatcher,
             queryHistoryManager: queryHistoryManager,
             dateFormattingService: dateFormattingService,
             copilotService: copilotService,
             mcpServerManager: mcpServerManager,
-            syncTracker: syncTracker,
+            syncJournal: syncJournal,
             welcomeRouter: welcomeRouter,
             telemetry: telemetry
         )

@@ -51,6 +51,16 @@ struct RowPasteForeignTextTests {
         #expect(rows == [[.text("7"), .text("  indented"), .text("trailing  ")]])
     }
 
+    @Test("A spreadsheet cell with a line break or quotes stays one value in its own row")
+    func quotedCellsStayWhole() throws {
+        let rows = try parse("1\tAnn\t\"12 High St\nLeeds\"\r\n2\tBob\t\"say \"\"hi\"\"\"\r\n", primaryKey: [])
+
+        #expect(rows == [
+            [.text("1"), .text("Ann"), .text("12 High St\nLeeds")],
+            [.text("2"), .text("Bob"), .text("say \"hi\"")]
+        ])
+    }
+
     @Test("Pasting spreadsheet rows with a blank first column lands each value under its header")
     func pasteThroughTheManager() {
         let changeManager = DataChangeManager()
@@ -213,7 +223,7 @@ struct RowPasteBatchRecordingTests {
             _ = manager.applyUndoResult(step, tableRows: &rows)
         }
         #expect(rows.count == 4)
-        let restoredValues = rows.rows.suffix(3).map { Array($0.values) }
+        let restoredValues = (rows.count - 3..<rows.count).map { Array(rows.materializedRow(at: $0)!.values) }
         #expect(restoredValues == pastedValues)
     }
 

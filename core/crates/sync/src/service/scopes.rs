@@ -1,0 +1,134 @@
+use std::collections::HashMap;
+
+use tablepro_records::Kind;
+
+use super::{ServiceSync, Session, begin};
+use crate::api::error::SyncError;
+use crate::api::ids::ScopeName;
+use crate::api::scopes::{ScopeInfo, ScopePolicies, ScopesAnswer, ScopesBody};
+use crate::api::state::{Row, RowKey, RowRange, ScopeRow, Table, TeamScopeRow};
+use crate::api::transport::{Proof, TransportError};
+use crate::keys::newer_suite::forget_held_keys;
+
+impl ServiceSync {
+    // `GET /v2/sync/scopes` with the last body's ETag; 304 keeps the body this session holds. The proof makes the
+    // server say whether this device is approved.
+    pub(super) async fn poll_scopes(&self, session: &mut Session) -> Result<ScopesBody, SyncError> {
+        let proof = self.keys.dpop_key().await?.map_or(Proof::None, Proof::Dpop);
+        let held = session.body.is_some().then(|| session.etag.clone()).flatten();
+        match self.transport.scopes(held, proof).await? {
+            ScopesAnswer::Body { body, etag, served_to } => {
+                self.keep_team_scopes(&body).await?;
+                self.forget_keys_of_left_teams(&body).await?;
+                self.saw_scopes(&body, served_to);
+                session.etag = Some(etag);
+                session.body = Some(*body);
+            }
+            ScopesAnswer::NotModified => {}
+        }
+        session.body.clone().ok_or(SyncError::Transport(TransportError::Server {
+            status: 304,
+            code: "not_modified_without_body".to_owned(),
+            retry_after_ms: None,
+        }))
+    }
+
+    async fn keep_team_scopes(&self, body: &ScopesBody) -> Result<(), SyncError> {
+        let served: HashMap<ScopeName, TeamScopeRow> = body
+            .scopes
+            .iter()
+            .filter(|info| info.team.is_some() || info.name.is_some())
+            .map(|info| {
+                let row = TeamScopeRow {
+                    scope: info.scope,
+                    team: info.team,
+                    name: info.name.clone(),
+                };
+                (info.scope, row)
+            })
+            .collect();
+        let kept: HashMap<ScopeName, TeamScopeRow> = self
+            .team_scopes()
+            .await?
+            .into_iter()
+            .map(|row| (row.scope, row))
+            .collect();
+        if served == kept {
+            return Ok(());
+        }
+        let mut txn = begin(&self.state).await?;
+        for scope in kept.keys().filter(|scope| !served.contains_key(scope)) {
+            txn.delete(&RowKey::TeamScope(*scope)).await?;
+        }
+        for row in served.into_values() {
+            txn.put(Row::TeamScope(row)).await?;
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+
+    // A team that lists this account again is read from a snapshot, so nothing it still serves is missed.
+    async fn forget_keys_of_left_teams(&self, body: &ScopesBody) -> Result<(), SyncError> {
+        let left = |scope: ScopeName| {
+            matches!(scope, ScopeName::Team(_)) && !body.scopes.iter().any(|info| info.scope == scope)
+        };
+        let mut txn = begin(&self.state).await?;
+        let forgotten = forget_held_keys(txn.as_mut(), left).await?;
+        if forgotten.is_empty() {
+            return Ok(());
+        }
+        for scope in forgotten {
+            if let Some(Row::Scope(mut row)) = txn.get(&RowKey::Scope(scope)).await? {
+                row.cursor = None;
+                txn.put(Row::Scope(row)).await?;
+            }
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+
+    // The scopes the last body gave an owning team or a name, which a restart keeps for the time before the next one.
+    pub async fn team_scopes(&self) -> Result<Vec<TeamScopeRow>, SyncError> {
+        let rows = begin(&self.state)
+            .await?
+            .scan(&RowRange::Table(Table::TeamScopes))
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::TeamScope(row) => Some(row),
+                _ => None,
+            })
+            .collect())
+    }
+
+    pub(super) async fn scope_row(&self, scope: ScopeName) -> Result<Option<ScopeRow>, SyncError> {
+        let mut txn = begin(&self.state).await?;
+        match txn.get(&RowKey::Scope(scope)).await? {
+            Some(Row::Scope(row)) => Ok(Some(row)),
+            _ => Ok(None),
+        }
+    }
+}
+
+// What the scopes body says of a scope, which a pull keeps in its row. The epoch and lineage are adopted only once a
+// refill against them is done.
+pub(super) fn refresh(row: &mut ScopeRow, info: &ScopeInfo) {
+    row.role = info.role;
+    row.horizon = Some(info.horizon);
+    row.policies = info.policies;
+    row.rotation_due = info.rotation_due;
+}
+
+// A kind a switch turns off in the scope sends nothing (0051, Policies). Key objects sync whatever `personal_sync` says.
+pub(super) fn kind_off(policies: ScopePolicies, scope: ScopeName, kind: Kind) -> bool {
+    let off = |switch: Option<bool>| switch == Some(false);
+    match scope {
+        ScopeName::Personal => {
+            !kind.is_key()
+                && (off(policies.personal_sync) || (kind == Kind::SecretEnvelope && off(policies.password_sync)))
+        }
+        ScopeName::History => kind == Kind::HistoryEntry && (off(policies.personal_sync) || off(policies.history_sync)),
+        ScopeName::Team(_) => kind == Kind::SecretEnvelope && off(policies.password_sync),
+    }
+}

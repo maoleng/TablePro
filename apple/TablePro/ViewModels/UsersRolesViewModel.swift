@@ -34,22 +34,34 @@ final class UsersRolesViewModel: ObservableObject {
         }
     }
 
+    enum ListState: Equatable {
+        case loading
+        case failed(String)
+        case noMatches
+        case empty
+        case loaded
+    }
+
     enum ActiveSheet: Identifiable {
         case create
+        case createRole
         case changePassword(PluginPrincipalRef)
         case drop(PrincipalDropPrompt)
         case roleMembership(PluginPrincipalRef)
         case copyPrivileges(PluginPrincipalRef)
         case review
+        case issuedSecrets([IssuedPrincipalSecret], failure: String?)
 
         var id: String {
             switch self {
             case .create: "create"
+            case .createRole: "createRole"
             case let .changePassword(ref): "password:\(ref.displayName)"
             case let .drop(prompt): "drop:\(prompt.id)"
             case let .roleMembership(ref): "membership:\(ref.displayName)"
             case let .copyPrivileges(ref): "copy:\(ref.displayName)"
             case .review: "review"
+            case .issuedSecrets: "issuedSecrets"
             }
         }
     }
@@ -61,11 +73,16 @@ final class UsersRolesViewModel: ObservableObject {
         var scopeSearch = false
         var restrictsBrowsing = false
         var connectionLimit = true
+        var password = true
+        // False for a plugin too old to hand over the secret the server makes in place of a password.
+        var issuedSecretIsShown = true
         var roleLogin = true
     }
 
     nonisolated static let logger = Logger(subsystem: "com.TablePro", category: "UsersRolesViewModel")
     static let scopeSearchLimit = 200
+    // Another admin working the same accounts can keep the list moving; past this the review says so instead.
+    static let reviewRebaseLimit = 3
 
     let connectionId: UUID
     let databaseType: DatabaseType
@@ -77,12 +94,17 @@ final class UsersRolesViewModel: ObservableObject {
     @Published private(set) var databases: [String] = []
     @Published private(set) var connectedPrincipal: PluginPrincipalRef?
     @Published private(set) var loadError: String?
-    @Published private(set) var grantsError: String?
+    // By account: Copy Privileges reads another account's grants while the checklist shows the selected one's.
+    @Published private var grantsErrors: [PluginPrincipalRef: String] = [:]
 
     @Published var isLoading = false
+    @Published private(set) var lastLoadedAt: Date?
     @Published var isResolvingDrop = false
-    @Published var previewStatements: [SchemaStatement] = []
-    @Published var editorScript = PrincipalStatementGenerator.EditorScript.empty
+    @Published var isPreparingReview = false
+    @Published var review = PrincipalStatementGenerator.Review.empty
+    @Published var reviewNotice: String?
+    // The staged work the review was made from: Save runs only that.
+    var reviewedRevision: Int?
     @Published var applyFailure: String?
 
     @Published var selection: PluginPrincipalRef?
@@ -99,27 +121,20 @@ final class UsersRolesViewModel: ObservableObject {
     @Published private(set) var loader: PrincipalListLoader?
 
     let expansionStore: PrivilegeExpansionStore
+    let databaseManager: DatabaseManager
 
     @Published var scopeSearchTask: Task<Void, Never>?
 
     private var changeManagerForwarding: AnyCancellable?
     private var privilegeTreeForwarding: AnyCancellable?
 
-    /// The tab's view loads again on every tab or connection switch, and a non-forced load resets
-    /// the change manager, so once a snapshot is in only a forced load may replace it.
+    // A non-forced load resets the change manager, so once a snapshot is in only a forced load may replace it.
     private var hasLoadedSnapshot = false
 
-    /// Every view on this tab observes the view model, not `changeManager`, and reads the staged
-    /// grants, the change count and each principal's stage through it. A change the manager
-    /// published reached none of them: a ticked privilege stayed unticked, and Review & Apply and
-    /// "Modified" stayed stale until the view model happened to publish something of its own.
-    ///
-    /// The scope outline reads the tree's structure version through the view model the same way,
-    /// so a search result or a switch to Granted reached it only when something else published.
-    /// The tree publishes only when its roots are replaced, so a lazy expand does not reload the
-    /// whole outline through this.
-    init(connectionId: UUID, databaseType: DatabaseType) {
+    // Views observe this object, not the change manager or the tree, so their changes are forwarded through it.
+    init(connectionId: UUID, databaseType: DatabaseType, databaseManager: DatabaseManager = .shared) {
         self.connectionId = connectionId
+        self.databaseManager = databaseManager
         self.databaseType = databaseType
         expansionStore = PrivilegeExpansionStore(connectionId: connectionId)
         changeManagerForwarding = changeManager.objectWillChange
@@ -131,6 +146,12 @@ final class UsersRolesViewModel: ObservableObject {
     // MARK: - Derived
 
     var principalRows: [PrincipalRow] {
+        guard !principalFilter.isEmpty else { return allPrincipalRows }
+        return SidebarNameFilter.ranked(allPrincipalRows, query: principalFilter, name: \.displayName)
+    }
+
+    // Whatever the list's filter hides, for a sheet with a filter of its own.
+    var allPrincipalRows: [PrincipalRow] {
         let existing = changeManager.principals.map {
             PrincipalRow(info: $0, stage: changeManager.stage(of: $0.ref))
         }
@@ -147,10 +168,22 @@ final class UsersRolesViewModel: ObservableObject {
                 stage: .created
             )
         }
-        let rows = existing + created
-        guard !principalFilter.isEmpty else { return rows }
+        return existing + created
+    }
 
-        return SidebarNameFilter.ranked(rows, query: principalFilter, name: \.displayName)
+    var listState: ListState {
+        guard hasLoadedSnapshot else { return loadError.map(ListState.failed) ?? .loading }
+        guard principalRows.isEmpty else { return .loaded }
+        return principalFilter.isEmpty ? .empty : .noMatches
+    }
+
+    // The list on screen is still the last one read, so its failure is a notice over it.
+    var refreshError: String? {
+        hasLoadedSnapshot ? loadError : nil
+    }
+
+    func grantsError(for ref: PluginPrincipalRef) -> String? {
+        changeManager.hasLoadedGrants(for: ref) ? nil : grantsErrors[ref]
     }
 
     var selectedPrincipal: PluginPrincipalInfo? {
@@ -168,17 +201,15 @@ final class UsersRolesViewModel: ObservableObject {
     var hasChanges: Bool { changeManager.hasChanges }
     var changeCount: Int { changeManager.changeCount }
 
-    var pendingChangesTitle: String {
-        guard changeCount > 0 else {
-            let users = changeManager.principals.count { !$0.isRole }
-            let roles = changeManager.principals.count { $0.isRole }
-            return String(
-                format: String(localized: "%1$lld users, %2$lld roles"),
-                users,
-                roles
-            )
+    var principalCountText: String {
+        let users = changeManager.principals.count { !$0.isRole }
+        let roles = changeManager.principals.count { $0.isRole }
+        switch (users, roles) {
+        case (1, 1): return String(localized: "1 user, 1 role")
+        case (1, _): return String.localizedStringWithFormat(String(localized: "1 user, %lld roles"), roles)
+        case (_, 1): return String.localizedStringWithFormat(String(localized: "%lld users, 1 role"), users)
+        default: return String.localizedStringWithFormat(String(localized: "%1$lld users, %2$lld roles"), users, roles)
         }
-        return String(format: String(localized: "%lld pending changes"), changeCount)
     }
 
     var singleSelectedScope: PluginPrivilegeScope? {
@@ -210,16 +241,12 @@ final class UsersRolesViewModel: ObservableObject {
 
     func load(forceReload: Bool = false) async {
         guard forceReload || !hasLoadedSnapshot else { return }
-        guard let driver = DatabaseManager.shared.principalDriver(for: connectionId) else {
+        guard let driver = databaseManager.principalDriver(for: connectionId) else {
             loadError = String(
                 localized: "This connection does not support user and role management."
             )
             return
         }
-        if loader == nil || forceReload {
-            loader = PrincipalListLoader(driver: driver)
-        }
-        guard let loader else { return }
 
         capabilities = Capabilities(
             hostScoping: driver.supportsPrincipalHostScoping,
@@ -228,6 +255,9 @@ final class UsersRolesViewModel: ObservableObject {
             scopeSearch: driver.supportsGrantableScopeSearch,
             restrictsBrowsing: driver.restrictsGrantBrowsingToCurrentDatabase,
             connectionLimit: PluginManager.shared.supportsPrincipalConnectionLimit(for: databaseType),
+            password: PluginManager.shared.supportsPrincipalPassword(for: databaseType),
+            issuedSecretIsShown: driver.returnsIssuedSecrets
+                || PluginManager.shared.supportsPrincipalPassword(for: databaseType),
             roleLogin: PluginManager.shared.supportsRoleLogin(for: databaseType)
         )
         changeManager.cascades = { driver.privilegeCascades(from: $0, to: $1) }
@@ -237,47 +267,84 @@ final class UsersRolesViewModel: ObservableObject {
         defer { isLoading = false }
 
         do {
-            let snapshot = try await loader.load(forceReload: forceReload)
-            let databases = try await loader.databases()
-            let connectedPrincipal = try await loader.currentPrincipal()
-            /// Another load put its snapshot in while this one waited, and work may be staged on it.
+            let snapshot = try await PrincipalListLoader.load(connectionId: connectionId, databaseManager: databaseManager)
+            // The list on screen keeps its own reads until this one is in.
+            let next = PrincipalListLoader(
+                connectionId: connectionId, scope: snapshot.scope, driver: snapshot.driver, databaseManager: databaseManager
+            )
+            let databases = try await next.databases()
+            let connectedPrincipal = try await next.currentPrincipal()
+            // Another load put its snapshot in while this one waited, and work may be staged on it.
             guard forceReload || !hasLoadedSnapshot else { return }
 
-            self.databases = databases
-            self.connectedPrincipal = connectedPrincipal
-
-            if forceReload {
-                changeManager.reload(principals: snapshot.principals, catalog: snapshot.catalog)
-            } else {
-                changeManager.load(principals: snapshot.principals, catalog: snapshot.catalog)
-            }
-            hasLoadedSnapshot = true
-
-            privilegeTree.configure(
-                databases: databases,
-                catalog: snapshot.catalog,
-                restrictsBrowsing: capabilities.restrictsBrowsing,
-                currentDatabase: DatabaseManager.shared.activeSessions[connectionId]?.resolvedBrowseDatabase,
-                loader: loader
-            )
-
-            if let selection, !principalRows.contains(where: { $0.ref == selection }) {
-                self.selection = nil
-                selectedRefs = []
-            }
-            if let selection {
-                await loadGrants(for: selection)
-            }
-            restoreScopePresentation()
+            await commit(snapshot, loader: next, databases: databases, connectedPrincipal: connectedPrincipal)
         } catch {
             loadError = error.localizedDescription
             Self.logger.error("Failed to load principals: \(error.localizedDescription)")
         }
     }
 
+    // Staged work, picked objects and a search name objects and accounts of the place the list was read, so a list read
+    // in another place starts over.
+    func commit(
+        _ snapshot: PrincipalListLoader.Snapshot,
+        loader next: PrincipalListLoader,
+        databases: [String],
+        connectedPrincipal: PluginPrincipalRef?
+    ) async {
+        let previous = loader?.scope
+        let moved = previous.map { $0 != snapshot.scope } ?? false
+        let discarded = moved && hasChanges
+
+        self.databases = databases
+        self.connectedPrincipal = connectedPrincipal
+        if hasLoadedSnapshot, !moved {
+            changeManager.reload(principals: snapshot.principals, catalog: snapshot.catalog, scope: snapshot.scope)
+        } else {
+            changeManager.load(principals: snapshot.principals, catalog: snapshot.catalog, scope: snapshot.scope)
+        }
+        if moved {
+            // A sheet opened on the old list names an account of the old place, which may share a name with one here.
+            if !showsIssuedSecrets { activeSheet = nil }
+            review = .empty
+            selectedScopes = []
+            scopeFilter = ""
+            scopeSearchTask?.cancel()
+        }
+        grantsErrors = [:]
+        // Review Changes reads the list again too, and a refresh that failed before it no longer matters.
+        loadError = nil
+        loader = next
+        hasLoadedSnapshot = true
+        lastLoadedAt = Date()
+
+        privilegeTree.configure(
+            databases: databases,
+            catalog: snapshot.catalog,
+            restrictsBrowsing: capabilities.restrictsBrowsing,
+            currentDatabase: snapshot.scope.database
+                ?? databaseManager.activeSessions[connectionId]?.resolvedBrowseDatabase,
+            loader: next
+        )
+
+        if let selection, !principalRows.contains(where: { $0.ref == selection }) {
+            self.selection = nil
+            selectedRefs = []
+        }
+        if discarded, let previous {
+            actionError = PrincipalDatabaseMovedError(listed: previous.database, found: snapshot.scope.database)
+                .discardedWorkDescription
+        }
+        if let selection {
+            await loadGrants(for: selection)
+        }
+        restoreScopePresentation()
+        revealRequestedPrincipal()
+    }
+
     func loadGrants(for ref: PluginPrincipalRef) async {
         guard let loader else { return }
-        grantsError = nil
+        grantsErrors[ref] = nil
 
         do {
             if !changeManager.hasLoadedGrants(for: ref) {
@@ -289,13 +356,31 @@ final class UsersRolesViewModel: ObservableObject {
                 applyScopeMode()
             }
         } catch {
-            grantsError = error.localizedDescription
+            // Picking another account cancels this read, and picking this one again starts a new one.
+            guard !Task.isCancelled else { return }
+            grantsErrors[ref] = error.localizedDescription
             Self.logger.error("Failed to load grants: \(error.localizedDescription)")
         }
     }
 
-    /// A reload rebuilds the tree in hierarchy mode. Put back whatever the user was actually
-    /// looking at, so the mode picker and the search field do not lie about what is on screen.
+    // Show in Users & Roles, once the list is in: the role selected, and the object it came from listed and selected
+    // in the outline, so its checklist is the one on screen.
+    func revealRequestedPrincipal() {
+        guard hasLoadedSnapshot, let request = UsersRolesRevealRequests.shared.take(connectionId: connectionId),
+              changeManager.principals.contains(where: { $0.ref == request.principal }) else { return }
+        principalFilter = ""
+        selectedRefs = [request.principal]
+        selection = request.principal
+        detailSegment = .privileges
+        guard let scope = request.scope else { return }
+        selectedScopes = [scope]
+        if capabilities.scopeSearch, case let .table(_, _, table) = scope {
+            scopeFilter = table
+            searchScopes()
+        }
+    }
+
+    // A reload rebuilds the tree in hierarchy mode, so the mode picker and search field would not match the screen.
     private func restoreScopePresentation() {
         guard scopeFilter.isEmpty else {
             searchScopes()

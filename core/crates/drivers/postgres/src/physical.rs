@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use secrecy::ExposeSecret;
 use tablepro_core::{
-    APPLICATION_NAME, ConfigError, Credentials, DriverError, LivenessPolicy, NetworkTarget, ServerInfo, TimeoutPhase,
-    Transport,
+    APPLICATION_NAME, ConfigError, Credentials, DriverError, LivenessPolicy, LossPhase, NetworkTarget, ServerInfo,
+    TimeoutPhase, Transport, UnsupportedFeature,
 };
 use tokio_postgres::config::ChannelBinding;
 use tokio_postgres::{CancelToken, Client, Config, SimpleQueryMessage};
@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::errors::{map_connect_error, map_error, transport_error};
+use crate::server_product::{ServerProduct, cockroach_info};
 use crate::tls::{PgTlsSetup, PgTlsStream};
 use crate::transport_io::TransportIo;
 
@@ -148,6 +149,21 @@ impl PgEndpoint {
         }
     }
 
+    /// Run one statement on a connection of its own, which the caller
+    /// drives by polling this.
+    pub(crate) async fn run_alone(&self, sql: String) -> Result<(), DriverError> {
+        let (client, connection) = self.open(&CancellationToken::new()).await?;
+        let mut connection = std::pin::pin!(connection);
+        let mut asking = std::pin::pin!(client.simple_query(&sql));
+        tokio::select! {
+            biased;
+            answered = &mut asking => answered.map(|_| ()).map_err(|error| map_error(&error)),
+            _ = &mut connection => Err(DriverError::ConnectionLost {
+                during: LossPhase::Statement,
+            }),
+        }
+    }
+
     /// Open a connection of its own and ask it one trivial question,
     /// within `bound`. This is the probe that never waits for a pool.
     pub(crate) async fn check(&self, bound: Duration, tracker: &TaskTracker) -> Result<(), DriverError> {
@@ -175,7 +191,8 @@ impl PgEndpoint {
 pub(crate) async fn server_info(client: &Client) -> Result<ServerInfo, DriverError> {
     let messages = client
         .simple_query(
-            "SELECT pg_catalog.current_setting('server_version_num'), pg_catalog.current_setting('server_version')",
+            "SELECT pg_catalog.current_setting('server_version_num'), pg_catalog.current_setting('server_version'), \
+             pg_catalog.version()",
         )
         .await
         .map_err(|error| map_error(&error))?;
@@ -185,13 +202,41 @@ pub(crate) async fn server_info(client: &Client) -> Result<ServerInfo, DriverErr
     });
     let number = row.and_then(|row| row.get(0)).and_then(|text| text.parse::<u32>().ok());
     let version = row.and_then(|row| row.get(1)).unwrap_or_default().to_owned();
+    let report = row.and_then(|row| row.get(2)).unwrap_or_default();
     let Some(number) = number else {
         return Err(DriverError::Protocol(
             "the server did not report server_version_num".to_owned(),
         ));
     };
+    check_server_version(number)?;
+    if ServerProduct::of_report(report).is_cockroach() {
+        return Ok(cockroach_info(report));
+    }
     let (major, minor) = split_version_number(number);
-    Ok(ServerInfo::new("PostgreSQL", version, major, minor, 0))
+    let release = release_of(&version).to_owned();
+    Ok(ServerInfo::new("PostgreSQL", version, major, minor, 0).with_release(release))
+}
+
+/// A packager's `--with-extra-version` text follows the release after a
+/// space, as in `16.4 (Debian 16.4-1.pgdg120+1)`.
+fn release_of(server_version: &str) -> &str {
+    server_version.split_whitespace().next().unwrap_or_default()
+}
+
+// The oldest release the catalog reads are written for. 9.6 has no
+// identity columns, no declarative partitions and no `pg_sequences`.
+const MIN_SERVER_VERSION_NUM: u32 = 100_000;
+
+/// Refuse a server older than the catalog reads, before any of them runs.
+fn check_server_version(number: u32) -> Result<(), DriverError> {
+    if number < MIN_SERVER_VERSION_NUM {
+        return Err(DriverError::Unsupported {
+            feature: UnsupportedFeature::MinimumVersion {
+                required: "PostgreSQL 10",
+            },
+        });
+    }
+    Ok(())
 }
 
 /// `server_version_num` is major * 10000 + minor from PostgreSQL 10 on,
@@ -205,8 +250,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_server_before_10_is_refused() {
+        assert!(matches!(
+            check_server_version(90_624),
+            Err(DriverError::Unsupported {
+                feature: UnsupportedFeature::MinimumVersion {
+                    required: "PostgreSQL 10"
+                }
+            })
+        ));
+        assert!(check_server_version(100_000).is_ok());
+        assert!(check_server_version(120_022).is_ok());
+    }
+
+    #[test]
     fn version_numbers_split_into_major_and_minor() {
         assert_eq!(split_version_number(130_016), (13, 16));
         assert_eq!(split_version_number(180_000), (18, 0));
+    }
+
+    #[test]
+    fn the_release_leaves_out_the_packagers_text() {
+        assert_eq!(release_of("16.4 (Debian 16.4-1.pgdg120+1)"), "16.4");
+        assert_eq!(release_of("17.2"), "17.2");
+        assert_eq!(release_of("18beta1"), "18beta1");
+        assert_eq!(release_of(""), "");
     }
 }

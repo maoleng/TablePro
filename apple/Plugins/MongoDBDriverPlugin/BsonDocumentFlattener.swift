@@ -35,15 +35,24 @@ nonisolated enum BsonValueKind: Hashable {
     }
 }
 
-/// Documents as Swift values beside the canonical Extended JSON each was read from. The
-/// dictionaries have lost the stored field order and which numeric type each number was; the text
+/// Documents as Swift values beside the canonical Extended JSON tree each was read with. The
+/// dictionaries have lost the stored field order and which numeric type each number was; the tree
 /// has not.
 nonisolated struct MongoReadDocuments {
+    let documents: [MongoReadDocument]
     let dictionaries: [[String: Any]]
-    let texts: [String]
-    // Each document's row locator, when the read already took them, so the number kinds reuse them instead of
-    // parsing every document's text again.
+    let canonical: [MongoDocumentText?]
+    /// Each document's compact canonical `_id`, the row locator when the documents are stored ones.
+    let identifiers: [String?]
+    // The row locators the grid gets, set only when the documents are whole stored ones.
     var locators: [String?]?
+
+    init(_ documents: [MongoReadDocument]) {
+        self.documents = documents
+        dictionaries = documents.map(\.dictionary)
+        canonical = documents.map(\.canonical)
+        identifiers = documents.map(\.identifier)
+    }
 }
 
 nonisolated struct BsonDocumentFlattener {
@@ -85,14 +94,17 @@ nonisolated struct BsonDocumentFlattener {
         columns: [String],
         kinds: [BsonValueKind],
         representation: MongoDBUuidRepresentation,
-        storedTexts: [String] = []
+        stored canonical: [MongoDocumentText?] = []
     ) -> [[PluginCellValue]] {
-        documents.enumerated().map { offset, doc in
+        // `indices`, not `enumerated()`: before the OS 26 standard library the enumerated map cannot reserve its count.
+        documents.indices.map { offset in
+            let doc = documents[offset]
             var stored: [String: MongoDocumentText.Value]?
-            return columns.enumerated().map { index, column in
+            return columns.indices.map { index in
+                let column = columns[index]
                 guard let value = doc[column] else { return PluginCellValue.null }
-                if isNestedValue(value), offset < storedTexts.count {
-                    if stored == nil { stored = storedMembers(of: storedTexts[offset]) }
+                if isNestedValue(value), offset < canonical.count, let document = canonical[offset] {
+                    if stored == nil { stored = storedMembers(of: document) }
                     if let member = stored?[column] { return .text(nestedDisplayText(member)) }
                 }
                 let kind = index < kinds.count ? kinds[index] : .string
@@ -117,9 +129,8 @@ nonisolated struct BsonDocumentFlattener {
         value is [Any] || value is [String: Any]
     }
 
-    private static func storedMembers(of text: String) -> [String: MongoDocumentText.Value] {
-        guard case .object(let members) = try? MongoDocumentText.Value(parsing: text) else { return [:] }
-        return Dictionary(members.map { ($0.key, $0.value) }, uniquingKeysWith: { first, _ in first })
+    private static func storedMembers(of document: MongoDocumentText) -> [String: MongoDocumentText.Value] {
+        Dictionary(document.members.map { ($0.key, $0.value) }, uniquingKeysWith: { first, _ in first })
     }
 
     static func nestedDisplayText(_ canonical: MongoDocumentText.Value) -> String {
@@ -376,7 +387,7 @@ nonisolated struct BsonDocumentFlattener {
         representation: MongoDBUuidRepresentation,
         maxDepth: Int
     ) -> [SampledPath] {
-        var kinds: [String: [BsonValueKind: Int]] = [:]
+        var kinds: [String: KindTally] = [:]
         var depths: [String: Int] = [:]
         var arrayPrefixes: [String: [String]] = [:]
         var order: [String] = []
@@ -394,7 +405,7 @@ nonisolated struct BsonDocumentFlattener {
                     arrayPrefixes[path] = arrays
                     order.append(path)
                 }
-                kinds[path, default: [:]][valueKind(for: value, representation: representation), default: 0] += 1
+                kinds[path, default: KindTally()].add(valueKind(for: value, representation: representation))
 
                 if let nested = value as? [String: Any] {
                     visit(nested, prefix: path, depth: depth + 1, arrays: arrays)
@@ -412,7 +423,7 @@ nonisolated struct BsonDocumentFlattener {
         }
 
         return order.compactMap { path in
-            guard let winner = kinds[path]?.max(by: { $0.value < $1.value })?.key,
+            guard let winner = kinds[path]?.dominant,
                   let depth = depths[path] else { return nil }
             return SampledPath(
                 path: path,
@@ -424,6 +435,21 @@ nonisolated struct BsonDocumentFlattener {
     }
 
     // MARK: - Type Inference
+
+    /// How often a field held each kind. On a tie the kind read first wins: a dictionary's own order
+    /// would retype the field on the next refresh.
+    private struct KindTally {
+        private var held: [BsonValueKind: (count: Int, firstSeen: Int)] = [:]
+
+        mutating func add(_ kind: BsonValueKind) {
+            let next = held.count
+            held[kind, default: (0, next)].count += 1
+        }
+
+        var dominant: BsonValueKind? {
+            held.max { ($0.value.count, $1.value.firstSeen) < ($1.value.count, $0.value.firstSeen) }?.key
+        }
+    }
 
     /// Every kind each top-level field holds in the documents, nulls aside.
     static func heldKinds(
@@ -444,15 +470,12 @@ nonisolated struct BsonDocumentFlattener {
         in documents: [[String: Any]],
         representation: MongoDBUuidRepresentation
     ) -> BsonValueKind {
-        var counts: [BsonValueKind: Int] = [:]
-
+        var tally = KindTally()
         for doc in documents {
-            guard let value = doc[field] else { continue }
-            if value is NSNull { continue }
-            counts[valueKind(for: value, representation: representation), default: 0] += 1
+            guard let value = doc[field], !(value is NSNull) else { continue }
+            tally.add(valueKind(for: value, representation: representation))
         }
-
-        return counts.max(by: { $0.value < $1.value })?.key ?? .string
+        return tally.dominant ?? .string
     }
 
     static func valueKind(for value: Any, representation: MongoDBUuidRepresentation) -> BsonValueKind {

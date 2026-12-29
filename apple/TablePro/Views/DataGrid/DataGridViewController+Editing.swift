@@ -22,10 +22,21 @@ final class DataGridEditingState {
     var typedPopoverRow: DataGridHeldRow?
     var typedPopoverPane: DataGridPane.Kind = .main
     var typedPopoverEdits = false
+    // An array or vector editor with an edit: the draft lives in the view, and only its own Done stages it.
+    var typedPopoverHoldsOwnDraft = false
+    // What the typed editor holds; a close stages it, Cancel and Escape drop it.
+    var typedPopoverSession: ValueEditSession?
+    // Where a draft that cannot be staged goes when the grid closes the popover itself, so the text is never lost.
+    var typedPopoverSpill: ((String) -> Void)?
+    // The value window a drag turns the popover into (HIG Popovers: let people detach a popover); nil where none fits.
+    var typedPopoverDetach: (() -> NSWindow?)?
+    var typedPopoverDetachedWindow: NSWindow?
     let typedPopoverObserver = DataGridPopoverCloseObserver()
 
-    weak var poppedOutEditor: JSONViewerWindowController?
+    weak var poppedOutEditor: ValueViewerWindowController?
+    weak var poppedOutSession: ValueEditSession?
     var poppedOutRow: DataGridHeldRow?
+    var poppedOutOrigin: ValueEditOrigin?
 
     var foreignKeyPreview: NSPopover?
     var foreignKeyPreviewModel: FKPreviewModel?
@@ -69,6 +80,7 @@ extension DataGridViewController {
     }
 
     func beginEditingActiveCell() {
+        if opensSelectedRowsElsewhere() { return }
         guard let active = model.selection.activeCell else { return }
         reveal(row: active.row, displayColumn: active.displayColumn)
         openEditor(at: active)
@@ -85,6 +97,11 @@ extension DataGridViewController {
             }
         }
         flushDeferredCommit()
+        // Owners end editing before a save or a reload. The value window stays to follow its row, so its edit is staged
+        // with the rest, unless it is JSON that does not parse.
+        if let valueWindow = editingState.poppedOutSession, valueWindow.isEdited, !valueWindow.holdsInvalidJSON {
+            valueWindow.commit()
+        }
         closeCellPopovers()
         return committed
     }
@@ -99,11 +116,19 @@ extension DataGridViewController {
                 finishTextPopover(.cancel)
             }
         }
+        editingState.poppedOutSession?.cancel()
+        editingState.typedPopoverSession?.cancel()
         closeCellPopovers()
     }
 
     func handleCellDoubleClick(at cell: GridCoord) {
+        if opensSelectedRowsElsewhere() { return }
         openEditor(at: cell)
+    }
+
+    private func opensSelectedRowsElsewhere() -> Bool {
+        guard !model.configuration.isEditable, !model.selectedRowIDs.isEmpty else { return false }
+        return model.actions?.gridOpenRows(model.selectedRowIDs) ?? false
     }
 
     func handleClickOnActiveCell(_ cell: GridCoord) {
@@ -152,7 +177,7 @@ extension DataGridChange {
         switch self {
         case .reload, .columnsChanged, .rowsInserted, .rowsRemoved:
             return true
-        case .columnMetadataChanged, .rowsUpdated, .allRowsRepainted:
+        case .columnMetadataChanged, .rowsUpdated, .allRowsRepainted, .columnBandReformatted:
             return false
         }
     }

@@ -32,7 +32,28 @@ public interface IConnector<TSession>
         ConnectionSecrets keep,
         CancellationToken cancellationToken);
 
-    Task<TSession> OpenFileAsync(string path, string? engineId, CancellationToken cancellationToken);
+    Task<TSession> OpenFileAsync(string path, string? engineId, string? key, CancellationToken cancellationToken);
+
+    // A team's copy, which this computer never saves: it logs in with secrets and the prompter's answers only.
+    Task<TSession> ConnectSharedRowAsync(
+        TeamConnectionCopy copy,
+        string? database,
+        ConnectionSecrets secrets,
+        CancellationToken cancellationToken);
+}
+
+// What a team row's connect reads from Team Library, at each connect so a teammate's change since is the one used.
+public interface ITeamRowLogins
+{
+    LocalUseConsent Consent { get; }
+
+    // The row as the team holds it now; null when the team no longer lists it.
+    Task<TeamConnectionRow?> FindAsync(SessionTeamRow row);
+
+    IReadOnlyList<LocalUse> LocalUses(TeamConnectionRow row);
+
+    // Null when the team's secrets could not be read for where the row points; the connect then asks for them.
+    Task<ConnectionSecrets?> SecretsAsync(TeamConnectionRow row);
 }
 
 // What an open connection shows and asks while it connects and closes; its tabs live in the view.
@@ -53,8 +74,17 @@ public interface IConnectionView<TSession>
     // Null when the dialog was closed, which cancels the connect.
     Task<SecretAnswer?> AskSecretAsync(SecretKind kind, CancellationToken cancellationToken);
 
+    // The same for the key of an encrypted file, which the question names.
+    Task<SecretAnswer?> AskFileKeyAsync(PromptPurpose.FileKey question, CancellationToken cancellationToken);
+
     // True once the changed key is forgotten, so the connect is tried again and asks about the new one.
     Task<bool> RecoverHostKeyAsync(Guid id, HostKeyFailure failure, CancellationToken cancellationToken);
+
+    // The same for a team's copy, which the library does not hold.
+    Task<bool> RecoverHostKeyAsync(SavedConnection copy, HostKeyFailure failure, CancellationToken cancellationToken);
+
+    // Before a team row signs in with this computer's own credentials, which only a connect the person started asks.
+    Task<LocalUseAnswer> AskLocalUseAsync(LocalUseQuestion question, CancellationToken cancellationToken);
 
     void CancelRecovery();
 
@@ -64,18 +94,26 @@ public interface IConnectionView<TSession>
     SessionConnection Snapshot(SessionConnection origin, bool withWork);
 }
 
-// A saved connection is reopened by id, a file opened without saving by its path.
+// A saved connection is reopened by id, a file opened without saving by its path, a team's copy by its team and id.
 public sealed class ConnectionLife<TSession>
     where TSession : class, IAsyncDisposable
 {
     private readonly IConnectionView<TSession> _view;
     private readonly IConnector<TSession> _connector;
+    private readonly ITeamRowLogins? _teamRows;
     private CancellationTokenSource? _connecting;
     private SessionConnection? _restore;
     // A reconnect's tabs wait in _restore, so cancelling its connect keeps the item to retry instead of closing it.
     private bool _keepOnCancel;
+    // The next connect is the person's, which may ask before a team row uses this computer's credentials.
+    private bool _byPerson;
+    private ConnectionSecrets _typed = ConnectionSecrets.None;
 
-    public ConnectionLife(SessionConnection origin, IConnectionView<TSession> view, IConnector<TSession> connector)
+    public ConnectionLife(
+        SessionConnection origin,
+        IConnectionView<TSession> view,
+        IConnector<TSession> connector,
+        ITeamRowLogins? teamRows = null)
     {
         ArgumentNullException.ThrowIfNull(origin);
         ArgumentNullException.ThrowIfNull(view);
@@ -84,6 +122,7 @@ public sealed class ConnectionLife<TSession>
         _restore = origin.Tabs.Count > 0 ? origin : null;
         _view = view;
         _connector = connector;
+        _teamRows = teamRows;
     }
 
     // Raised when a connect the user cancelled is over, so the window can take the connection away.
@@ -103,26 +142,58 @@ public sealed class ConnectionLife<TSession>
             ? connectionId == Origin.ConnectionId
             : filePath is not null && string.Equals(filePath, Origin.FilePath, StringComparison.OrdinalIgnoreCase);
 
+    public bool Matches(SessionTeamRow row) =>
+        row is not null
+        && Origin.TeamRow is { } own
+        && string.Equals(own.Team, row.Team, StringComparison.Ordinal)
+        && string.Equals(own.Item, row.Item, StringComparison.OrdinalIgnoreCase);
+
     // The same connection open in the same database, so a tab of one runs on the other's session.
     public bool IsSame(SessionConnection other)
     {
         ArgumentNullException.ThrowIfNull(other);
-        return Matches(other.ConnectionId, other.FilePath)
-            && string.Equals(other.Database, Origin.Database, StringComparison.Ordinal);
+        var same = other.TeamRow is { } row ? Matches(row) : Origin.TeamRow is null && Matches(other.ConnectionId, other.FilePath);
+        return same && string.Equals(other.Database, Origin.Database, StringComparison.Ordinal);
     }
 
     public void Rename(string name) => Origin = Origin with { Name = name };
 
+    // A file or a team's copy is now open as the connection the person saved for it, from its next connect on.
+    public void Become(Guid id, string name)
+    {
+        Origin = Saved(Origin);
+        _restore = _restore is { } restore ? Saved(restore) : null;
+
+        SessionConnection Saved(SessionConnection opened) =>
+            opened with { ConnectionId = id, FilePath = null, TeamRow = null, Name = name };
+    }
+
     public void SetEngine(string engineId) => Origin = Origin with { EngineId = engineId };
 
-    public async Task ConnectAsync()
+    // ByPerson: the person asked for this connect, so a team row may ask before it uses this computer's credentials.
+    public async Task ConnectAsync(bool byPerson = false)
     {
         if (State is ConnectionState.Connecting or ConnectionState.Connected)
         {
             return;
         }
 
+        _byPerson |= byPerson;
         await RunConnectAsync().ConfigureAwait(true);
+    }
+
+    // The next connect is the person's: the item was opened from the list, and connects once it shows.
+    public void ConnectWhenShownByPerson() => _byPerson = true;
+
+    // What the form that saved the connection held, for the next connect alone: only a key that is given, not one read
+    // from Credential Manager, has the core say that the file did not need it.
+    public void ConnectNextWith(ConnectionSecrets typed)
+    {
+        ArgumentNullException.ThrowIfNull(typed);
+        if (State is not (ConnectionState.Connecting or ConnectionState.Connected))
+        {
+            _typed = typed;
+        }
     }
 
     // The core read the saved connection as the connect began, so one saved since takes a connect that starts over.
@@ -189,14 +260,17 @@ public sealed class ConnectionLife<TSession>
         _connecting = connecting;
         SetState(ConnectionState.Connecting);
         _view.ShowConnecting();
+        var byPerson = _byPerson;
+        _byPerson = false;
+        var typed = _typed;
+        _typed = ConnectionSecrets.None;
         try
         {
             var session = Origin.ConnectionId is { } id
-                ? await ConnectSavedAsync(id, connecting.Token).ConfigureAwait(true)
-                : await _connector.OpenFileAsync(
-                    Origin.FilePath!,
-                    string.IsNullOrEmpty(Origin.EngineId) ? null : Origin.EngineId,
-                    connecting.Token).ConfigureAwait(true);
+                ? await ConnectSavedAsync(id, typed, connecting.Token).ConfigureAwait(true)
+                : Origin.TeamRow is { } row
+                    ? await ConnectTeamRowAsync(row, byPerson, connecting.Token).ConfigureAwait(true)
+                    : await OpenFileAsync(Origin.FilePath!, connecting.Token).ConfigureAwait(true);
             // The core checks the token only until the server answers, so its session can arrive after a cancel.
             if (connecting.IsCancellationRequested)
             {
@@ -241,10 +315,36 @@ public sealed class ConnectionLife<TSession>
         }
     }
 
-    // A secret with none saved is asked for, as macOS asks; closing the dialog cancels the connect.
-    private async Task<TSession> ConnectSavedAsync(Guid id, CancellationToken cancellationToken)
+    // An encrypted file asks for its key until one opens it. No saved connection stands behind it to keep the key.
+    private async Task<TSession> OpenFileAsync(string path, CancellationToken cancellationToken)
     {
-        var secrets = ConnectionSecrets.None;
+        var engineId = string.IsNullOrEmpty(Origin.EngineId) ? null : Origin.EngineId;
+        string? key = null;
+        while (true)
+        {
+            try
+            {
+                return await _connector.OpenFileAsync(path, engineId, key, cancellationToken).ConfigureAwait(true);
+            }
+            catch (TableProException exception) when (FileKeys.Question(exception.Error) is { } question)
+            {
+                key = (await AskFileKeyAsync(question, cancellationToken).ConfigureAwait(true)).Secret;
+            }
+        }
+    }
+
+    // Asked again after each wrong key, since nothing but the file says which one is right.
+    private async Task<SecretAnswer> AskFileKeyAsync(PromptPurpose.FileKey question, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return await _view.AskFileKeyAsync(question, cancellationToken).ConfigureAwait(true)
+            ?? throw new OperationCanceledException(cancellationToken);
+    }
+
+    // A secret with none saved is asked for, as macOS asks; closing the dialog cancels the connect.
+    private async Task<TSession> ConnectSavedAsync(Guid id, ConnectionSecrets typed, CancellationToken cancellationToken)
+    {
+        var secrets = typed;
         var remembered = ConnectionSecrets.None;
         var prompted = new HashSet<SecretKind>();
         var replaced = new HashSet<string>(StringComparer.Ordinal);
@@ -279,6 +379,77 @@ public sealed class ConnectionLife<TSession>
                 {
                     remembered = WithSecret(remembered, kind, answer.Secret);
                 }
+            }
+            catch (TableProException exception) when (FileKeys.Question(exception.Error) is { } question)
+            {
+                var answer = await AskFileKeyAsync(question, cancellationToken).ConfigureAwait(true);
+                secrets = secrets with { DatabasePassword = answer.Secret };
+                // Only the answer that opens the file is kept, so one that did not is forgotten with its choice.
+                remembered = remembered with { DatabasePassword = answer.Save ? answer.Secret : null };
+            }
+        }
+    }
+
+    // Read from the team at each connect. A row that would use this computer's credentials asks first, once per
+    // destination; Cancel cancels the connect as closing a password prompt does. A secret the team keeps none of is
+    // asked for and lasts the session only.
+    private async Task<TSession> ConnectTeamRowAsync(SessionTeamRow row, bool byPerson, CancellationToken cancellationToken)
+    {
+        var rows = _teamRows ?? throw new TableProException(TeamConnections.Gone);
+        var found = await rows.FindAsync(row).ConfigureAwait(true) ?? throw new TableProException(TeamConnections.Gone);
+        cancellationToken.ThrowIfCancellationRequested();
+        var refusal = await rows.Consent.CheckAsync(
+                found,
+                () => rows.LocalUses(found),
+                byPerson,
+                question => _view.AskLocalUseAsync(question, cancellationToken))
+            .ConfigureAwait(true);
+        if (refusal == LocalUseConsent.Declined)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+
+        if (refusal is not null)
+        {
+            throw new TableProException(refusal);
+        }
+
+        var secrets = await rows.SecretsAsync(found).ConfigureAwait(true) ?? ConnectionSecrets.None;
+        var prompted = new HashSet<SecretKind>();
+        var replaced = new HashSet<string>(StringComparer.Ordinal);
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return await _connector.ConnectSharedRowAsync(found.Copy, Origin.Database, secrets, cancellationToken)
+                    .ConfigureAwait(true);
+            }
+            catch (TableProException exception)
+                when (exception.Error.HostKey is { TrustAllowed: true } key && replaced.Add(key.Host))
+            {
+                if (!await _view.RecoverHostKeyAsync(found.Connection, exception.Error.HostKey!, cancellationToken)
+                    .ConfigureAwait(true))
+                {
+                    throw;
+                }
+            }
+            catch (TableProException exception) when (exception.Code == "keyring.secret_not_stored")
+            {
+                var kind = exception.Error.Secret ?? SecretKind.DatabasePassword;
+                if (!prompted.Add(kind))
+                {
+                    throw;
+                }
+
+                var answer = await _view.AskSecretAsync(kind, cancellationToken).ConfigureAwait(true)
+                    ?? throw new OperationCanceledException(cancellationToken);
+                secrets = WithSecret(secrets, kind, answer.Secret);
+            }
+            catch (TableProException exception) when (FileKeys.Question(exception.Error) is { } question)
+            {
+                var answer = await AskFileKeyAsync(question, cancellationToken).ConfigureAwait(true);
+                secrets = secrets with { DatabasePassword = answer.Secret };
             }
         }
     }
@@ -331,6 +502,14 @@ public sealed class CoreConnector : IConnector<DatabaseSession>
         CancellationToken cancellationToken) =>
         _core.ConnectAsync(id, secrets, _prompter, keep, database, cancellationToken);
 
-    public Task<DatabaseSession> OpenFileAsync(string path, string? engineId, CancellationToken cancellationToken) =>
-        _core.OpenFileAsync(new FileOpenOptions(path, engineId), cancellationToken);
+    public Task<DatabaseSession> OpenFileAsync(
+        string path, string? engineId, string? key, CancellationToken cancellationToken) =>
+        _core.OpenFileAsync(new FileOpenOptions(path, engineId, Key: key), cancellationToken);
+
+    public Task<DatabaseSession> ConnectSharedRowAsync(
+        TeamConnectionCopy copy,
+        string? database,
+        ConnectionSecrets secrets,
+        CancellationToken cancellationToken) =>
+        _core.ConnectSharedRowAsync(copy, secrets, _prompter, database, cancellationToken);
 }

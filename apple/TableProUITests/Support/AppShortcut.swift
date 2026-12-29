@@ -27,10 +27,10 @@ internal enum AppShortcut {
     case toggleFilters
     case toggleHistory
     case toggleInspector
-    case toggleAgentMode
     case focusObjectList
     case focusSidebarFilter
     case zoomIn
+    case newTerminalTab
 
     fileprivate var chord: (key: String, modifiers: XCUIElement.KeyModifierFlags) {
         switch self {
@@ -58,10 +58,10 @@ internal enum AppShortcut {
         case .toggleFilters: ("f", [.command, .shift])
         case .toggleHistory: ("y", .command)
         case .toggleInspector: ("i", [.command, .option])
-        case .toggleAgentMode: ("a", [.command, .shift, .option])
         case .focusObjectList: ("l", [.command, .option, .control])
         case .focusSidebarFilter: ("f", [.command, .option, .control])
         case .zoomIn: ("=", .command)
+        case .newTerminalTab: ("t", [.command, .control])
         }
     }
 }

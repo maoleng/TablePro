@@ -175,7 +175,13 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
     func clearChangesAndUndoHistory() {
         clearChanges()
         loadedValues.removeAll()
-        undoManagerProvider?()?.removeAllActions(withTarget: self)
+        clearUndoStack()
+    }
+
+    // The tab's undo manager holds only this manager's steps. Removing them by target while the event's group is still
+    // open, as a save landing in the pass of its last edit does, leaves that group's name behind: an Undo that does nothing.
+    private func clearUndoStack() {
+        undoManagerProvider?()?.removeAllActions()
     }
 
     func configureForTable(
@@ -483,7 +489,7 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
     private func discardUndoHistory() {
         discardCoalescedUndoRun()
         loadedValues.removeAll()
-        undoManagerProvider?()?.removeAllActions(withTarget: self)
+        clearUndoStack()
     }
 
     // Kept beside the pending changes so a deletion an undo or redo records again gets them too.
@@ -549,15 +555,20 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
     }
 
     /// `expressionColumns` are cells of `values` staged as SQL, as a duplicate of a pending row carries them.
+    /// `originalRow` is the row a copy was filled from.
     func recordRowInsertion(
         rowID: RowID,
         values: [PluginCellValue],
         absentColumns: Set<Int> = [],
-        expressionColumns: Set<Int> = []
+        expressionColumns: Set<Int> = [],
+        valueTypes: [Int: String] = [:],
+        originalRow: [PluginCellValue]? = nil
     ) {
         objectWillChange.send()
         pending.recordRowInsertion(
-            rowID: rowID, values: values, absentColumns: absentColumns, expressionColumns: expressionColumns
+            rowID: rowID, values: values, absentColumns: absentColumns, expressionColumns: expressionColumns,
+            valueTypes: valueTypes,
+            originalRow: originalRow
         )
         registerUndo(actionName: String(localized: "Insert Row")) { target in
             target.applyDataUndo(.rowInsertion(rowID: rowID))
@@ -570,6 +581,14 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
         let values: [PluginCellValue]
         var absentColumns: Set<Int> = []
         var expressionColumns: Set<Int> = []
+        var valueTypes: [Int: String] = [:]
+        var originalRow: [PluginCellValue]?
+    }
+
+    // The row behind a grid row, for a copy to carry: as it was read, or what a pending copy was itself filled from.
+    func rowBehind(_ rowID: RowID, current: [PluginCellValue]) -> [PluginCellValue]? {
+        guard !pending.isRowInserted(rowID) else { return pending.insertedOriginalRow(forRow: rowID) }
+        return pending.imageAsRead(ofRow: rowID, current: current, absentColumns: []).row
     }
 
     // One publish and one undo step for the whole batch, so a paste of many rows stays linear.
@@ -578,7 +597,9 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
             if let row = rows.first {
                 recordRowInsertion(
                     rowID: row.location.rowID, values: row.values,
-                    absentColumns: row.absentColumns, expressionColumns: row.expressionColumns
+                    absentColumns: row.absentColumns, expressionColumns: row.expressionColumns,
+                    valueTypes: row.valueTypes,
+                    originalRow: row.originalRow
                 )
             }
             return
@@ -587,13 +608,16 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
         for row in rows {
             pending.recordRowInsertion(
                 rowID: row.location.rowID, values: row.values,
-                absentColumns: row.absentColumns, expressionColumns: row.expressionColumns
+                absentColumns: row.absentColumns, expressionColumns: row.expressionColumns,
+                valueTypes: row.valueTypes,
+                originalRow: row.originalRow
             )
         }
         registerUndo(actionName: String(localized: "Insert Rows")) { target in
             target.applyDataUndo(.batchRowInsertion(
                 rows: rows.map(\.location), rowValues: rows.map(\.values),
-                rowAbsentColumns: rows.map(\.absentColumns), rowExpressionColumns: rows.map(\.expressionColumns)
+                rowAbsentColumns: rows.map(\.absentColumns), rowExpressionColumns: rows.map(\.expressionColumns),
+                originalRows: rows.map(\.originalRow)
             ))
         }
         hasChanges = true
@@ -650,6 +674,7 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
         guard !validRows.isEmpty else { return }
         let rowAbsentColumns = validRows.map { pending.insertedAbsentColumns(forRow: $0.rowID) }
         let rowExpressionColumns = validRows.map { pending.insertedExpressionColumns(forRow: $0.rowID) }
+        let originalRows = validRows.map { pending.insertedOriginalRow(forRow: $0.rowID) }
         objectWillChange.send()
         let rowValues = pending.undoBatchRowInsertion(
             rowIDs: validRows.map(\.rowID), columnCount: columns.count
@@ -657,7 +682,7 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
         registerUndo(actionName: String(localized: "Insert Rows")) { target in
             target.applyDataUndo(.batchRowInsertion(
                 rows: validRows, rowValues: rowValues, rowAbsentColumns: rowAbsentColumns,
-                rowExpressionColumns: rowExpressionColumns
+                rowExpressionColumns: rowExpressionColumns, originalRows: originalRows
             ))
         }
         hasChanges = !pending.isEmpty
@@ -685,10 +710,11 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
         case .batchRowDeletion(let rows, let absentColumns):
             applyBatchRowDeletionUndo(rows: rows, absentColumns: absentColumns, action: action)
 
-        case .batchRowInsertion(let rows, let rowValues, let rowAbsentColumns, let rowExpressionColumns):
+        case .batchRowInsertion(let rows, let rowValues, let rowAbsentColumns, let rowExpressionColumns,
+                                let originalRows):
             applyBatchRowInsertionUndo(
                 rows: rows, rowValues: rowValues, rowAbsentColumns: rowAbsentColumns,
-                rowExpressionColumns: rowExpressionColumns, action: action
+                rowExpressionColumns: rowExpressionColumns, originalRows: originalRows, action: action
             )
         }
 
@@ -757,7 +783,7 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
             let absentColumns = image?.absentColumns ?? []
             pending.reinsertRow(
                 rowID: rowID, columns: columns, savedValues: image?.values, absentColumns: absentColumns,
-                expressionColumns: image?.expressionColumns ?? []
+                expressionColumns: image?.expressionColumns ?? [], originalRow: image?.originalRow
             )
             lastUndoResult = UndoResult(
                 action: action, needsRowRemoval: false, needsRowRestore: true, restoreRow: image?.values,
@@ -769,7 +795,8 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
         let removed = InsertedRowImage(
             values: pending.savedInsertedValues(forRow: rowID),
             absentColumns: pending.insertedAbsentColumns(forRow: rowID),
-            expressionColumns: pending.insertedExpressionColumns(forRow: rowID)
+            expressionColumns: pending.insertedExpressionColumns(forRow: rowID),
+            originalRow: pending.insertedOriginalRow(forRow: rowID)
         )
         registerUndo(actionName: String(localized: "Insert Row")) { target in
             target.applyDataUndo(.rowInsertion(rowID: rowID, restoring: removed))
@@ -846,12 +873,13 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
         rowValues: [[PluginCellValue]],
         rowAbsentColumns: [Set<Int>],
         rowExpressionColumns: [Set<Int>],
+        originalRows: [[PluginCellValue]?],
         action: UndoAction
     ) {
         registerUndo(actionName: String(localized: "Insert Rows")) { target in
             target.applyDataUndo(.batchRowInsertion(
                 rows: rows, rowValues: rowValues, rowAbsentColumns: rowAbsentColumns,
-                rowExpressionColumns: rowExpressionColumns
+                rowExpressionColumns: rowExpressionColumns, originalRows: originalRows
             ))
         }
 
@@ -865,7 +893,7 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
         } else {
             pending.reinsertBatch(
                 rowIDs: rowIDs, rowValues: rowValues, rowAbsentColumns: rowAbsentColumns,
-                rowExpressionColumns: rowExpressionColumns, columns: columns
+                rowExpressionColumns: rowExpressionColumns, originalRows: originalRows, columns: columns
             )
             lastUndoResult = UndoResult(
                 action: action, needsRowRemoval: false, needsRowRestore: true, restoreRow: nil
@@ -913,19 +941,21 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
     ) throws -> RowWriteBuild {
         var factory = try statementFactory(rowLocators: rowLocators, database: database)
         factory.holdsKeyedWritesToOneRow = writesThroughView
+        let target = DataWriteTarget(database: database, schema: schema, table: tableName)
         let operations = RowWriteOperationBuilder.operations(
             from: pending.changes,
             insertedRowData: pending.insertedRowData,
             deletedRowIDs: pending.deletedRowIDs,
             insertedRowIDs: pending.insertedRowIDs,
-            target: DataWriteTarget(database: database, schema: schema, table: tableName),
+            target: target,
             columns: columns,
             primaryKeyColumns: primaryKeyColumns,
             generatedColumns: generatedColumns,
             containsTableOperation: containsTableOperation,
             rowsWithUnloadedValues: rowsWithUnloadedValues,
             writesThroughView: writesThroughView,
-            rowLocators: rowLocators
+            rowLocators: rowLocators,
+            databaseType: databaseType
         )
 
         let steps = try writeSteps(
@@ -935,7 +965,11 @@ final class DataChangeManager: ObservableObject, ChangeManaging {
             insertedRowIDs: pending.insertedRowIDs,
             factory: factory
         )
-        return RowWriteBuild(steps: steps, operations: operations)
+        return RowWriteBuild(
+            steps: steps,
+            operations: operations,
+            table: RowWriteTable(target: target, columns: columns, primaryKeyColumns: primaryKeyColumns)
+        )
     }
 
     /// The statements for these changes, each held to the rows it should touch.

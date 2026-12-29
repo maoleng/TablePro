@@ -1,130 +1,103 @@
 import SwiftUI
 import TableProPluginKit
 
-struct SheetChrome<Content: View, Footer: View>: View {
-    let title: String
-    var subtitle: String?
-    @ViewBuilder let content: () -> Content
-    @ViewBuilder let footer: () -> Footer
-
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.body.weight(.semibold))
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            Divider()
-
-            content()
-                .padding(16)
-
-            Divider()
-
-            HStack(spacing: 12) {
-                Spacer()
-                footer()
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-        }
-        .background(Color(nsColor: .windowBackgroundColor))
-        .onExitCommand { dismiss() }
-    }
-}
-
 // MARK: - Create
 
+// Up to four fields, so labels with colons in columns (design.md, Field style); every field takes the same bezel so
+// the values share one leading edge.
 struct CreatePrincipalSheet: View {
     @ObservedObject var viewModel: UsersRolesViewModel
     @Environment(\.dismiss) private var dismiss
 
-    @State private var name = ""
-    @State private var host = "%"
-    @State private var password = ""
-    @State private var isRole = false
+    @State private var draft: PrincipalCreateDraft
 
-    private var trimmedName: String {
-        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    init(viewModel: UsersRolesViewModel, startsAsRole: Bool = false) {
+        self.viewModel = viewModel
+        _draft = State(initialValue: PrincipalCreateDraft(isRole: startsAsRole))
     }
 
-    private var duplicateName: Bool {
-        viewModel.principalRows.contains { $0.info.ref.name == trimmedName }
+    private var definition: PluginPrincipalDefinition {
+        draft.definition(for: viewModel.capabilities)
+    }
+
+    private var isTaken: Bool {
+        !definition.ref.name.isEmpty && viewModel.changeManager.isListedOrStaged(definition.ref)
     }
 
     private var isValid: Bool {
-        !trimmedName.isEmpty && !duplicateName && (isRole || !password.isEmpty)
+        draft.isComplete(for: viewModel.capabilities) && !isTaken
     }
 
     var body: some View {
-        SheetChrome(title: String(localized: "New User or Role")) {
+        DialogScaffold(
+            draft.isRole ? String(localized: "New Role") : String(localized: "New User"),
+            primary: DialogAction(
+                draft.isRole ? String(localized: "Create Role") : String(localized: "Create User"),
+                isEnabled: isValid,
+                identifier: "usersroles-create"
+            ) {
+                viewModel.createPrincipal(definition)
+                dismiss()
+            },
+            cancel: DialogAction(String(localized: "Cancel")) { dismiss() }
+        ) {
             Form {
+                if !viewModel.capabilities.issuedSecretIsShown {
+                    NoticeLabel(
+                        String(localized: "Update this plugin in Settings > Plugins first. This version can't show you the new key."),
+                        severity: .error
+                    )
+                }
+
                 if viewModel.capabilities.roleMembership {
-                    Picker(String(localized: "Kind:"), selection: $isRole) {
+                    Picker(String(localized: "Kind:"), selection: $draft.isRole) {
                         Text("User").tag(false)
                         Text("Role").tag(true)
                     }
                     .pickerStyle(.segmented)
+                    .fixedSize()
                 }
 
-                TextField(String(localized: "Name:"), text: $name)
+                TextField(String(localized: "Name:"), text: $draft.name, prompt: Text(String(localized: "Required")))
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("usersroles-create-name")
 
-                if duplicateName, !trimmedName.isEmpty {
-                    LabeledContent("") {
-                        NoticeLabel(String(localized: "A user or role with this name already exists."), severity: .error)
-                            .font(.caption)
-                    }
+                if !viewModel.capabilities.hostScoping, isTaken {
+                    takenNotice(String(localized: "A user or role with this name already exists."))
                 }
 
                 if viewModel.capabilities.hostScoping {
-                    TextField(String(localized: "Host:"), text: $host)
+                    TextField(String(localized: "Host:"), text: $draft.host, prompt: Text(verbatim: "%"))
+                        .textFieldStyle(.roundedBorder)
                     LabeledContent("") {
                         Text("Use % to allow any host.")
-                            .font(.caption)
+                            .font(.callout)
                             .foregroundStyle(.secondary)
+                    }
+
+                    if isTaken {
+                        takenNotice(String(localized: "A user with this name and host already exists."))
                     }
                 }
 
-                if !isRole {
+                if draft.takesPassword(for: viewModel.capabilities) {
                     LabeledContent(String(localized: "Password:")) {
-                        NewPasswordField(password: $password)
+                        NewPasswordField(password: $draft.password, prompt: String(localized: "Required"))
                     }
                 }
             }
             .formStyle(.columns)
-        } footer: {
-            Button(String(localized: "Cancel"), role: .cancel) { dismiss() }
-                .keyboardShortcut(.cancelAction)
-            Button(String(localized: "Create")) {
-                viewModel.createPrincipal(definition())
-                dismiss()
-            }
-            .keyboardShortcut(.defaultAction)
-            .disabled(!isValid)
         }
-        .frame(minWidth: 460, idealWidth: 480)
+        .fittedSheet(minWidth: 420, idealWidth: 480)
         .accessibilityIdentifier("usersroles-create-sheet")
     }
 
-    private func definition() -> PluginPrincipalDefinition {
-        PluginPrincipalDefinition(
-            ref: PluginPrincipalRef(
-                name: trimmedName,
-                host: viewModel.capabilities.hostScoping ? host : nil
-            ),
-            password: password.isEmpty ? nil : password,
-            canLogin: !isRole
-        )
+    private func takenNotice(_ message: String) -> some View {
+        LabeledContent("") {
+            NoticeLabel(message, severity: .error)
+                .font(.callout)
+        }
+        .accessibilityIdentifier("usersroles-create-taken")
     }
 }
 
@@ -148,108 +121,127 @@ struct ChangePasswordSheet: View {
     }
 
     var body: some View {
-        SheetChrome(
-            title: String(localized: "Change Password"),
-            subtitle: principal.displayName
+        DialogScaffold(
+            String(localized: "Change Password"),
+            lead: principal.displayName,
+            primary: DialogAction(
+                String(localized: "Set Password"),
+                isEnabled: isValid,
+                identifier: "usersroles-set-password"
+            ) {
+                viewModel.setPassword(password, for: principal)
+                dismiss()
+            },
+            cancel: DialogAction(String(localized: "Cancel")) { dismiss() }
         ) {
             Form {
                 LabeledContent(String(localized: "New password:")) {
-                    NewPasswordField(password: $password)
+                    NewPasswordField(password: $password, prompt: String(localized: "Required"))
                 }
-                SecureField(String(localized: "Verify:"), text: $verify)
+                SecureField(String(localized: "Verify:"), text: $verify, prompt: Text(String(localized: "Required")))
+                    .textFieldStyle(.roundedBorder)
 
                 if mismatch {
                     LabeledContent("") {
                         NoticeLabel(String(localized: "The passwords do not match."), severity: .error)
-                            .font(.caption)
+                            .font(.callout)
                     }
                 }
             }
             .formStyle(.columns)
-        } footer: {
-            Button(String(localized: "Cancel"), role: .cancel) { dismiss() }
-                .keyboardShortcut(.cancelAction)
-            Button(String(localized: "Set Password")) {
-                viewModel.setPassword(password, for: principal)
-                dismiss()
-            }
-            .keyboardShortcut(.defaultAction)
-            .disabled(!isValid)
         }
-        .frame(minWidth: 460, idealWidth: 480)
+        .fittedSheet(minWidth: 420, idealWidth: 480)
     }
 }
 
 // MARK: - Drop
 
+// The person chose Drop Role, so the verb keeps Return (D-16 after native audit Q2); the drop waits for Save Changes.
 struct DropPrincipalSheet: View {
+    enum OwnedObjects: Hashable {
+        case reassign
+        case drop
+    }
+
     @ObservedObject var viewModel: UsersRolesViewModel
     let prompt: PrincipalDropPrompt
 
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var reassigns = true
+    @State private var ownedObjects: OwnedObjects = .reassign
     @State private var target: PluginPrincipalRef?
 
     private var disposition: PrincipalDropPrompt.Disposition? {
-        guard reassigns else { return .dropOwned }
-        return target.map { .reassign(to: $0) }
+        switch ownedObjects {
+        case .drop: return .dropOwned
+        case .reassign: return target.map { .reassign(to: $0) }
+        }
     }
 
     var body: some View {
-        SheetChrome(
-            title: prompt.title,
-            subtitle: String(
-                localized: "Choose what happens to them when the role is dropped."
-            )
-        ) {
-            VStack(alignment: .leading, spacing: 12) {
-                Picker(String(localized: "Owned objects"), selection: $reassigns) {
-                    Text("Reassign owned objects").tag(true)
-                    Text("Drop owned objects").tag(false)
-                }
-                .pickerStyle(.radioGroup)
-                .labelsHidden()
-
-                if !reassigns {
-                    Text("Tables, views, and functions owned by this role will be deleted.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                LabeledContent(String(localized: "Reassign to")) {
-                    Picker("", selection: $target) {
-                        ForEach(prompt.reassignCandidates, id: \.self) { candidate in
-                            Text(candidate.displayName).tag(Optional(candidate))
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                }
-                .disabled(!reassigns)
-            }
-        } footer: {
-            Button(String(localized: "Cancel"), role: .cancel) {
-                viewModel.activeSheet = nil
-            }
-            .keyboardShortcut(.cancelAction)
-
-            Button(String(localized: "Drop Role"), role: .destructive) {
+        DialogScaffold(
+            prompt.title,
+            lead: String(localized: "Choose what happens to the objects it owns."),
+            primary: DialogAction(
+                String(localized: "Drop Role"),
+                isEnabled: disposition != nil,
+                identifier: "usersroles-drop"
+            ) {
                 guard let disposition else { return }
                 viewModel.confirmDrop(prompt, disposition: disposition)
+            },
+            cancel: DialogAction(String(localized: "Cancel")) { viewModel.activeSheet = nil }
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                ChoiceTiles(
+                    label: String(localized: "Owned Objects"),
+                    tiles: Self.tiles,
+                    selection: $ownedObjects
+                )
+                if ownedObjects == .reassign {
+                    Form {
+                        Picker(String(localized: "Reassign to:"), selection: $target) {
+                            ForEach(prompt.reassignCandidates, id: \.self) { candidate in
+                                Text(candidate.displayName).tag(Optional(candidate))
+                            }
+                        }
+                        .fixedSize()
+                    }
+                    .formStyle(.columns)
+                }
             }
-            .disabled(disposition == nil)
         }
-        .frame(minWidth: 460, idealWidth: 480)
+        .fittedSheet(minWidth: 420, idealWidth: 480)
         .onAppear {
             target = viewModel.connectedPrincipal ?? prompt.reassignCandidates.first
         }
     }
+
+    static let tiles: [ChoiceTile<OwnedObjects>] = [
+        ChoiceTile(
+            value: .reassign,
+            symbol: "person.crop.circle.badge.checkmark",
+            title: String(localized: "Reassign Owned Objects"),
+            detail: String(localized: "Another role takes over its tables, views and functions."),
+            identifier: "usersroles-drop-reassign"
+        ),
+        ChoiceTile(
+            value: .drop,
+            symbol: "trash",
+            title: String(localized: "Drop Owned Objects"),
+            detail: String(localized: "Its tables, views and functions are dropped with it."),
+            identifier: "usersroles-drop-owned"
+        ),
+    ]
 }
 
 // MARK: - Role membership
 
 struct RoleMembershipSheet: View {
+    private struct Role: Identifiable {
+        let name: String
+
+        var id: String { name }
+    }
+
     @ObservedObject var viewModel: UsersRolesViewModel
     let principal: PluginPrincipalRef
 
@@ -258,66 +250,94 @@ struct RoleMembershipSheet: View {
     @State private var filter = ""
     @State private var selected: Set<String> = []
 
-    private var roles: [String] {
-        let names = viewModel.changeManager.principals
+    private var roles: [Role] {
+        viewModel.changeManager.principals
             .filter { $0.isRole && $0.ref != principal }
-            .map(\.ref.name)
-        guard !filter.isEmpty else { return names }
-        return names.filter { $0.localizedCaseInsensitiveContains(filter) }
+            .map { Role(name: $0.ref.name) }
+    }
+
+    private var shownRoles: [Role] {
+        let query = filter.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return roles }
+        return roles.filter { $0.name.localizedCaseInsensitiveContains(query) }
+    }
+
+    private var hasRoles: Bool { !roles.isEmpty }
+
+    private var allShownChecked: Bool? {
+        let checked = checkedCount(in: shownRoles)
+        if checked == 0 { return false }
+        return checked == shownRoles.count ? true : nil
     }
 
     var body: some View {
-        SheetChrome(
-            title: String(localized: "Member Of"),
-            subtitle: principal.displayName
-        ) {
-            VStack(spacing: 8) {
-                NativeSearchField(text: $filter, placeholder: String(localized: "Filter roles"))
-
-                List(roles, id: \.self) { role in
-                    Toggle(role, isOn: binding(for: role))
-                        .toggleStyle(.checkbox)
-                }
-                .listStyle(.plain)
-                .alternatingRowBackgroundsCompat()
-            }
-        } footer: {
-            Button(String(localized: "Cancel"), role: .cancel) { dismiss() }
-                .keyboardShortcut(.cancelAction)
-            Button(String(localized: "Done")) {
+        DialogScaffold(
+            String(localized: "Member Of"),
+            lead: principal.displayName,
+            primary: DialogAction(String(localized: "Done"), isEnabled: hasRoles, identifier: "usersroles-membership-done") {
                 apply()
                 dismiss()
-            }
-            .keyboardShortcut(.defaultAction)
-        }
-        .frame(minWidth: 420, idealWidth: 440, minHeight: 320, idealHeight: 380)
-        .onAppear {
-            let current = viewModel.changeManager.pendingAlters[principal]?.memberOf
-                ?? viewModel.selectedPrincipal?.memberOf
-                ?? []
-            selected = Set(current)
-        }
-    }
-
-    private func binding(for role: String) -> Binding<Bool> {
-        Binding(
-            get: { selected.contains(role) },
-            set: { isOn in
-                if isOn {
-                    selected.insert(role)
-                } else {
-                    selected.remove(role)
+            },
+            cancel: DialogAction(String(localized: "Cancel")) { dismiss() }
+        ) {
+            if hasRoles {
+                CheckableObjectList(
+                    searchText: $filter,
+                    searchPrompt: String(localized: "Filter Roles"),
+                    listLabel: String(localized: "Member Of"),
+                    items: shownRoles,
+                    isChecked: { selected.contains($0.name) },
+                    setChecked: { role, isOn in
+                        if isOn {
+                            selected.insert(role.name)
+                        } else {
+                            selected.remove(role.name)
+                        }
+                    },
+                    allChecked: allShownChecked,
+                    toggleAll: {
+                        if allShownChecked == true {
+                            selected.subtract(shownRoles.map(\.name))
+                        } else {
+                            selected.formUnion(shownRoles.map(\.name))
+                        }
+                    },
+                    summary: String(
+                        format: String(localized: "%1$lld of %2$lld roles"),
+                        Int64(checkedCount(in: roles)),
+                        Int64(roles.count)
+                    ),
+                    visibleRows: 6,
+                    identifierPrefix: "usersroles-membership"
+                ) { role in
+                    Text(verbatim: role.name)
                 }
+            } else {
+                StatePane(.empty(PaneState.Empty(
+                    title: String(localized: "No Roles"),
+                    message: String(localized: "Create a role first, then make this one a member of it."),
+                    systemImage: "person.2",
+                    primary: PaneAction(String(localized: "New Role…"), identifier: "usersroles-membership-new-role") {
+                        viewModel.activeSheet = .createRole
+                    }
+                )))
             }
-        )
+        }
+        // The checklist has a fixed height, so the sheet's own height comes from it.
+        .fittedSheet(minWidth: 400, idealWidth: 440, minHeight: 400)
+        .onAppear {
+            selected = Set(viewModel.changeManager.draftDefinition(for: principal)?.memberOf ?? [])
+        }
     }
 
-    private func apply() {
-        guard let info = viewModel.changeManager.principals.first(where: { $0.ref == principal })
-        else { return }
+    // A membership in a role the list leaves out, such as PostgreSQL's own, stays selected and is not counted.
+    private func checkedCount(in roles: [Role]) -> Int {
+        roles.count { selected.contains($0.name) }
+    }
 
-        let current = viewModel.changeManager.pendingAlters[principal]
-            ?? PrincipalChangeManager.definition(from: info)
+    // A staged create is not in the server's list yet, and its draft is the create itself.
+    private func apply() {
+        guard let current = viewModel.changeManager.draftDefinition(for: principal) else { return }
 
         viewModel.stageAttributes(
             PluginPrincipalDefinition(
@@ -337,6 +357,12 @@ struct RoleMembershipSheet: View {
 // MARK: - Copy privileges
 
 struct CopyPrivilegesSheet: View {
+    // A list read while the sheet is open drops the grants read for the old one, so they are read again.
+    private struct SourceRead: Equatable {
+        let source: PluginPrincipalRef?
+        let listReadAt: Date?
+    }
+
     @ObservedObject var viewModel: UsersRolesViewModel
     let target: PluginPrincipalRef
 
@@ -346,7 +372,7 @@ struct CopyPrivilegesSheet: View {
     @State private var source: PluginPrincipalRef?
 
     private var candidates: [PrincipalRow] {
-        let rows = viewModel.principalRows.filter { $0.ref != target }
+        let rows = viewModel.allPrincipalRows.filter { $0.ref != target }
         guard !filter.isEmpty else { return rows }
         return rows.filter { $0.displayName.localizedCaseInsensitiveContains(filter) }
     }
@@ -356,42 +382,67 @@ struct CopyPrivilegesSheet: View {
         return viewModel.changeManager.hasLoadedGrants(for: source)
     }
 
+    private var sourceError: String? {
+        source.flatMap { viewModel.grantsError(for: $0) }
+    }
+
     var body: some View {
-        SheetChrome(
-            title: String(localized: "Copy Privileges"),
-            subtitle: String(
-                format: String(localized: "Copy privileges to %@"),
-                target.displayName
-            )
+        DialogScaffold(
+            String(localized: "Copy Privileges"),
+            lead: String(format: String(localized: "Copy privileges to %@"), target.displayName)
         ) {
             VStack(spacing: 8) {
                 NativeSearchField(text: $filter, placeholder: String(localized: "Filter"))
-
-                List(candidates, selection: $source) { row in
-                    Label(row.displayName, systemImage: row.symbolName)
-                        .tag(row.ref)
+                if candidates.isEmpty, !filter.isEmpty {
+                    UnavailableStateView.search(text: filter)
+                } else {
+                    List(candidates, selection: $source) { row in
+                        Label(row.displayName, systemImage: row.symbolName)
+                            .tag(row.ref)
+                    }
+                    .listStyle(.bordered)
+                    .accessibilityLabel(String(localized: "Users & Roles"))
                 }
-                .listStyle(.plain)
-                .alternatingRowBackgroundsCompat()
+                if let sourceError {
+                    NoticeBar(
+                        severity: .error,
+                        message: String(localized: "Couldn't Load Privileges"),
+                        detail: sourceError,
+                        actions: [
+                            PaneAction(String(localized: "Try Again"), identifier: "usersroles-copy-retry") {
+                                Task { await loadSource() }
+                            },
+                        ]
+                    )
+                    .accessibilityIdentifier("usersroles-copy-error")
+                }
             }
-        } footer: {
-            Button(String(localized: "Cancel"), role: .cancel) { dismiss() }
+        } auxiliary: {
+            if source != nil, !isSourceLoaded, sourceError == nil {
+                StatusLine(String(localized: "Reading Privileges…"))
+            }
+        } actions: {
+            Button(String(localized: "Cancel")) { dismiss() }
                 .keyboardShortcut(.cancelAction)
-            if source != nil, !isSourceLoaded {
-                ProgressView().controlSize(.small)
-            }
-            Button(String(localized: "Copy")) {
+                .secondaryActionStyle()
+            Button(String(localized: "Copy Privileges")) {
                 guard let source else { return }
                 viewModel.copyPrivileges(from: source, to: target)
                 dismiss()
             }
             .keyboardShortcut(.defaultAction)
+            .primaryActionStyle()
             .disabled(source == nil || !isSourceLoaded)
+            .accessibilityIdentifier("usersroles-copy-privileges")
         }
-        .frame(minWidth: 420, idealWidth: 440, minHeight: 320, idealHeight: 380)
-        .task(id: source) {
-            guard let source else { return }
-            await viewModel.loadGrants(for: source)
+        .fittedSheet(minWidth: 400, idealWidth: 440, minHeight: 320, idealHeight: 400)
+        .task(id: SourceRead(source: source, listReadAt: viewModel.lastLoadedAt)) {
+            await loadSource()
         }
+    }
+
+    private func loadSource() async {
+        guard let source else { return }
+        await viewModel.loadGrants(for: source)
     }
 }

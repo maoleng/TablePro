@@ -18,7 +18,7 @@ public sealed partial class ShellTests
         var folder = AppSession.NewDataFolder(theme);
         using (var app = AppSession.Relaunch(folder, theme))
         {
-            app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+            app.OpenSampleFromHelp();
             app.FindByName("Track", app.Find("ObjectTree"));
             var tabs = app.Find("Tabs");
 
@@ -88,7 +88,7 @@ public sealed partial class ShellTests
     public void ADoubleClickRenamesAQueryTabWithOneTabOrManyInEitherWindow(string theme)
     {
         using var app = AppSession.Relaunch(AppSession.NewDataFolder(theme), theme, maximize: false);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.FindByName("Track", app.Find("ObjectTree"));
         var tabs = app.Find("Tabs");
 
@@ -126,7 +126,7 @@ public sealed partial class ShellTests
     public void NewAndReopenedQueryTabsNeverRepeatANumberAcrossWindows(string theme)
     {
         using var app = AppSession.Relaunch(AppSession.NewDataFolder(theme), theme, maximize: false);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.FindByName("Track", app.Find("ObjectTree"));
         var tabs = app.Find("Tabs");
         int Count(string name) => tabs.FindAllDescendants(condition =>
@@ -145,7 +145,9 @@ public sealed partial class ShellTests
         app.FindMenuItem("Move tab to new window").Patterns.Invoke.Pattern.Invoke();
         var torn = app.WaitForWindow(SampleWindow);
         Assert.True(Retry.WhileFalse(() => Count("Query 3") == 0, AppSession.Wait, throwOnTimeout: false).Success);
-        WaitForTab(app.Find("Tabs", torn), "Query 3");
+        var tornTabs = app.Find("Tabs", torn);
+        WaitForTab(tornTabs, "Query 3");
+        Assert.Single(tornTabs.FindAllDescendants(condition => condition.ByControlType(ControlType.TabItem)));
         app.Chord(() => Count("Query 4") == 1, VirtualKeyShort.CONTROL, VirtualKeyShort.KEY_T);
         Assert.Equal(0, Count("Query 3"));
         app.Screenshot("153-tab-numbers-across-windows");

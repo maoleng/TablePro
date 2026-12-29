@@ -1,5 +1,7 @@
 import Foundation
 import Observation
+import SwiftUI
+import TableProImport
 import TableProModels
 
 enum SceneSheet: Identifiable {
@@ -11,10 +13,12 @@ enum SceneSheet: Identifiable {
     case newGroup(parentId: UUID?)
     case editGroup(ConnectionGroup)
     case tags
+    case projects
     case settings
     case importFile(URL)
     case export
     case importData(URL)
+    case connectionInfo(UUID)
 
     var id: String {
         switch self {
@@ -26,10 +30,12 @@ enum SceneSheet: Identifiable {
         case .newGroup(let parentId): "newGroup-\(parentId?.uuidString ?? "root")"
         case .editGroup(let group): "editGroup-\(group.id.uuidString)"
         case .tags: "tags"
+        case .projects: "projects"
         case .settings: "settings"
         case .importFile(let url): "importFile-\(url.absoluteString)"
         case .export: "export"
         case .importData(let url): "importData-\(url.absoluteString)"
+        case .connectionInfo(let id): "connectionInfo-\(id.uuidString)"
         }
     }
 
@@ -51,6 +57,11 @@ nonisolated struct PendingDataImport: Hashable, Sendable {
     let fileURL: URL
 }
 
+nonisolated enum SheetHandoff: Hashable, Sendable {
+    case open(UUID)
+    case reveal([UUID])
+}
+
 @MainActor @Observable
 final class ScenePresenter {
     /// Why the stored connection is not being restored yet. Each reason is inserted and removed by
@@ -64,23 +75,34 @@ final class ScenePresenter {
     let sceneId = UUID()
 
     var sheet: SceneSheet?
-    private(set) var editingConnectionId: UUID?
+    // The column a collapsed split view shows; the split view writes it back as the person navigates. Side by side it is
+    // the column last used, which Find searches.
+    var compactColumn: NavigationSplitViewColumn = .sidebar
+    // Side by side, the library shows until a connection opens; after that the split view fits the columns to its width.
+    // The split view writes back what it shows, so this reads `.doubleColumn` once a portrait iPad has launched.
+    var columnVisibility: NavigationSplitViewVisibility = .all
+    // Bumped by Connect and Try Again, so the open runs again for the connection on screen.
+    private(set) var connectAttempts = 0
     private(set) var pendingIntent: SceneIntent?
     private(set) var pendingTable: PendingTableRequest?
     private(set) var pendingDataImport: PendingDataImport?
     private(set) var restoreHolds: Set<RestoreHold> = []
     private(set) var editorHolds: Set<UUID> = []
-    private(set) var heldImportFile: URL?
     var refusedConnectionId: UUID?
-    private(set) var heldRefusalId: UUID?
 
     var holdsConnectionRestore: Bool { !restoreHolds.isEmpty }
 
     var isHeldByEditor: Bool { !editorHolds.isEmpty }
+    // The open connection and its database, for the window's title.
+    var windowTitle: String?
 
     @ObservationIgnored private var hasBegunLaunch = false
     @ObservationIgnored private var presentedLaunchSheet = false
     @ObservationIgnored private var presentedFirstRunPages: [FirstRunPage] = []
+    // Run after the first run closes: one sheet at a time, so the form or the import review never opens over it.
+    @ObservationIgnored private(set) var recordedStartAction: LibraryStartAction?
+    // Run once the sheet that saved or imported them has gone, and a link that came in meanwhile wins.
+    @ObservationIgnored private var handoffAfterSheet: SheetHandoff?
 
     init(isLockedAtLaunch: Bool = false) {
         guard isLockedAtLaunch else { return }
@@ -112,13 +134,49 @@ final class ScenePresenter {
         }
     }
 
-    func sheetDidDismiss(appState: AppState) {
-        guard presentedLaunchSheet, sheet == nil else { return }
+    @discardableResult
+    func sheetDidDismiss(appState: AppState) -> LibraryStartAction? {
+        guard presentedLaunchSheet, sheet == nil else { return nil }
         presentedLaunchSheet = false
         restoreHolds.remove(.firstRun)
         appState.finishFirstRun(pages: presentedFirstRunPages)
         presentedFirstRunPages = []
         appState.releaseLaunchPresentation(for: sceneId)
+        let action = recordedStartAction
+        recordedStartAction = nil
+        // A file or link the app was opened with already says what to do.
+        return pendingIntent == nil ? action : nil
+    }
+
+    func recordStartAction(_ action: LibraryStartAction) {
+        recordedStartAction = action
+    }
+
+    func openAfterSheet(_ connectionId: UUID) {
+        handoffAfterSheet = .open(connectionId)
+    }
+
+    // Opens only what the handoff opens from a clean import; anything else stays on the list, shows what it wrote and says what happened.
+    func finishImport(_ outcome: ImportOutcome, from origin: ImportOrigin) -> MobileImportOutcomeMessage? {
+        let keptEverything = outcome.failure == nil && outcome.passwordsNotKept == 0 && outcome.savedQueriesNotImported == 0
+        if case .open(let connectionId) = outcome.handoff(from: origin), keptEverything {
+            handoffAfterSheet = .open(connectionId)
+            return nil
+        }
+        handoffAfterSheet = outcome.connectionIds.isEmpty ? nil : .reveal(outcome.connectionIds)
+        return MobileImportOutcomeMessage(outcome)
+    }
+
+    // A link or file that came in while the sheet was up owns its dismissal, the same as for the start action.
+    func takeHandoffAfterSheet() -> SheetHandoff? {
+        let handoff = handoffAfterSheet
+        handoffAfterSheet = nil
+        return pendingIntent == nil ? handoff : nil
+    }
+
+    func presentSetupGuide() {
+        presentedFirstRunPages = [.origin]
+        present(.firstRun([.origin]))
     }
 
     func releaseLaunchClaim(appState: AppState) {
@@ -132,61 +190,46 @@ final class ScenePresenter {
         sheet = newSheet
     }
 
-    /// A sheet cannot take the screen from a cover that is still on it, so a file that arrives over
-    /// an open connection waits for the dismissal the cleared selection is about to produce. What
-    /// the caller passes is what SwiftUI has on screen, never what it has been asked to show:
-    /// measured on iOS 27, a cover the body has only read is cancelled without a trace when the same
-    /// update clears it, and nothing would ever call `presentHeldImport`.
-    func presentImportFile(_ url: URL, coverIsOnScreen: Bool) {
-        guard coverIsOnScreen else {
-            present(.importFile(url))
-            return
+    /// A restore hold postpones a connection that is not shown yet; it never closes one that is.
+    func presentsConnection(isShown: Bool) -> Bool {
+        isShown || !holdsConnectionRestore
+    }
+
+    // A collapsed split view pushes the detail column only when asked; side by side it is already there.
+    func showDetail() {
+        compactColumn = .detail
+    }
+
+    func noteUse(of column: NavigationSplitViewColumn) {
+        guard compactColumn != column else { return }
+        compactColumn = column
+    }
+
+    func showLibrary() {
+        compactColumn = .sidebar
+        columnVisibility = .all
+    }
+
+    func showConnection() {
+        compactColumn = .content
+        columnVisibility = .automatic
+    }
+
+    func retryConnect() {
+        connectAttempts += 1
+    }
+
+    // Nil where the form cannot open: the sample has none, and an unsaved row edit holds the window.
+    func editAction(for connection: DatabaseConnection, in appState: AppState) -> (() -> Void)? {
+        guard !connection.isSample, !isHeldByEditor else { return nil }
+        return { [weak self] in
+            self?.present(.editConnection(appState.connections.first { $0.id == connection.id } ?? connection))
         }
-        heldImportFile = url
-    }
-
-    func presentHeldImport() {
-        guard let url = heldImportFile else { return }
-        heldImportFile = nil
-        present(.importFile(url))
-    }
-
-    // The alert sits on the list, so it waits for the cover the same way an import does.
-    func presentRefusal(for connectionId: UUID, coverIsOnScreen: Bool) {
-        guard coverIsOnScreen else {
-            refusedConnectionId = connectionId
-            return
-        }
-        heldRefusalId = connectionId
-    }
-
-    func presentHeldRefusal() {
-        guard let connectionId = heldRefusalId else { return }
-        heldRefusalId = nil
-        refusedConnectionId = connectionId
-    }
-
-    /// A restore hold postpones a connection that is not open yet; it never closes one that is.
-    func presentsConnectionCover(isOnScreen: Bool) -> Bool {
-        isOnScreen || !holdsConnectionRestore
-    }
-
-    func presentConnectionEditor(for connectionId: UUID) {
-        editingConnectionId = connectionId
-    }
-
-    func dismissConnectionEditor() {
-        editingConnectionId = nil
-    }
-
-    func isEditingConnection(_ connectionId: UUID) -> Bool {
-        editingConnectionId == connectionId
     }
 
     /// A link waiting to be delivered holds the restore, so the stored connection is never opened in
     /// the same turn the link is handled. The link either replaces it (`openConnection`) or wants the
-    /// list in front of it (`importConnections`), and a restore that commits first leaves the delivery
-    /// to guess whether a cover it can no longer see is about to appear.
+    /// list in front of it (`importConnections`).
     func receive(_ intent: SceneIntent) {
         pendingIntent = intent
         restoreHolds.insert(.pendingIntent)
@@ -211,6 +254,9 @@ final class ScenePresenter {
         }
         self.pendingIntent = nil
         restoreHolds.remove(.pendingIntent)
+        // Delivered between the save and the sheet's dismissal, the link still owns that dismissal.
+        handoffAfterSheet = nil
+        recordedStartAction = nil
         return pendingIntent
     }
 

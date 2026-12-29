@@ -9,13 +9,12 @@ import TableProTheme
 
 struct DataFileContentView: View {
     @ObservedObject var controller: DataFileController
+    var onAddColumn: @MainActor @Sendable () -> Void = {}
+    var onTryAgain: @MainActor () -> Void = {}
+    var onShowInFinder: @MainActor () -> Void = {}
 
     var body: some View {
         VStack(spacing: 0) {
-            if controller.filterState.isVisible, controller.loadState == .loaded {
-                DataFileFilterPanel(controller: controller)
-                Divider()
-            }
             content
             if controller.sheets.count > 1 {
                 Divider()
@@ -34,7 +33,7 @@ struct DataFileContentView: View {
             loadingView
                 .gridStandInBackground()
         case .failed(let message):
-            UnavailableStateView(String(localized: "This file can’t be opened"), systemImage: "exclamationmark.triangle", description: Text(message))
+            StatePane(Self.failureState(message: message, onTryAgain: onTryAgain, onShowInFinder: onShowInFinder))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .gridStandInBackground()
         case .loaded:
@@ -67,13 +66,49 @@ struct DataFileContentView: View {
     }
 
     private var emptyView: some View {
-        let hasRows = controller.totalRowCount > 0
-        return UnavailableStateView(
-            hasRows ? String(localized: "No matching rows") : String(localized: "No rows"),
-            systemImage: hasRows ? "line.3.horizontal.decrease.circle" : "doc"
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .themeBackground(.gridBackground, native: Color(nsColor: .textBackgroundColor))
+        StatePane(Self.emptyState(for: controller, onAddColumn: onAddColumn))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .themeBackground(.gridBackground, native: Color(nsColor: .textBackgroundColor))
+    }
+
+    static func failureState(
+        message: String,
+        onTryAgain: @escaping @MainActor () -> Void,
+        onShowInFinder: @escaping @MainActor () -> Void
+    ) -> PaneState {
+        .failed(PaneState.Failure(
+            title: String(localized: "Couldn't Open the File"),
+            message: message,
+            primary: PaneAction(String(localized: "Try Again"), identifier: "data-file-retry", perform: onTryAgain),
+            secondary: [
+                PaneAction(String(localized: "Show in Finder"), identifier: "data-file-show-in-finder", perform: onShowInFinder),
+            ]
+        ))
+    }
+
+    // A file with rows that a filter, a search or Show These Rows hides offers the way back; an empty one offers the
+    // first row and column.
+    static func emptyState(for controller: DataFileController, onAddColumn: @escaping @MainActor @Sendable () -> Void) -> PaneState {
+        guard controller.totalRowCount == 0 else {
+            return .filteredEmpty(subject: nil, clear: { [weak controller] in
+                controller?.showAllRows()
+                controller?.clearFilters()
+            }, edit: nil)
+        }
+        let editable = controller.isEditable && !controller.isBusy
+        return .empty(PaneState.Empty(
+            title: String(localized: "No Rows"),
+            message: editable ? String(localized: "Add a row or a column to start filling in this file.") : nil,
+            systemImage: "tablecells",
+            primary: editable
+                ? PaneAction(String(localized: "Add Row"), identifier: "data-file-empty-add-row") { [weak controller] in
+                    controller?.appendRow()
+                }
+                : nil,
+            secondary: editable
+                ? [PaneAction(String(localized: "Add Column…"), identifier: "data-file-empty-add-column", perform: onAddColumn)]
+                : []
+        ))
     }
 
     private var configuration: DataGridConfiguration {

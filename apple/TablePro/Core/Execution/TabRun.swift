@@ -23,7 +23,7 @@ struct TabRun {
         in coordinator: MainContentCoordinator
     ) -> TabRun? {
         guard let tab = coordinator.tabManager.tabs.first(where: { $0.id == tabId }) else { return nil }
-        if let missing = parameters.first(where: { !$0.isNull && $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+        if let missing = parameters.first(where: { $0.isAwaitingValue }) {
             coordinator.tabManager.mutate(tabId: tabId) {
                 $0.execution.errorMessage = String(format: String(localized: "Missing value for parameter: %@"), ":\(missing.name)")
             }
@@ -34,11 +34,15 @@ struct TabRun {
         coordinator.tabManager.mutate(tabId: tabId) { tab in
             tab.execution.executionTime = nil
             tab.execution.errorMessage = nil
+            tab.execution.readOnlyRefusal = nil
+            tab.execution.settingOffer = nil
+            tab.execution.isLoadDeclined = false
         }
         guard let scope = coordinator.scope(for: tab) else {
             guard coordinator.tabExecution.settle(claim) else { return nil }
             coordinator.tabManager.mutate(tabId: tabId) { tab in
                 tab.execution.errorMessage = String(localized: "Not connected to database")
+                tab.execution.errorOrigin = tab.tabType == .table ? .tableLoad : .statement(nil)
                 tab.pagination.isLoading = false
             }
             return nil

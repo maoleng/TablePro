@@ -34,9 +34,15 @@ internal enum ConnectionFailureClassifier {
         return .failed(info(for: error))
     }
 
+    // The pane's headline, and the alert's title where the pane isn't on screen.
+    internal static func alertTitle(connectionName: String?) -> String {
+        guard let connectionName, !connectionName.isEmpty else { return String(localized: "Couldn't Connect") }
+        return String(format: String(localized: "Couldn't Connect to “%@”"), connectionName)
+    }
+
     internal static func endReason(for error: Error, canEditConnection: Bool) -> ConnectionEndReason? {
         switch outcome(for: error, canEditConnection: canEditConnection) {
-        case .cancelled:
+        case .cancelled, .declined:
             return nil
         case .failed(let info):
             return .connectFailed(info, nil)
@@ -46,14 +52,25 @@ internal enum ConnectionFailureClassifier {
     }
 
     internal static func recoveryAction(for error: Error, canEditConnection: Bool = true) -> ConnectionRecoveryAction? {
-        if error is LoadableExtensionError || error is SSLModeNotSupportedError {
+        if error is LoadableExtensionError || error is SSLModeNotSupportedError || error is SupabaseDirectHostError {
             return canEditConnection ? .editConnection : nil
         }
         if error is LocalNetworkAccessError {
             return .openLocalNetworkSettings
         }
-        guard let pluginError = error as? PluginError else { return nil }
-        switch pluginError {
+        // A plugin that failed to load or install never reached the server, whatever its text says.
+        if let pluginError = error as? PluginError {
+            return recoveryAction(for: pluginError, canEditConnection: canEditConnection)
+        }
+        // The server answered and refused the user, so the username or password is what needs changing.
+        if canEditConnection, !(error is SSLHandshakeError), isAuthenticationFailure(error) {
+            return .editSignIn
+        }
+        return nil
+    }
+
+    private static func recoveryAction(for error: PluginError, canEditConnection: Bool) -> ConnectionRecoveryAction? {
+        switch error {
         case .pluginNotInstalled:
             return .installPlugin
         case .pluginLoadFailed(let pluginId, _, _):
@@ -77,6 +94,18 @@ internal enum ConnectionFailureClassifier {
         return nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError
     }
 
+    // One title and one button for every route that meets a driver this Mac does not have yet.
+    internal static func missingDriverInfo(_ driverName: String) -> ConnectionFailureInfo {
+        ConnectionFailureInfo(
+            title: missingDriverTitle(driverName),
+            message: String(localized: "TablePro downloads this driver from the plugin registry before it connects.")
+        )
+    }
+
+    internal static func missingDriverTitle(_ driverName: String) -> String {
+        String(format: String(localized: "%@ Driver Not Installed"), driverName)
+    }
+
     private static let invalidAuthorizationSQLState = "28000"
     private static let mysqlAccessDeniedErrorCode = 1_045
 
@@ -91,6 +120,11 @@ internal enum ConnectionFailureClassifier {
             return messageIndicatesAuthenticationFailure(pluginError.pluginErrorMessage)
         }
         return messageIndicatesAuthenticationFailure(error.localizedDescription)
+    }
+
+    // By the driver's SQLSTATE alone: a file on an SSH server can also fail on the SSH sign-in, which no key answers.
+    internal static func isFileKeyRefusal(_ error: Error) -> Bool {
+        (error as? any PluginDriverError)?.pluginSqlState == invalidAuthorizationSQLState
     }
 
     // SQL Server, Oracle, Redis, Cassandra and Snowflake word a refused login their own way.
@@ -109,6 +143,9 @@ internal enum ConnectionFailureClassifier {
     }
 
     internal static func info(for error: Error) -> ConnectionFailureInfo {
+        if case PluginError.pluginNotInstalled(let driverName) = error {
+            return missingDriverInfo(driverName)
+        }
         if error is SSLHandshakeError {
             return ConnectionFailureInfo(message: SSLHandshakeError.formatted(error))
         }
@@ -118,6 +155,13 @@ internal enum ConnectionFailureClassifier {
                 message: refusal.errorDescription ?? "",
                 recoverySuggestion: refusal.recoverySuggestion,
                 details: info(for: refusal.underlying).lines.joined(separator: "\n")
+            )
+        }
+        if let unreachable = error as? SupabaseDirectHostError {
+            return ConnectionFailureInfo(
+                message: unreachable.errorDescription ?? "",
+                recoverySuggestion: unreachable.recoverySuggestion,
+                details: info(for: unreachable.underlying).lines.joined(separator: "\n")
             )
         }
         let nsError = error as NSError

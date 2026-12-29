@@ -163,7 +163,9 @@ struct PluginBackedDriverTests {
         }
         #expect(count == 2)
         let columns = [ColumnInfo(name: "id", typeName: "UInt64"), ColumnInfo(name: "name", typeName: "String")]
-        #expect(RowLocator.locate(cells: row.cells, columns: columns, columnDetails: columns, identity: .everyColumn) == nil)
+        #expect(RowLocator.locate(
+            cells: row.cells, columns: columns, columnDetails: columns, identity: .everyColumn, databaseType: .clickhouse
+        ) == nil)
     }
 
     // The Mac writes such a plugin's rows with its own SQL; on iOS that is SQLBuilder, reached only by a non-writer.
@@ -225,6 +227,7 @@ struct PluginBackedDriverTests {
             table: "events",
             schema: nil,
             columns: ["id", "name", "note"],
+            columnTypes: [:],
             originalRow: ["1", "signup", nil],
             documentLocator: nil,
             changes: [(column: "name", value: "purchase")]
@@ -332,5 +335,21 @@ struct PluginBackedDriverTests {
         #expect(columns.map(\.name) == ["id", "name"])
         #expect(columns.map(\.ordinalPosition) == [0, 1])
         #expect(columns.map(\.isPrimaryKey) == [true, false])
+    }
+
+    @Test("Catalog columns keep the plugin's enum labels, and only an always identity refuses written values")
+    func columnsKeepLabelsAndIdentityKind() async throws {
+        let plugin = StubPluginDriver()
+        plugin.scriptedColumns = [
+            PluginColumnInfo(name: "ID", dataType: "NUMBER", isNullable: false, identityKind: .always),
+            PluginColumnInfo(name: "SEQ", dataType: "NUMBER", isNullable: false, identityKind: .byDefault),
+            PluginColumnInfo(name: "status", dataType: "Enum8('new' = 1, 'paid' = 2)", allowedValues: ["new", "paid"])
+        ]
+
+        let columns = try await makeDriver(plugin).fetchColumns(table: "events", schema: nil)
+
+        #expect(columns.map(\.rejectsWrittenValues) == [true, false, false])
+        #expect(columns.map(\.isServerOwned) == [true, false, false])
+        #expect(columns.map(\.allowedValues) == [nil, nil, ["new", "paid"]])
     }
 }

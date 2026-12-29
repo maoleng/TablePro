@@ -12,6 +12,9 @@ public enum SqlLexer {
     public static let newline = UInt16(UnicodeScalar("\n").value)
     public static let carriageReturn = UInt16(UnicodeScalar("\r").value)
     public static let formFeed: UInt16 = 0x0C
+    public static let verticalTab: UInt16 = 0x0B
+    public static let wideDash: UInt16 = 0xFF0D
+    public static let wideSlash: UInt16 = 0xFF0F
     public static let singleQuote = UInt16(UnicodeScalar("'").value)
     public static let doubleQuote = UInt16(UnicodeScalar("\"").value)
     public static let backtick = UInt16(UnicodeScalar("`").value)
@@ -30,6 +33,11 @@ public enum SqlLexer {
     public static let capitalN = UInt16(UnicodeScalar("N").value)
     public static let openAngleQuote: UInt16 = 0x27E8
     public static let closeAngleQuote: UInt16 = 0x27E9
+    public static let openCurlySingleQuote: UInt16 = 0x2018
+    public static let closeCurlySingleQuote: UInt16 = 0x2019
+    public static let openCurlyDoubleQuote: UInt16 = 0x201C
+    public static let closeCurlyDoubleQuote: UInt16 = 0x201D
+    public static let unicodeLineBreaks: Set<UInt16> = [0x0085, 0x2028, 0x2029]
     private static let openBracket = UInt16(UnicodeScalar("[").value)
     private static let closeBracket = UInt16(UnicodeScalar("]").value)
     private static let openBrace = UInt16(UnicodeScalar("{").value)
@@ -56,6 +64,12 @@ public enum SqlLexer {
         character == space || character == tab || character == newline || character == carriageReturn
     }
 
+    // What may stand around the `/` of a line that holds nothing else.
+    public static func isLineBlank(_ character: UInt16) -> Bool {
+        character == space || character == tab || character == carriageReturn || character == verticalTab
+            || character == formFeed
+    }
+
     public static func isQuote(_ character: UInt16) -> Bool {
         character == singleQuote || character == doubleQuote || character == backtick
     }
@@ -66,6 +80,14 @@ public enum SqlLexer {
 
     public static func startsBlockComment(_ text: NSString, at offset: Int, length: Int) -> Bool {
         text.character(at: offset) == slash && offset + 1 < length && text.character(at: offset + 1) == star
+    }
+
+    public static func startsWideLineComment(_ text: NSString, at offset: Int, length: Int) -> Bool {
+        text.character(at: offset) == wideDash && offset + 1 < length && text.character(at: offset + 1) == dash
+    }
+
+    public static func startsWideBlockComment(_ text: NSString, at offset: Int, length: Int) -> Bool {
+        text.character(at: offset) == wideSlash && offset + 1 < length && text.character(at: offset + 1) == star
     }
 
     /// A MySQL conditional comment, whose body is executed rather than ignored.
@@ -242,6 +264,31 @@ public enum SqlLexer {
         return (length, Span(next: length, newlines: newlines, isClosed: false))
     }
 
+    // ClickHouse ends `‘...’` and `“...”` at the first matching closer: no escape, no doubling.
+    public static func skipCurlyQuoted(_ text: NSString, from offset: Int, length: Int) -> Span {
+        let closer = text.character(at: offset) == openCurlySingleQuote ? closeCurlySingleQuote : closeCurlyDoubleQuote
+        var cursor = offset + 1
+        var newlines = 0
+        while cursor < length {
+            let character = text.character(at: cursor)
+            if character == newline {
+                newlines += 1
+            }
+            if character == closer {
+                return Span(next: cursor + 1, newlines: newlines)
+            }
+            cursor += 1
+        }
+        return Span(next: length, newlines: newlines, isClosed: false)
+    }
+
+    // Where the first `opener` after `from` starts, compared unit by unit as ClickHouse compares bytes.
+    public static func heredocCloser(_ text: NSString, opener: String, from: Int, length: Int) -> Int? {
+        guard from < length else { return nil }
+        let found = text.range(of: opener, options: .literal, range: NSRange(location: from, length: length - from))
+        return found.location == NSNotFound ? nil : found.location
+    }
+
     /// Whether `--` at `offset` starts a comment. MySQL and MariaDB read `--` as a comment only when a space or a
     /// control character follows it, measured on 8.4 and 11.8 as `SELECT 1--1` returning 2. Both ask `my_iscntrl`,
     /// which answers yes for U+007F as it does for everything below the space.
@@ -263,13 +310,15 @@ public enum SqlLexer {
         from offset: Int,
         length: Int,
         carriageReturnEnds: Bool,
-        formFeedEnds: Bool
+        formFeedEnds: Bool,
+        unicodeLineBreaksEnd: Bool = false
     ) -> Int {
         var cursor = min(offset, length)
         while cursor < length {
             let character = text.character(at: cursor)
             if character == newline || (carriageReturnEnds && character == carriageReturn)
-                || (formFeedEnds && character == formFeed) {
+                || (formFeedEnds && character == formFeed)
+                || (unicodeLineBreaksEnd && unicodeLineBreaks.contains(character)) {
                 return cursor
             }
             cursor += 1

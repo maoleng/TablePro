@@ -60,6 +60,7 @@ final class MockDatabaseDriver: DatabaseDriver, SchemaSwitchable, @unchecked Sen
     }
 
     var sessionTransactionStateToReturn: PluginSessionTransactionState = .unknown
+    var sessionHeldState: PluginSessionHeldState = []
     var sessionTransactionStateGate: AsyncGate?
     var sessionTransactionStateReadWasCancelled = false
     private(set) var finishedSessionTransactionStateReads = 0
@@ -137,6 +138,10 @@ final class MockDatabaseDriver: DatabaseDriver, SchemaSwitchable, @unchecked Sen
     // Holds `execute` until the test opens it, whether or not the task awaiting it is cancelled.
     var executeGate: AsyncGate?
 
+    var executeResultToReturn = QueryResult(
+        columns: [], columnTypes: [], rows: [], rowsAffected: 0, executionTime: 0, error: nil
+    )
+
     func execute(query: String) async throws -> QueryResult {
         executedQueries.append(query)
         await executeGate?.wait()
@@ -144,7 +149,7 @@ final class MockDatabaseDriver: DatabaseDriver, SchemaSwitchable, @unchecked Sen
         if executeDelaySeconds > 0 {
             try await Task.sleep(nanoseconds: UInt64(executeDelaySeconds * 1_000_000_000))
         }
-        return QueryResult(columns: [], columnTypes: [], rows: [], rowsAffected: 0, executionTime: 0, error: nil)
+        return executeResultToReturn
     }
 
     private(set) var executedQueries: [String] = []
@@ -1209,6 +1214,28 @@ struct SQLSchemaProviderTests {
         let values = await provider.allowedValues(forColumn: "status", in: [])
 
         #expect(values == ["open", "closed"])
+    }
+
+    @Test("a list column's element labels are not offered as its values")
+    func listColumnOffersNoValues() async {
+        let driver = MockDatabaseDriver()
+        driver.currentSchema = "public"
+        driver.columnsToReturn = [
+            "orders": [
+                ColumnInfo(name: "moods", dataType: "ENUM[]", isNullable: true, isPrimaryKey: false, allowedValues: ["sad", "ok"]),
+                ColumnInfo(name: "mood", dataType: "ENUM", isNullable: true, isPrimaryKey: false, allowedValues: ["sad", "ok"])
+            ]
+        ]
+        let provider = SQLSchemaProvider.reading(from: driver)
+        await provider.resetForDatabase(
+            "db", tables: [TestFixtures.makeTableInfo(name: "orders", schema: "public")], driver: driver
+        )
+        await provider.waitForEagerColumnLoad()
+        _ = await provider.getColumns(for: "orders", schema: "public")
+        let orders = [TableReference(tableName: "orders", alias: nil, schema: "public")]
+
+        #expect(await provider.allowedValues(forColumn: "moods", in: orders).isEmpty)
+        #expect(await provider.allowedValues(forColumn: "mood", in: orders) == ["sad", "ok"])
     }
 }
 

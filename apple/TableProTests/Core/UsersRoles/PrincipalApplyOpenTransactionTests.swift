@@ -1,5 +1,5 @@
-// MySQL and Oracle commit the session's open transaction before a GRANT or CREATE USER runs, so the
-// user's pending work would be committed by a Users & Roles apply. The apply is refused instead.
+// MySQL and Oracle commit the session's open transaction before a GRANT or CREATE USER runs, and PostgreSQL and
+// SQL Server would leave the apply in it for the user's ROLLBACK to take back. The apply is refused instead.
 
 import Foundation
 import TableProPluginKit
@@ -11,9 +11,13 @@ private final class TransactionHoldingPrincipalDriver: PluginDriverStub, PluginP
     private let lock = NSLock()
     private var executed: [String] = []
     private let rollsBack: Bool
+    private let state: PluginSessionTransactionState
+    let reportsSessionTransactionState: Bool
 
-    init(rollsBack: Bool) {
+    init(rollsBack: Bool, state: PluginSessionTransactionState = .inTransaction, reportsState: Bool = true) {
         self.rollsBack = rollsBack
+        self.state = state
+        reportsSessionTransactionState = reportsState
     }
 
     var executedQueries: [String] { lock.withLock { executed } }
@@ -21,7 +25,7 @@ private final class TransactionHoldingPrincipalDriver: PluginDriverStub, PluginP
     var supportsTransactions: Bool { true }
     var rollsBackPrincipalStatements: Bool { rollsBack }
 
-    func sessionTransactionState() async -> PluginSessionTransactionState { .inTransaction }
+    func sessionTransactionState() async -> PluginSessionTransactionState { state }
 
     func execute(query: String) async throws -> PluginQueryResult {
         lock.withLock { executed.append(query) }
@@ -41,10 +45,8 @@ private final class TransactionHoldingPrincipalDriver: PluginDriverStub, PluginP
 
 @MainActor
 struct PrincipalApplyOpenTransactionTests {
-    @Test("An apply that would commit the open transaction runs nothing")
-    func refusedWhileTransactionIsOpen() async {
-        let driver = TransactionHoldingPrincipalDriver(rollsBack: false)
-        let connection = TestFixtures.makeConnection(type: .oracle)
+    private func apply(_ driver: TransactionHoldingPrincipalDriver, type: DatabaseType) async throws -> (any Error)? {
+        let connection = TestFixtures.makeConnection(type: type)
         DatabaseManager.shared.injectSession(
             ConnectionSession(connection: connection, driver: PluginDriverAdapter(connection: connection, pluginDriver: driver)),
             for: connection.id
@@ -52,22 +54,77 @@ struct PrincipalApplyOpenTransactionTests {
         defer { DatabaseManager.shared.removeSession(for: connection.id) }
 
         let change = PrincipalChange.create(PluginPrincipalDefinition(ref: PluginPrincipalRef(name: "X"), password: "p"))
-        await #expect(throws: DatabaseError.self) {
+        let review = try PrincipalStatementGenerator(driver: driver).review(changes: [change], baseline: .empty)
+        do {
             try await DatabaseManager.shared.executePrincipalChanges(
-                changes: [change],
-                databaseType: .oracle,
-                connectionId: connection.id
+                review,
+                databaseType: type,
+                connectionId: connection.id,
+                gate: AlwaysAllowGate()
             )
+            return nil
+        } catch {
+            return error
         }
+    }
+
+    @Test("An apply that would commit the open transaction runs nothing")
+    func refusedWhileTransactionIsOpen() async throws {
+        let driver = TransactionHoldingPrincipalDriver(rollsBack: false)
+        #expect(try await apply(driver, type: .oracle) is DatabaseError)
         #expect(driver.executedQueries.isEmpty)
+    }
+
+    @Test("An apply that would join the open transaction runs nothing")
+    func refusedInsteadOfJoining() async throws {
+        let driver = TransactionHoldingPrincipalDriver(rollsBack: true)
+        #expect(try await apply(driver, type: .postgresql) is DatabaseError)
+        #expect(driver.executedQueries.isEmpty)
+    }
+
+    @Test("A transaction probe that fails counts as an open transaction where the driver can answer")
+    func unknownStateIsRefused() async throws {
+        let driver = TransactionHoldingPrincipalDriver(rollsBack: true, state: .unknown)
+        #expect(try await apply(driver, type: .postgresql) is DatabaseError)
+        #expect(driver.executedQueries.isEmpty)
+    }
+
+    @Test("An apply on a session holding table locks runs nothing")
+    func refusedWhileLocksAreHeld() async throws {
+        let driver = TransactionHoldingPrincipalDriver(rollsBack: false, state: .holdsSessionLocks)
+        #expect(try await apply(driver, type: .mysql) is DatabaseError)
+        #expect(driver.executedQueries.isEmpty)
+    }
+
+    @Test("What ran in a transaction the server would not roll back counts as run, since it can still be committed")
+    func leftOpenWorkCountsAsRun() {
+        let ran = PrincipalApplyError(
+            disposition: .leftOpen, reason: "deadlock", ran: ["ALTER USER U"], failed: "DROP USER V",
+            failedMayHaveRun: false, notRun: []
+        )
+        #expect(ran.mayHaveChangedServer)
+        #expect(ran.report(listReadAgain: true).contains("still open on this connection"))
+
+        let nothingRan = PrincipalApplyError(
+            disposition: .leftOpen, reason: "deadlock", ran: [], failed: "ALTER USER U", failedMayHaveRun: false, notRun: []
+        )
+        #expect(!nothingRan.mayHaveChangedServer)
+        #expect(nothingRan.report(listReadAgain: false).hasPrefix("deadlock\n"))
+    }
+
+    @Test("A driver that cannot report its transactions saves as before")
+    func unreportedStateRuns() async throws {
+        let driver = TransactionHoldingPrincipalDriver(rollsBack: false, state: .unknown, reportsState: false)
+        #expect(try await apply(driver, type: .mysql) == nil)
+        #expect(driver.executedQueries == ["CREATE USER X"])
     }
 }
 
 // The review sheet showed a Cancel at the gate as a failed apply.
 @MainActor
 struct PrincipalApplyGateDenialTests {
-    private func apply(gate: any ExecutionGate) async -> (failure: GatedOperationFailure?, executed: [String]) {
-        let driver = TransactionHoldingPrincipalDriver(rollsBack: true)
+    private func apply(gate: any ExecutionGate) async throws -> (failure: GatedOperationFailure?, executed: [String]) {
+        let driver = TransactionHoldingPrincipalDriver(rollsBack: true, state: .idle)
         let connection = TestFixtures.makeConnection(type: .postgresql)
         DatabaseManager.shared.injectSession(
             ConnectionSession(connection: connection, driver: PluginDriverAdapter(connection: connection, pluginDriver: driver)),
@@ -76,9 +133,10 @@ struct PrincipalApplyGateDenialTests {
         defer { DatabaseManager.shared.removeSession(for: connection.id) }
 
         let change = PrincipalChange.create(PluginPrincipalDefinition(ref: PluginPrincipalRef(name: "X"), password: "p"))
+        let review = try PrincipalStatementGenerator(driver: driver).review(changes: [change], baseline: .empty)
         do {
             try await DatabaseManager.shared.executePrincipalChanges(
-                changes: [change],
+                review,
                 databaseType: .postgresql,
                 connectionId: connection.id,
                 gate: gate
@@ -90,8 +148,8 @@ struct PrincipalApplyGateDenialTests {
     }
 
     @Test("A Cancel at the gate ends the apply quietly, with nothing run")
-    func cancelIsQuiet() async {
-        let result = await apply(gate: AlwaysDenyGate.cancelling)
+    func cancelIsQuiet() async throws {
+        let result = try await apply(gate: AlwaysDenyGate.cancelling)
 
         #expect(result.failure == .cancelledByUser)
         #expect(result.failure?.message == nil)
@@ -99,8 +157,8 @@ struct PrincipalApplyGateDenialTests {
     }
 
     @Test("A refused apply says why and is not a failed statement")
-    func refusalExplainsItself() async {
-        let result = await apply(gate: AlwaysDenyGate(reason: "Safe Mode is read-only"))
+    func refusalExplainsItself() async throws {
+        let result = try await apply(gate: AlwaysDenyGate(reason: "Safe Mode is read-only"))
 
         #expect(result.failure == .refused("Safe Mode is read-only"))
         #expect(result.executed.isEmpty)

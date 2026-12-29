@@ -90,23 +90,43 @@ internal final class RowGenerationLiveSource: RowGenerationDataSource {
         let referencedColumns = request.referencedColumns
         let limit = Self.referenceSampleLimit
         let tuples = try await manager.withMetadataDriver(scope: targetScope, workload: .bulk) { driver in
-            let quoted = referencedColumns.map { driver.quoteIdentifier($0) }
-            let list = quoted.joined(separator: ", ")
             let table = SchemaQualifiedName.render(
                 name: reference.referencedTable,
                 schema: reference.referencedSchema,
                 databaseType: databaseType,
                 quote: driver.quoteIdentifier
             )
-            let filter = quoted.map { "\($0) IS NOT NULL" }.joined(separator: " AND ")
-            let sql = "SELECT DISTINCT \(list) FROM \(table) WHERE \(filter) "
-                + Self.orderAndLimit(list, limit: limit, dialect: dialect)
+            let sql = Self.referenceSampleQuery(
+                columns: referencedColumns, quotedTable: table, limit: limit, dialect: dialect,
+                driver: driver.plugin, quote: driver.quoteIdentifier
+            )
             let result = try await driver.execute(query: sql)
             if let error = result.error { throw error }
             return result.rows.map { Array($0.prefix(referencedColumns.count)) }
         }
         let name = [reference.referencedSchema, reference.referencedTable].compactMap { $0?.nilIfEmpty }.joined(separator: ".")
         return RowGenerationReferenceSource(id: request.id, referencedTable: name, columns: request.columns, tuples: tuples)
+    }
+
+    // The connected driver's window first: it knows the server's release, and the dialect does not.
+    nonisolated internal static func referenceSampleQuery(
+        columns: [String],
+        quotedTable: String,
+        limit: Int,
+        dialect: SQLDialectDescriptor,
+        driver: (any PluginDatabaseDriver)?,
+        quote: (String) -> String
+    ) -> String {
+        let quoted = columns.map(quote)
+        let list = quoted.joined(separator: ", ")
+        let filter = quoted.map { "\($0) IS NOT NULL" }.joined(separator: " AND ")
+        let statement = "SELECT DISTINCT \(list) FROM \(quotedTable) WHERE \(filter)"
+        if let windowed = driver?.windowedStatement(
+            "\(statement) ORDER BY \(list)", columns: columns, limit: limit, offset: 0
+        ) {
+            return windowed
+        }
+        return "\(statement) " + orderAndLimit(list, limit: limit, dialect: dialect)
     }
 
     nonisolated private static func orderAndLimit(_ list: String, limit: Int, dialect: SQLDialectDescriptor) -> String {
@@ -240,14 +260,24 @@ internal final class RowGenerationLiveSource: RowGenerationDataSource {
             try await sink.commitTransaction()
             return written
         } catch {
+            var underlying: (any Error)? = error is PluginImportCancellationError || error is CancellationError
+                ? nil : error
             do {
                 try await sink.rollbackTransaction()
             } catch {
+                // Still open on a connection the app cannot close: the rows wait in it, and the user has to end it.
                 logger.warning("Generate Rows rollback failed: \(error.publicLogShape, privacy: .public)")
+                underlying = error
             }
-            let kept = sink.transactionOutcome == .rolledBack ? 0 : written
-            let underlying: (any Error)? = error is PluginImportCancellationError ? nil : error
-            throw RowGenerationWriteError(underlying: underlying, keptRows: kept)
+            // Counted from what the transaction kept: a server that ended it, as for a deadlock victim, took them all.
+            switch sink.transactionOutcome {
+            case .rolledBack, .endedByServer:
+                throw RowGenerationWriteError(underlying: underlying, keptRows: 0)
+            case .unconfirmed:
+                throw RowGenerationWriteError(underlying: underlying, keptRows: 0, unconfirmedRows: written)
+            case .untracked, .committed, .committedBeforeRollback, .endedByFile:
+                throw RowGenerationWriteError(underlying: underlying, keptRows: written)
+            }
         }
     }
 
@@ -262,7 +292,8 @@ internal final class RowGenerationLiveSource: RowGenerationDataSource {
         case .success(let inserted): kept = inserted
         case .failure(let failure): kept = failure.keptRows
         }
-        if kept > 0 {
+        let mayHaveChanged = if case .failure(let failure) = result { failure.unconfirmedRows > 0 } else { false }
+        if kept > 0 || mayHaveChanged {
             AppCommands.shared.objectChanged.send(
                 DatabaseObjectChange(connectionId: connection.id, scope: scope, name: tableName, kind: .rows)
             )
@@ -270,15 +301,18 @@ internal final class RowGenerationLiveSource: RowGenerationDataSource {
         // A cancelled run is left out of history and notifications, as a cancelled import is: they stopped it.
         if case .failure(let failure) = result, failure.isCancellation { return }
         let failureMessage: String? = if case .failure(let failure) = result { failure.errorDescription } else { nil }
+        // A lost COMMIT may have kept every row it sent, so history gives no count rather than none.
+        let unconfirmed = if case .failure(let failure) = result { failure.unconfirmedRows } else { 0 }
+        let summary = unconfirmed > 0 ? "\(unconfirmed) sent, commit unconfirmed" : "\(kept) inserted"
         await historyRecorder.record(QueryHistoryRecordRequest(
-            query: "-- Generate \(rowCount) rows into \(tableName) (\(kept) inserted)",
+            query: "-- Generate \(rowCount) rows into \(tableName) (\(summary))",
             connectionId: connection.id,
             databaseName: scope.database,
             databaseType: connection.type,
             schemaName: scope.schema,
             source: .dataImport,
             executionTime: Date().timeIntervalSince(startedAt),
-            rowCount: kept,
+            rowCount: unconfirmed > 0 ? -1 : kept,
             wasSuccessful: failureMessage == nil,
             errorMessage: failureMessage
         ))
@@ -295,16 +329,20 @@ internal final class RowGenerationLiveSource: RowGenerationDataSource {
 
     // MARK: - Script
 
-    internal func insertScript(columns: [String], rows: [[PluginCellValue]]) throws -> String {
+    internal func insertScript(
+        columns: [String], columnTypeNames: [String?], rows: [[PluginCellValue]]
+    ) throws -> String {
         let driver = manager.driver(for: connection.id)
         let converter = try SQLRowToStatementConverter(
             tableName: tableName,
             schemaName: SchemaQualifiedName.explicitSchema(scope.schema, databaseType: connection.type),
             columns: columns,
+            columnTypeNames: columnTypeNames,
             primaryKeyColumns: [],
             databaseType: connection.type,
             quoteIdentifier: driver?.quoteIdentifier,
-            escapeStringLiteral: driver?.escapeStringLiteral
+            escapeStringLiteral: driver?.escapeStringLiteral,
+            typedLiteral: driver?.literal
         )
         let perStatement = min(
             Self.batchRowCount,

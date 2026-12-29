@@ -20,12 +20,30 @@ class PostgreSQLPluginDriver: LibPQBackedDriver, @unchecked Sendable {
     private var catalogPresence: PostgreSQLCatalogPresence?
     let sessionFacts = OSAllocatedUnfairLock(initialState: PostgreSQLSessionFacts.unknown)
     private let listingDegradeReported = OSAllocatedUnfairLock(initialState: false)
+    // What a table revoke from this session does to each grantee's column grants, as last read. Keyed by the name's
+    // bytes: NFC and NFD spellings are two roles.
+    let heldPrincipalGrants = OSAllocatedUnfairLock(initialState: [[UInt8]: PostgreSQLRevokeBasis]())
 
     var sessionLexicalState: PluginSessionLexicalState? { core.sessionLexicalState }
 
     var serverVersionNumber: Int32 {
         let reported = core.serverVersionNumber
         return sessionFacts.withLock { $0.resolvedServerVersion(reported: reported) }
+    }
+
+    // In the class body so KingbaseES, whose `server_version` is the PostgreSQL release it is built on, names its own.
+    var serverIdentity: PluginServerIdentity? {
+        Self.identity(serverVersionSetting: core.serverVersionSetting, serverVersion: core.serverVersion)
+    }
+
+    static func identity(serverVersionSetting: String?, serverVersion: String?) -> PluginServerIdentity? {
+        guard let reported = serverVersionSetting ?? serverVersion else { return nil }
+        let version = PostgreSQLServerRelease.version(fromSetting: reported)
+        return PluginServerIdentity(
+            product: "PostgreSQL",
+            version: version,
+            report: reported == version ? nil : reported
+        )
     }
 
     var versionedCapabilities: PostgreSQLCapabilities {
@@ -65,6 +83,8 @@ class PostgreSQLPluginDriver: LibPQBackedDriver, @unchecked Sendable {
 
     // In the class body so PGlite, which inherits the debugger conformance, can turn it off.
     var canDebugRoutines: Bool { true }
+    // In the class body so PGlite and KingbaseES, where no call has been measured, can turn it off.
+    var canRunRoutines: Bool { true }
     var canFollowNotifications: Bool { true }
 
     // In the class body so KingbaseES, whose catalog is not established, can answer none.
@@ -298,6 +318,15 @@ class PostgreSQLPluginDriver: LibPQBackedDriver, @unchecked Sendable {
         }
     }
 
+    func primaryKeyNamesOneRow(table: String, schema: String?) async throws -> Bool {
+        let resolvedSchema = schema ?? core.currentSchema
+        let result = try await catalogRead(
+            PostgreSQLSchemaQueries.inheritanceChildren(schema: resolvedSchema, table: table),
+            namesRelativeTo: resolvedSchema
+        )
+        return result.rows.isEmpty
+    }
+
     func fetchPartitionDetails(table: String, schema: String?) async throws -> [PluginPartitionInfo] {
         try await partitionRows(table: table, schema: schema).map { row in
             PluginPartitionInfo(
@@ -408,6 +437,10 @@ class PostgreSQLPluginDriver: LibPQBackedDriver, @unchecked Sendable {
         try await exportCatalog.fetchIndexDDL(table: table, schema: schema)
     }
 
+    func fetchStandaloneTableDDL(table: String, schema: String?) async throws -> PluginStandaloneTableDDL? {
+        try await exportCatalog.fetchStandaloneTableDDL(table: table, schema: schema)
+    }
+
     func fetchStandaloneIndexes(table: String, schema: String) async throws -> PostgreSQLStandaloneIndexes {
         try await exportCatalog.fetchStandaloneIndexes(table: table, schema: schema)
     }
@@ -432,7 +465,8 @@ class PostgreSQLPluginDriver: LibPQBackedDriver, @unchecked Sendable {
             totalSize: totalSize,
             rowCount: rowCount,
             comment: comment?.isEmpty == true ? nil : comment,
-            engine: "PostgreSQL"
+            engine: row[safe: 5]?.asText?.nilIfEmpty,
+            owner: row[safe: 6]?.asText?.nilIfEmpty
         )
     }
 
@@ -471,6 +505,10 @@ class PostgreSQLPluginDriver: LibPQBackedDriver, @unchecked Sendable {
 
     func fetchDependentTypes(table: String, schema: String?) async throws -> [(name: String, labels: [String])] {
         try await exportCatalog.fetchDependentTypes(table: table, schema: schema)
+    }
+
+    func fetchDependentTypesForExport(table: String, schema: String?) async throws -> [PluginEnumTypeInfo] {
+        try await exportCatalog.fetchDependentTypesForExport(table: table, schema: schema)
     }
 
     private static let supportedEncodings: [String] = [
@@ -739,19 +777,14 @@ class PostgreSQLPluginDriver: LibPQBackedDriver, @unchecked Sendable {
 
     /// PostgreSQL 17 added ALTER COLUMN ... SET EXPRESSION AS, which rewrites the column in place.
     /// Nothing else is expressible: making a plain column generated, or a generated one plain, needs
-    /// the column dropped and re-added, so those return nil and the operation is refused rather than
-    /// silently applying the rest of the edit.
+    /// the column dropped and re-added, so `schemaOperationRefusal` refuses the whole edit.
     private func pgGenerationChangeSQL(
         qt: String,
         colName: String,
         old: PluginColumnDefinition,
         new: PluginColumnDefinition
     ) -> String? {
-        let oldExpression = old.generationExpression?.nilIfEmpty
-        let newExpression = new.generationExpression?.nilIfEmpty
-        guard oldExpression != newExpression || old.generationKind != new.generationKind else { return nil }
-        guard newExpression != nil, oldExpression != nil else { return nil }
-        guard versionedCapabilities.hasSetGeneratedExpression,
+        guard old.generationExpression?.nilIfEmpty != new.generationExpression?.nilIfEmpty,
               let expression = PostgreSQLColumnClauses.generationExpression(for: new) else { return nil }
         return "ALTER TABLE \(qt) ALTER COLUMN \(colName) SET EXPRESSION AS (\(expression))"
     }
@@ -808,6 +841,10 @@ class PostgreSQLPluginDriver: LibPQBackedDriver, @unchecked Sendable {
 
         let colName = quoteIdentifier(newColumn.name)
 
+        if let removal = PostgreSQLColumnClauses.identityRemoval(old: oldColumn, new: newColumn) {
+            stmts.append("ALTER TABLE \(qt) ALTER COLUMN \(colName) \(removal)")
+        }
+
         if let type = PostgreSQLColumnClauses.alterType(old: oldColumn, new: newColumn) {
             stmts.append("ALTER TABLE \(qt) ALTER COLUMN \(colName) TYPE \(type)")
         }
@@ -822,6 +859,22 @@ class PostgreSQLPluginDriver: LibPQBackedDriver, @unchecked Sendable {
                 stmts.append("ALTER TABLE \(qt) ALTER COLUMN \(colName) SET DEFAULT \(defaultValue)")
             } else {
                 stmts.append("ALTER TABLE \(qt) ALTER COLUMN \(colName) DROP DEFAULT")
+            }
+        }
+
+        let hasIdentityColumns = catalogCapabilities.hasIdentityColumns
+        if let identity = PostgreSQLColumnClauses.identityChange(
+            old: oldColumn, new: newColumn, hasIdentityColumns: hasIdentityColumns
+        ) {
+            stmts.append("ALTER TABLE \(qt) ALTER COLUMN \(colName) \(identity)")
+            // A new identity starts at its seed, below the keys the column holds. A default that called nextval marks
+            // the column a serial; a sequence it owns without one was tied to it on purpose and stays.
+            if PostgreSQLColumnClauses.identityKind(of: oldColumn) == nil {
+                if let oldDefault = PostgreSQLColumnClauses.defaultExpression(for: oldColumn),
+                   PostgreSQLVersionedStatements.callsNextval(oldDefault) {
+                    stmts.append(PostgreSQLColumnClauses.serialSequenceRelease(qualifiedTable: qt, column: newColumn.name))
+                }
+                stmts.append(PostgreSQLColumnClauses.identityRestart(qualifiedTable: qt, column: newColumn.name))
             }
         }
 
@@ -906,5 +959,17 @@ class PostgreSQLPluginDriver: LibPQBackedDriver, @unchecked Sendable {
             stmts.append("ALTER TABLE \(qt) ADD PRIMARY KEY (\(cols))")
         }
         return stmts.isEmpty ? nil : stmts
+    }
+}
+
+extension PostgreSQLPluginDriver: PluginIdentityRestart {
+    // A serial's sequence collides with the copied keys as an identity's does, and both are named the same way.
+    func identityRestartStatements(table: String, schema: String?, columns: [PluginColumnDefinition]) -> [String] {
+        // The restart is a DO block, which came with 9.0.
+        guard catalogCapabilities.serverVersion >= 90_000 else { return [] }
+        let qt = qualifiedTableName(table, schema: schema)
+        return columns.filter(\.autoIncrement).map {
+            PostgreSQLColumnClauses.identityRestart(qualifiedTable: qt, column: $0.name)
+        }
     }
 }

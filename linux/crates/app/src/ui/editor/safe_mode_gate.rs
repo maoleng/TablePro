@@ -1,5 +1,7 @@
-use tablepro_core::sql_syntax::{SqlGrammar, StatementAccess, statement_access};
-use tablepro_core::{SafeModeLevel, WriteGate};
+use tablepro_core::SafeModeLevel;
+use tablepro_core::plan::{ExplainVariant, RunGate, gate_explain};
+use tablepro_core::script_run::{BatchGate, gate_batches};
+use tablepro_core::sql_syntax::SqlGrammar;
 
 use super::script_runner::RunBatch;
 
@@ -12,30 +14,43 @@ pub(super) struct GatedRun {
     pub destructive: bool,
 }
 
-pub(super) fn gate(mut batches: Vec<RunBatch>, grammar: SqlGrammar, level: SafeModeLevel) -> GatedRun {
-    let mut confirm = Vec::new();
-    let mut destructive = false;
-    for batch in &mut batches {
-        let access = statement_access(&batch.text, grammar);
-        match level.gate(access) {
-            WriteGate::Run => {}
-            WriteGate::Refuse => batch.refused = true,
-            WriteGate::Confirm => {
-                destructive |= access == StatementAccess::Destructive;
-                // `GO 100` runs the batch a hundred times, which the
-                // question has to show.
-                confirm.push(match batch.repeat {
-                    0 | 1 => batch.text.clone(),
-                    times => format!("{}\nGO {times}", batch.text),
-                });
-            }
-        }
-    }
+// The core judges each batch: `script_run::gate_batches` one to run, `plan::gate_explain` one to explain, by what
+// asking for its plan runs.
+pub(super) fn gate(
+    mut batches: Vec<RunBatch>,
+    explain: Option<&ExplainVariant>,
+    grammar: SqlGrammar,
+    level: SafeModeLevel,
+) -> GatedRun {
+    let BatchGate { confirm, destructive } = match explain {
+        Some(variant) => gate_plans(&mut batches, variant, grammar, level),
+        None => gate_batches(&mut batches, grammar, level),
+    };
     GatedRun {
         batches,
         confirm,
         destructive,
     }
+}
+
+fn gate_plans(
+    batches: &mut [RunBatch],
+    variant: &ExplainVariant,
+    grammar: SqlGrammar,
+    level: SafeModeLevel,
+) -> BatchGate {
+    let mut gate = BatchGate::default();
+    for batch in batches {
+        let RunGate {
+            refused,
+            confirm,
+            destructive,
+        } = gate_explain(&batch.text, Some(variant), grammar, level);
+        batch.refused = refused;
+        gate.confirm.extend(confirm);
+        gate.destructive |= destructive;
+    }
+    gate
 }
 
 #[cfg(test)]
@@ -49,7 +64,7 @@ mod tests {
             text: text.to_owned(),
             base_char: 0,
         };
-        gate(plan_batches(&scoped, grammar, 0).0, grammar, level)
+        gate(plan_batches(&scoped, grammar, 0).0, None, grammar, level)
     }
 
     #[test]
@@ -57,9 +72,9 @@ mod tests {
         let update = gated(
             "UPDATE t SET a = 1 WHERE id = 2",
             SqlGrammar::PostgreSql,
-            SafeModeLevel::ConfirmWrites,
+            SafeModeLevel::Alert,
         );
-        let select = gated("SELECT * FROM t", SqlGrammar::PostgreSql, SafeModeLevel::ConfirmWrites);
+        let select = gated("SELECT * FROM t", SqlGrammar::PostgreSql, SafeModeLevel::Alert);
 
         assert_eq!(update.confirm, ["UPDATE t SET a = 1 WHERE id = 2"]);
         assert!(!update.destructive);
@@ -72,7 +87,7 @@ mod tests {
         let run = gated(
             "SELECT 1; INSERT INTO t VALUES (1); SELECT 2; DELETE FROM t",
             SqlGrammar::MySql,
-            SafeModeLevel::ConfirmWrites,
+            SafeModeLevel::Alert,
         );
 
         assert_eq!(run.confirm.len(), 2);
@@ -83,8 +98,8 @@ mod tests {
 
     #[test]
     fn off_asks_only_before_a_destructive_statement() {
-        let write = gated("INSERT INTO t VALUES (1)", SqlGrammar::Sqlite, SafeModeLevel::Off);
-        let drop = gated("DROP TABLE t", SqlGrammar::Sqlite, SafeModeLevel::Off);
+        let write = gated("INSERT INTO t VALUES (1)", SqlGrammar::Sqlite, SafeModeLevel::Silent);
+        let drop = gated("DROP TABLE t", SqlGrammar::Sqlite, SafeModeLevel::Silent);
 
         assert!(write.confirm.is_empty());
         assert_eq!(drop.confirm, ["DROP TABLE t"]);
@@ -95,11 +110,11 @@ mod tests {
     fn a_byte_order_mark_does_not_hide_a_sqlite_statement_from_the_question() {
         // SQLite reads U+FEFF as a space where a token starts, so both
         // statements run as written without the mark.
-        let drop = gated("\u{feff}DROP TABLE t", SqlGrammar::Sqlite, SafeModeLevel::Off);
+        let drop = gated("\u{feff}DROP TABLE t", SqlGrammar::Sqlite, SafeModeLevel::Silent);
         let delete = gated(
             "WITH stale AS (SELECT 1) \u{feff}DELETE FROM t",
             SqlGrammar::Sqlite,
-            SafeModeLevel::ConfirmWrites,
+            SafeModeLevel::Alert,
         );
 
         assert_eq!(drop.confirm.len(), 1);
@@ -113,7 +128,7 @@ mod tests {
         let run = gated(
             "UPDATE accounts SET balance = balance - 10 WHERE id = 1\nGO 100",
             SqlGrammar::MsSql,
-            SafeModeLevel::ConfirmWrites,
+            SafeModeLevel::Alert,
         );
 
         assert_eq!(
@@ -125,21 +140,16 @@ mod tests {
     #[test]
     fn a_mysql_executable_comment_is_sent_and_read_as_the_server_reads_it() {
         // MySQL 8.0 skips the second comment past its nested `/* */` and
-        // runs the DROP after it.
+        // runs the DROP after it. Only the server can split past an
+        // executable comment, so the script goes as one run sends it.
         let script = "/*!40103 SET TIME_ZONE='+00:00' */;\nSELECT 1 /*!99999 /* */ ' */ ; DROP TABLE orders; -- '";
 
-        let off = gated(script, SqlGrammar::MySql, SafeModeLevel::Off);
+        let off = gated(script, SqlGrammar::MySql, SafeModeLevel::Silent);
         let read_only = gated(script, SqlGrammar::MySql, SafeModeLevel::ReadOnly);
 
         let texts: Vec<&str> = off.batches.iter().map(|batch| batch.text.as_str()).collect();
-        assert_eq!(
-            texts,
-            [
-                "/*!40103 SET TIME_ZONE='+00:00' */",
-                "SELECT 1 /*!99999 /* */ ' */ ; DROP TABLE orders; -- '"
-            ]
-        );
-        assert_eq!(off.confirm, ["SELECT 1 /*!99999 /* */ ' */ ; DROP TABLE orders; -- '"]);
+        assert_eq!(texts, [script]);
+        assert_eq!(off.confirm, [script]);
         assert!(off.destructive);
         assert!(read_only.batches.iter().all(|batch| batch.refused));
     }
@@ -151,7 +161,7 @@ mod tests {
         let script = "DELIMITER //\nSELECT 1;\nDELIMITER ; /*!99999 '*/ `' */\n\
                       SELECT 1 /*!99999 ' */ ; DROP TABLE t; -- ` ' */\n//";
 
-        let run = gated(script, SqlGrammar::MySql, SafeModeLevel::Off);
+        let run = gated(script, SqlGrammar::MySql, SafeModeLevel::Silent);
 
         assert_eq!(run.batches.len(), 1);
         assert!(run.destructive);

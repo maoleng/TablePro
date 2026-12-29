@@ -1,0 +1,177 @@
+import AppKit
+import SwiftUI
+
+internal enum SetupGuideCardSize {
+    case row
+    case compact
+
+    var cornerRadius: CGFloat {
+        switch self {
+        case .row: 12
+        case .compact: 10
+        }
+    }
+
+    var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    }
+}
+
+internal struct SetupGuideCardBackground: ViewModifier {
+    var size: SetupGuideCardSize = .row
+    var isSelected = false
+    var isHovered = false
+    var isPressed = false
+
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = size.shape
+        content
+            .background { shape.fill(fillColor) }
+            .overlay {
+                shape
+                    .strokeBorder(.tint, lineWidth: 2)
+                    .opacity(isSelected ? 1 : 0)
+                    .motionAnimation(.easeInOut(duration: 0.12), value: isSelected)
+            }
+            .overlay {
+                if contrast == .increased, !isSelected {
+                    shape.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                }
+            }
+            .contentShape(shape)
+            .contentShape(.focusEffect, shape)
+    }
+
+    private var fillColor: Color {
+        if isPressed { return Color(nsColor: .secondaryFill) }
+        return Color(nsColor: isHovered ? .tertiaryFill : .quaternaryFill)
+    }
+}
+
+internal struct SetupGuideCardIndicator: View {
+    enum Kind {
+        case single
+        case multiple
+    }
+
+    let kind: Kind
+    let isOn: Bool
+    var size: SetupGuideCardSize = .row
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var symbol: String {
+        switch (kind, isOn) {
+        case (.single, true): "checkmark.circle.fill"
+        case (.single, false): "circle"
+        case (.multiple, true): "checkmark.square.fill"
+        case (.multiple, false): "square"
+        }
+    }
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(size == .row ? .title3 : .body)
+            .foregroundStyle(isOn ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+            .modifier(SymbolReplaceTransition(isActive: !reduceMotion))
+            .motionAnimation(.easeInOut(duration: 0.12), value: isOn)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct SymbolReplaceTransition: ViewModifier {
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *), isActive {
+            content.contentTransition(.symbolEffect(.replace))
+        } else {
+            content
+        }
+    }
+}
+
+// The shared tile at the setup guide's hero size.
+internal struct SetupGuideChoiceTile: View {
+    let symbol: String
+    let title: String
+    let detail: String
+    let isSelected: Bool
+    let select: () -> Void
+
+    var body: some View {
+        ChoiceTileButton(symbol: symbol, title: title, detail: detail, isSelected: isSelected, select: select)
+            .heroControlSize()
+    }
+}
+
+// A multi-select card's top, padding included so all of it ticks; the card draws the fill, so the press goes up.
+internal struct SetupGuideCardToggleStyle: ToggleStyle {
+    var showsIndicator = true
+    @Binding var isPressed: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        SetupGuideToggleCardTop(configuration: configuration, showsIndicator: showsIndicator, isPressed: $isPressed)
+    }
+}
+
+private struct SetupGuideToggleCardTop: View {
+    let configuration: ToggleStyleConfiguration
+    let showsIndicator: Bool
+    @Binding var isPressed: Bool
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(spacing: 12) {
+                configuration.label
+                Spacer(minLength: 0)
+                if showsIndicator {
+                    SetupGuideCardIndicator(kind: .multiple, isOn: configuration.isOn)
+                        .opacity(isEnabled ? 1 : 0.5)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, configuration.isOn ? 10 : 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressReportingButtonStyle(isPressed: $isPressed))
+        .contentShape(.focusEffect, SetupGuideCardSize.row.shape)
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) {
+                configuration.label
+            }
+            .toggleStyle(.checkbox)
+        }
+    }
+}
+
+private struct PressReportingButtonStyle: ButtonStyle {
+    @Binding var isPressed: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .onValueChange(of: configuration.isPressed) { _, pressed in
+                isPressed = pressed
+            }
+    }
+}
+
+internal struct SetupGuideSettingsCard<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            content
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(SetupGuideCardBackground())
+    }
+}

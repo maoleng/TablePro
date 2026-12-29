@@ -443,6 +443,32 @@ struct PersistedTabRoundTripTests {
         #expect(persisted.queryParameters?.count == 1)
     }
 
+    @Test("The parameter panel's open state survives a save and a restore")
+    func parameterPanelStateRoundTrips() throws {
+        var tab = QueryTab(id: UUID(), title: "Query", query: "SELECT * FROM t WHERE id > :min", tabType: .query)
+        tab.content.queryParameters = [QueryParameter(name: "min", value: "0")]
+        tab.content.isParameterPanelVisible = true
+
+        let encoded = try JSONEncoder().encode(tab.toPersistedTab())
+        let restored = QueryTab(from: try JSONDecoder().decode(PersistedTab.self, from: encoded), defaultPageSize: 1_000)
+
+        #expect(restored.content.isParameterPanelVisible)
+        #expect(restored.content.queryParameters.map(\.value) == ["0"])
+    }
+
+    @Test("A routine call that must not repeat is still known after a restore, until its text is edited")
+    func unrepeatableCallRoundTrips() throws {
+        var tab = QueryTab(id: UUID(), title: "purge", query: "SELECT purge(:n);", tabType: .query)
+        tab.content.unrepeatableCall = "SELECT purge(:n);"
+
+        let encoded = try JSONEncoder().encode(tab.toPersistedTab())
+        let restored = QueryTab(from: try JSONDecoder().decode(PersistedTab.self, from: encoded), defaultPageSize: 1_000)
+
+        #expect(restored.content.forbidsRepeating("SELECT purge(:n)"))
+        #expect(!restored.content.forbidsRepeating("SELECT purge(:n) LIMIT 1"))
+        #expect(!TabQueryContent(query: "SELECT 1").forbidsRepeating("SELECT 1"))
+    }
+
     @Test("windowGroupIndex encodes and decodes")
     func windowGroupIndexRoundTrip() throws {
         var tab = tableTab().toPersistedTab()
@@ -473,6 +499,7 @@ struct PersistedTabRoundTripTests {
         #expect(decoded.columnContentWidths == nil)
         #expect(decoded.windowGroupIndex == nil)
         #expect(decoded.isView == false)
+        #expect(decoded.isParameterPanelVisible == false)
     }
 
     @Test("A persisted tab without a title key decodes to the default title, never empty")

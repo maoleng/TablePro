@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use tablepro_core::AiPolicy;
 use tablepro_core::dialect::DatabaseLayout;
 use tablepro_session::{OperationKind, Session};
 use tablepro_storage::{ConnectionList, ConnectionListState, ConnectionStore, SavedConnection};
@@ -24,23 +25,33 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
-    /// Every saved connection a client may know about. A blocked one is
-    /// left out, as if it did not exist.
+    /// Every saved connection a client may know about, in the app's
+    /// active project. One kept from clients or from AI is left out, as if
+    /// it did not exist.
     pub fn visible_connections(&self) -> Result<Vec<SavedConnection>, ToolError> {
         Ok(self.visible_library()?.0)
     }
 
     /// One snapshot, so each connection's group is the one it had there.
     pub fn visible_library(&self) -> Result<(Vec<SavedConnection>, ConnectionList), ToolError> {
+        let list = self.library()?.scoped(self.host.active_project());
+        Ok((
+            list.connections
+                .iter()
+                .filter(|connection| is_known_to_clients(connection))
+                // As the app shows it, in every list, error and approval a tool makes.
+                .map(|connection| SavedConnection {
+                    name: tablepro_storage::shown_name(&connection.name),
+                    ..connection.clone()
+                })
+                .collect(),
+            list,
+        ))
+    }
+
+    fn library(&self) -> Result<ConnectionList, ToolError> {
         match self.connections.snapshot().state {
-            ConnectionListState::Ready(list) => Ok((
-                list.connections
-                    .iter()
-                    .filter(|connection| !connection.external_access.is_blocked())
-                    .cloned()
-                    .collect(),
-                list,
-            )),
+            ConnectionListState::Ready(list) => Ok(list),
             ConnectionListState::Loading => Err(ToolError::Internal(
                 "TablePro is still reading the saved connections; try again in a moment".to_owned(),
             )),
@@ -50,15 +61,44 @@ impl ToolContext {
         }
     }
 
-    /// The saved connection a tool names, read again for each call so a
-    /// level the user changed a moment ago applies.
-    pub fn connection(&self, id: &str) -> Result<SavedConnection, ToolError> {
+    /// The saved connection a tool names, once the host lets the caller
+    /// use it.
+    pub async fn connection(&self, id: &str, cancel: &CancellationToken) -> Result<SavedConnection, ToolError> {
+        let allowed = self.host.may_use(&self.named(id)?, cancel).await;
+        // A level the user changed while the question was open applies to the answer, a no included.
+        let connection = self.named(id)?;
+        if !allowed {
+            return Err(ToolError::UserCancelled(format!(
+                "the user did not let you use “{}”; do not ask for it again",
+                connection.name
+            )));
+        }
+        Ok(connection)
+    }
+
+    // Read again for each call, so a level or a project the user changed a moment ago applies.
+    fn named(&self, id: &str) -> Result<SavedConnection, ToolError> {
         let parsed = Uuid::parse_str(id.trim())
             .map_err(|_| ToolError::InvalidArgument(format!("{id} is not a connection id from list_connections")))?;
-        self.visible_connections()?
-            .into_iter()
-            .find(|connection| connection.id == parsed)
-            .ok_or_else(|| ToolError::NotFound(format!("no connection has the id {parsed}")))
+        let library = self.library()?;
+        let connection = library
+            .connections
+            .iter()
+            .find(|connection| connection.id == parsed && is_known_to_clients(connection))
+            .ok_or_else(|| ToolError::NotFound(format!("no connection has the id {parsed}")))?;
+        // Its window may still be open in the app, so this is not "not found".
+        let scope = library.resolved_scope(self.host.active_project());
+        if scope.is_some() && library.effective_project(connection) != scope {
+            // No name: a client that kept the id must not read a rename the listing no longer shows it.
+            return Err(ToolError::OutOfScope(
+                "this connection is outside the project TablePro shows now; the user can switch project in TablePro"
+                    .to_owned(),
+            ));
+        }
+        Ok(SavedConnection {
+            name: tablepro_storage::shown_name(&connection.name),
+            ..connection.clone()
+        })
     }
 
     pub async fn session(&self, connection: &SavedConnection) -> Result<Arc<Session>, ToolError> {
@@ -116,6 +156,11 @@ impl ToolContext {
             own.current_dialect().map(|dialect| dialect.database_layout()),
         ))
     }
+}
+
+// Whoever calls a tool is an AI or can hand what it reads to one, so Never hides a connection as Blocked does.
+fn is_known_to_clients(connection: &SavedConnection) -> bool {
+    !connection.external_access.is_blocked() && connection.ai_policy != AiPolicy::Never
 }
 
 // A connection saved without a database opens the login's default, which only the server can name.

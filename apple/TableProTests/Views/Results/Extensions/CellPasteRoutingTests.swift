@@ -70,6 +70,42 @@ extension GlobalStateSuites {
             #expect(grid.owner.rowPastes == 0)
         }
 
+        @Test("A spreadsheet cell with a line break or quotes fills one cell of the block")
+        func quotedCellsStayWhole() throws {
+            try #require(RecordingClipboard.current).text = "\"12 High St\nLeeds\"\tx\r\n\"say \"\"hi\"\"\"\ty\r\n"
+            let grid = makeGrid(columns: ["a", "b", "c"], rowCount: 5)
+
+            paste(into: grid, row: 0, column: 1)
+
+            #expect(grid.owner.staged(0, 1)?.value == .text("12 High St\nLeeds"))
+            #expect(grid.owner.staged(0, 2)?.value == .text("x"))
+            #expect(grid.owner.staged(1, 1)?.value == .text("say \"hi\""))
+            #expect(grid.owner.staged(1, 2)?.value == .text("y"))
+            #expect(grid.owner.editCount == 4)
+        }
+
+        @Test("One spreadsheet cell with a line break fills the cursor's cell, not the cell below it")
+        func quotedSingleValue() throws {
+            try #require(RecordingClipboard.current).text = "\"12 High St\nLeeds\"\r\n"
+            let grid = makeGrid(columns: ["a", "b", "c"], rowCount: 5)
+
+            paste(into: grid, row: 2, column: 1)
+
+            #expect(grid.owner.staged(2, 1)?.value == .text("12 High St\nLeeds"))
+            #expect(grid.owner.editCount == 1)
+        }
+
+        @Test("Whole rows with a line break in a cell go to row paste")
+        func defersOnQuotedRows() throws {
+            try #require(RecordingClipboard.current).text = "x\ty\t\"z\nz\"\nq\tw\te"
+            let grid = makeGrid(columns: ["a", "b", "c"], rowCount: 5)
+
+            paste(into: grid, row: 0, column: 0)
+
+            #expect(grid.owner.commits.isEmpty)
+            #expect(grid.owner.rowPastes == 1)
+        }
+
         // #2172: a one-value clipboard has to fill the cell rather than append a row.
         @Test("A single copied value pastes into the cursor's cell")
         func cellPastesSingleValue() throws {
@@ -81,6 +117,48 @@ extension GlobalStateSuites {
             grid.controller.paste(nil)
 
             #expect(grid.owner.staged(2, 1)?.value == .text("hello"))
+        }
+
+        @Test("Text from another app reads the word NULL as a typed cell does: NULL in a number, text in a text column")
+        func pastedNullWordFollowsTheColumn() throws {
+            try #require(RecordingClipboard.current).text = "null "
+            let grid = CommandGrid(
+                TableRows.from(
+                    queryRows: [[.text("1"), .text("a"), .text("b")]],
+                    columns: ["n", "s", "t"],
+                    columnTypes: [.integer(rawType: "INT"), .text(rawType: "TEXT"), .text(rawType: "TEXT")]
+                ),
+                configuration: CommandGrid.editable()
+            )
+
+            paste(into: grid, row: 0, column: 0)
+            paste(into: grid, row: 0, column: 1)
+
+            #expect(grid.owner.staged(0, 0)?.value == .null)
+            #expect(grid.owner.staged(0, 1)?.value == .text("null "))
+        }
+
+        @Test("A grid-copied NULL stays NULL, and a copied text NULL is NULL only where the column cannot hold the word")
+        func gridCopiedNullWordFollowsTheColumn() throws {
+            try #require(RecordingClipboard.current).writeCells(
+                GridCellsClipboardPayload(text: "NULL\tNULL\tNULL", fields: [["NULL", "NULL", nil]])
+            )
+            let grid = CommandGrid(
+                TableRows.from(
+                    queryRows: [[.text("1"), .text("a"), .text("b"), .text("c")]],
+                    columns: ["n", "s", "t", "u"],
+                    columnTypes: [
+                        .integer(rawType: "INT"), .text(rawType: "TEXT"), .text(rawType: "TEXT"), .text(rawType: "TEXT"),
+                    ]
+                ),
+                configuration: CommandGrid.editable()
+            )
+
+            paste(into: grid, row: 0, column: 0)
+
+            #expect(grid.owner.staged(0, 0)?.value == .null)
+            #expect(grid.owner.staged(0, 1)?.value == .text("NULL"))
+            #expect(grid.owner.staged(0, 2)?.value == .null)
         }
 
         @Test("A single value still defers to row paste when the clipboard carries the row tag")
@@ -194,6 +272,25 @@ extension GlobalStateSuites {
             #expect(grid.owner.staged(0, 1)?.value == .text("x"))
             #expect(grid.owner.staged(1, 1)?.value == .text(clipboardText == "x" ? "x" : "y"))
             #expect(grid.owner.staged(2, 1) == nil)
+        }
+
+        @Test("A long block copied from a grid pastes into cells, where text as long from another app goes to row paste")
+        func longGridBlockPastesIntoCells() throws {
+            let clipboard = try #require(RecordingClipboard.current)
+            let value = String(repeating: "x", count: DataGridCellPasteBlock.maxLength)
+            let grid = makeGrid(columns: ["a", "b", "c"], rowCount: 3)
+            clipboard.writeCells(GridCellsClipboardPayload(text: "\(value)\ny", fields: [[value], ["y"]]))
+
+            paste(into: grid, row: 0, column: 1)
+
+            #expect(grid.owner.staged(1, 1)?.value == .text("y"))
+            #expect(grid.owner.rowPastes == 0)
+
+            clipboard.text = "\(value)\nz"
+            clipboard.gridCells = nil
+            paste(into: grid, row: 0, column: 1)
+
+            #expect(grid.owner.rowPastes == 1)
         }
 
         @Test("The row-number menu's Paste goes to row paste")

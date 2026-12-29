@@ -35,6 +35,26 @@ public sealed class SessionTabsTests
     }
 
     [Fact]
+    public void AServerProcessesTabIsLeftOutOfTheFileAndComesBackWithAReconnect()
+    {
+        var processes = new SessionTab { Kind = TabKind.Processes, Title = "Server processes" };
+
+        Assert.Equal<SessionTab>([Query, Table], SessionTabs.Persisted([Query, processes, Table], 2).Tabs);
+        Assert.Equal<SessionTab>([Query, processes], SessionTabs.Reconnected([Query, processes], 1).Tabs);
+    }
+
+    [Fact]
+    public void DiagramTabsAreLeftOutAsDefinitionTabsAre()
+    {
+        var diagram = new SessionTab { Kind = TabKind.Diagram, Title = "public · ER diagram", Schema = "public" };
+
+        var (tabs, selected) = SessionTabs.Persisted([Query, diagram, Table], 1);
+
+        Assert.Equal<SessionTab>([Query, Table], tabs);
+        Assert.Equal(0, selected);
+    }
+
+    [Fact]
     public void ASelectedDefinitionTabHandsTheSelectionToTheNearestKeptTabBeforeIt()
     {
         var (tabs, selected) = SessionTabs.Persisted([Query, Table, Definition, Definition], 3);
@@ -62,5 +82,26 @@ public sealed class SessionTabsTests
 
         Assert.Equal<SessionTab>([Query, Table], tabs);
         Assert.Equal(1, selected);
+    }
+
+    [Fact]
+    public void ACopyLeavesTheNameTheFileTheEditsAndTheTransactionWithTheFirstTab()
+    {
+        var tab = new SessionTab
+        {
+            Kind = TabKind.Query,
+            Title = "report.sql",
+            CustomTitle = "Monthly",
+            Sql = "SELECT 1",
+            Database = "shop",
+            FilePath = "/tmp/report.sql",
+            FileUnsaved = true,
+            RecoverFile = true,
+            HeldTransaction = true,
+        };
+
+        Assert.Equal(
+            new SessionTab { Kind = TabKind.Query, Title = "report.sql", Sql = "SELECT 1", Database = "shop" },
+            SessionTabs.Copy(tab));
     }
 }

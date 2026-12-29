@@ -31,6 +31,17 @@ final class HanaPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     var providesBulkColumnFetch: Bool { true }
     var currentSchema: String? { stateLock.withLock { state.activeSchema } }
     var serverVersion: String? { stateLock.withLock { state.serverVersion } }
+
+    var serverIdentity: PluginServerIdentity? {
+        serverVersion.map(Self.identity(fullVersion:))
+    }
+
+    // SAP numbers a release major.minor.revision.patch and adds the build: "2.00.076.00.1707206612".
+    static func identity(fullVersion: String) -> PluginServerIdentity {
+        let parts = fullVersion.split(separator: ".", omittingEmptySubsequences: false)
+        let release = parts.count > 4 ? parts.prefix(4).joined(separator: ".") : fullVersion
+        return PluginServerIdentity(product: "SAP HANA", version: release, report: release == fullVersion ? nil : fullVersion)
+    }
     var hasLostConnection: Bool { session.hasLostConnection }
 
     func connect() async throws {
@@ -96,6 +107,20 @@ final class HanaPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         try await run(query, parameters: parameters, rowCap: rowCap)
     }
 
+    func executeUserQuery(
+        query: String,
+        rowCap: Int?,
+        parameters: [PluginCellValue]?,
+        context: PluginStatementContext
+    ) async throws -> PluginQueryResult {
+        if let byteLimit = context.resultByteLimit {
+            return try await boundedRead(query, parameters: parameters, rowCap: rowCap, byteLimit: byteLimit)
+        }
+        return try await PluginParameterBinder.withHostContext(context) {
+            try await executeUserQuery(query: query, rowCap: rowCap, parameters: parameters)
+        }
+    }
+
     func executeParameterized(query: String, parameters: [PluginCellValue]) async throws -> PluginQueryResult {
         try await run(query, parameters: parameters, rowCap: nil)
     }
@@ -103,17 +128,27 @@ final class HanaPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     // Collected here rather than through boundedQueryFromStream, which would drop the column hints and the
     // large object warning that execute returns.
     func executeBoundedQuery(query: String, rowCap: Int) async throws -> PluginQueryResult? {
+        try await boundedRead(query, parameters: nil, rowCap: max(rowCap, 1), byteLimit: nil)
+    }
+
+    private func boundedRead(
+        _ query: String,
+        parameters: [PluginCellValue]?,
+        rowCap: Int?,
+        byteLimit: Int?
+    ) async throws -> PluginQueryResult {
         let report = HanaStreamReport()
         let collected = try await PluginBoundedStream.collect(
-            stream(query, report: report, refusesCutValues: false),
+            stream(query, parameters: Self.bridgeCells(parameters), report: report, refusesCutValues: false),
             rowCap: rowCap,
+            byteLimit: byteLimit,
             startedAt: Date()
         )
         return report.completing(collected)
     }
 
     func streamRows(query: String) -> AsyncThrowingStream<PluginStreamElement, Error> {
-        stream(query, report: HanaStreamReport(), refusesCutValues: true)
+        stream(query, parameters: nil, report: HanaStreamReport(), refusesCutValues: true)
     }
 
     func switchSchema(to schema: String) async throws {
@@ -157,8 +192,12 @@ final class HanaPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         throw HanaError(kind: .configuration, message: String(localized: "Choose a SAP HANA schema first."))
     }
 
+    private static func bridgeCells(_ parameters: [PluginCellValue]?) -> [HanaBridgeCell]? {
+        parameters.flatMap { $0.isEmpty ? nil : $0.map(HanaBridgeCell.init) }
+    }
+
     private func run(_ sql: String, parameters: [PluginCellValue]?, rowCap: Int?) async throws -> PluginQueryResult {
-        let bound = parameters.flatMap { $0.isEmpty ? nil : $0.map(HanaBridgeCell.init) }
+        let bound = Self.bridgeCells(parameters)
         let query = beginQuery()
         defer { endQuery(query) }
         do {
@@ -178,6 +217,7 @@ final class HanaPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     // A copy, export or compare reads the stream, and would write a value cut at 64 MiB as if it were whole.
     private func stream(
         _ sql: String,
+        parameters: [HanaBridgeCell]?,
         report: HanaStreamReport,
         refusesCutValues: Bool
     ) -> AsyncThrowingStream<PluginStreamElement, Error> {
@@ -186,7 +226,11 @@ final class HanaPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             let producer = Task {
                 do {
                     try await driver.produce(
-                        sql, into: continuation, report: report, refusesCutValues: refusesCutValues
+                        sql,
+                        parameters: parameters,
+                        into: continuation,
+                        report: report,
+                        refusesCutValues: refusesCutValues
                     )
                     continuation.finish()
                 } catch {
@@ -201,11 +245,12 @@ final class HanaPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
 
     private func produce(
         _ sql: String,
+        parameters: [HanaBridgeCell]?,
         into continuation: AsyncThrowingStream<PluginStreamElement, Error>.Continuation,
         report: HanaStreamReport,
         refusesCutValues: Bool
     ) async throws {
-        if HanaExplainStatement.explainedStatement(in: sql) != nil {
+        if parameters == nil, HanaExplainStatement.explainedStatement(in: sql) != nil {
             let result = try await run(sql, parameters: nil, rowCap: nil)
             _ = await PluginRowStream.deliver(.header(PluginStreamHeader(
                 columns: result.columns,
@@ -221,6 +266,7 @@ final class HanaPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         do {
             try await session.stream(
                 sql: sql,
+                parameters: parameters,
                 cancellation: query.cancellation,
                 onHeader: { header in
                     report.record(header)

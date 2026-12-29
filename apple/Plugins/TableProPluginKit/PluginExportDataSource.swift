@@ -25,10 +25,23 @@ public protocol PluginExportDataSource: AnyObject, Sendable {
     func fetchAllCommentDDL(databaseName: String) async throws -> [String: [String]]
     func fetchAllDependentSequences(databaseName: String) async throws -> [String: [PluginSequenceInfo]]
     func fetchAllDependentTypes(databaseName: String) async throws -> [String: [PluginEnumTypeInfo]]
+    // `fetchTableDDL` for the tables of the schema the driver answers from one snapshot; a table left out is read alone.
+    func fetchAllTableDDL(databaseName: String) async throws -> [String: String]
+    // Mirrors `PluginDatabaseDriver.fetchAllTableInheritance`.
+    func fetchAllTableInheritance(databaseName: String) async throws -> [String: PluginTableInheritance]
+    // `streamRows(for:)` without the rows these descendants hold, for a dump that writes them into their own tables,
+    // where a parent read whole would load them twice; nil leaves out every descendant. The default reads every row.
+    func streamRows(
+        for object: PluginExportTable,
+        excludingDescendants descendants: [PluginExportTable]?
+    ) -> AsyncThrowingStream<PluginStreamElement, Error>
 
     /// Mirrors `PluginDatabaseDriver.fetchIndexDDL` for the export side: the `CREATE INDEX`
     /// statements this table needs that `fetchTableDDL` does not already declare.
     func fetchIndexDDL(table: String, databaseName: String) async throws -> [String]
+
+    // `PluginDatabaseDriver.fetchForeignKeyDDL` for the export side.
+    func fetchForeignKeyDDL(table: String, databaseName: String) async throws -> [String]?
 
     /// Mirrors `PluginDatabaseDriver.fetchCommentDDL` for the export side: the `COMMENT` statements
     /// that reattach this relation's comment and its column comments, which `fetchTableDDL` does not
@@ -39,6 +52,10 @@ public protocol PluginExportDataSource: AnyObject, Sendable {
     /// included. One method rather than one per kind, because the caller already knows the kind and
     /// every driver answers the same question: what would recreate this.
     func fetchObjectDDL(_ object: PluginExportTable) async throws -> String
+
+    /// A sequence chosen on its own, as its listing reads it, for what its DDL text cannot say: whether it is an
+    /// identity, its owner and its position. Nil by default, which leaves the DDL text to say everything.
+    func fetchSequence(_ object: PluginExportTable) async throws -> PluginSequenceInfo?
 
     /// `ddl` as a script written for this engine's own client, with each statement in it ended the way that client
     /// ends one.
@@ -116,14 +133,27 @@ public extension PluginExportDataSource {
     func fetchAllCommentDDL(databaseName: String) async throws -> [String: [String]] { [:] }
     func fetchAllDependentSequences(databaseName: String) async throws -> [String: [PluginSequenceInfo]] { [:] }
     func fetchAllDependentTypes(databaseName: String) async throws -> [String: [PluginEnumTypeInfo]] { [:] }
+    func fetchAllTableDDL(databaseName: String) async throws -> [String: String] { [:] }
+    func fetchAllTableInheritance(databaseName: String) async throws -> [String: PluginTableInheritance] { [:] }
+
+    func streamRows(
+        for object: PluginExportTable,
+        excludingDescendants descendants: [PluginExportTable]?
+    ) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        streamRows(for: object)
+    }
 
     func fetchIndexDDL(table: String, databaseName: String) async throws -> [String] { [] }
+
+    func fetchForeignKeyDDL(table: String, databaseName: String) async throws -> [String]? { nil }
 
     func fetchCommentDDL(table: String, databaseName: String) async throws -> [String] { [] }
 
     func fetchObjectDDL(_ object: PluginExportTable) async throws -> String {
         try await fetchTableDDL(table: object.name, databaseName: object.databaseName)
     }
+
+    func fetchSequence(_ object: PluginExportTable) async throws -> PluginSequenceInfo? { nil }
 
     func scriptText(for ddl: String) -> String {
         ddl.hasSuffix(";") ? ddl : ddl + ";"

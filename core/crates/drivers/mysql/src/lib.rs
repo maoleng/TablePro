@@ -6,6 +6,7 @@
 //! an SSH forward is the Unix socket OpenSSH listens on. A route only
 //! `Transport::open` reaches is dialled through a relay of the driver's.
 
+mod activity;
 mod cancel;
 mod capabilities;
 mod catalog;
@@ -28,10 +29,12 @@ mod mysql_temporal;
 mod mysql_timestamp_mode;
 mod mysql_wire_format;
 mod physical;
+mod pool_stall;
 mod relay;
 mod script_split;
 mod server_zone;
 mod session_statements;
+mod settings;
 mod standalone;
 mod stream_read;
 mod table_engine;
@@ -44,3 +47,4 @@ pub use dialect::MySqlDialect;
 pub use driver::MysqlDriver;
 pub use flavour::MySqlFlavour;
 pub use mysql_manager::WORKSPACE_POOL_MAX_SIZE;
+pub use pool_stall::POOL_STALL_TARGET;

@@ -1,0 +1,128 @@
+import AppKit
+import SwiftUI
+
+internal struct SetupGuideFooter: View {
+    @ObservedObject var model: SetupGuideModel
+
+    private enum Mode {
+        case steps
+        case pickingFile(ForeignSourceRow)
+        case reading
+        case sheet
+    }
+
+    private var mode: Mode {
+        guard model.step == .import else { return .steps }
+        switch model.importPhase {
+        case .scanning, .choosing: return .steps
+        case .pickingFile(let row): return .pickingFile(row)
+        case .reading: return .reading
+        case .review: return .sheet
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            leading
+            Spacer(minLength: 0)
+            trailing
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
+        .padding(.bottom, 20)
+        .motionAnimation(.easeInOut(duration: 0.2), value: model.canGoBack)
+        .focusSection()
+    }
+
+    @ViewBuilder
+    private var leading: some View {
+        if case .steps = mode, model.canGoBack {
+            Button { model.back() } label: {
+                label(String(localized: "Back"))
+            }
+            .secondaryActionStyle()
+            .heroControlSize()
+            .transition(.opacity)
+            .accessibilityIdentifier("setup-guide-back")
+        }
+    }
+
+    @ViewBuilder
+    private var trailing: some View {
+        switch mode {
+        case .steps:
+            skipButton
+            primaryButton
+        case .sheet:
+            skipButton
+                .disabled(true)
+            primaryButton
+                .disabled(true)
+        case .pickingFile(let row):
+            Button { model.skipCurrentSource() } label: {
+                label(String(localized: "Skip This App"))
+            }
+            .secondaryActionStyle()
+            .heroControlSize()
+            .keyboardShortcut(.cancelAction)
+            .accessibilityIdentifier("setup-guide-skip-app")
+            Button { chooseFile(for: row) } label: {
+                label(String(localized: "Choose File…"))
+            }
+            .primaryActionStyle()
+            .heroControlSize()
+            .keyboardShortcut(.defaultAction)
+            .accessibilityIdentifier("setup-guide-choose-file")
+        case .reading:
+            Button { model.skipCurrentSource() } label: {
+                label(String(localized: "Cancel"))
+            }
+            .secondaryActionStyle()
+            .heroControlSize()
+            .keyboardShortcut(.cancelAction)
+            .accessibilityIdentifier("setup-guide-reading-cancel")
+        }
+    }
+
+    private var skipButton: some View {
+        Button { model.skip() } label: {
+            label(String(localized: "Skip"))
+        }
+        .secondaryActionStyle()
+        .heroControlSize()
+        .keyboardShortcut(.cancelAction)
+        .accessibilityIdentifier("setup-guide-skip")
+    }
+
+    private var primaryButton: some View {
+        Button { model.primary() } label: {
+            label(model.primaryTitle)
+                .contentTransition(.numericText())
+                .motionAnimation(.easeInOut(duration: 0.2), value: model.primaryTitle)
+        }
+        .primaryActionStyle()
+        .heroControlSize()
+        .keyboardShortcut(.defaultAction)
+        .accessibilityIdentifier("setup-guide-primary")
+    }
+
+    private func label(_ title: String) -> some View {
+        Text(verbatim: title)
+            .frame(minWidth: 96)
+    }
+
+    private func chooseFile(for row: ForeignSourceRow) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        if let types = row.importer.importFileTypes {
+            panel.allowedContentTypes = types
+        }
+        panel.message = String(format: String(localized: "Choose a %@ export file to import"), row.importer.displayName)
+        panel.presentAsSheet(for: NSApp.keyWindow) { url in
+            guard let url else { return }
+            model.fileChosen(url)
+        }
+    }
+}

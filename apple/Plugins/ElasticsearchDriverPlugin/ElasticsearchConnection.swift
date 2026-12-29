@@ -7,8 +7,10 @@
 
 import Foundation
 import os
-import Security
+import TableProElasticsearchCore
+import TableProHTTP
 import TableProPluginKit
+import TableProWireIO
 
 internal enum ElasticsearchError: Error, LocalizedError {
     case notConnected
@@ -40,6 +42,8 @@ internal struct ElasticsearchResponse {
     let statusCode: Int
     let json: Any?
     let rawText: String
+    // The read stopped at its row or byte limit, so the reply ends after the last hit kept.
+    var isCut = false
 }
 
 // A search can answer with a new point-in-time id, and the next request has to name the newest one.
@@ -67,27 +71,26 @@ internal struct ElasticsearchIndexInfo {
     let storeSize: String?
 }
 
-internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
+internal final class ElasticsearchConnection: @unchecked Sendable {
     private let config: DriverConnectionConfig
     private let lock = NSLock()
     private var _session: URLSession?
-    private var _currentTask: URLSessionDataTask?
+    private let inFlight = PluginURLSessionTaskRegistry()
     private var _serverVersion: String?
+    private var _serverRelease: ElasticsearchServerRelease?
     private let queryTimeout = HttpQueryTimeoutBox()
 
     private let nodes: [ElasticsearchNode]
     private var _activeNode = 0
     private var _cancelGeneration = 0
     private let authHeader: String?
-    private let skipTLSVerify: Bool
-    // Behind a tunnel the URL names its loopback forward, so URLSession's own check would test 127.0.0.1.
-    private let tunneledTrustPolicy: SecPolicy?
-    private var _trustRefusal: SSLHandshakeError?
+    private let tlsDelegate: PluginServerTrustDelegate
     private let connectTimeoutMilliseconds: Int
 
     private static let logger = Logger(subsystem: "com.TablePro", category: "ElasticsearchConnection")
 
     var serverVersion: String? { lock.withLock { _serverVersion } }
+    var serverRelease: ElasticsearchServerRelease? { lock.withLock { _serverRelease } }
 
     init(config: DriverConnectionConfig) throws {
         self.config = config
@@ -98,9 +101,11 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
             throw ElasticsearchError.connectionFailed("Invalid host: \(hosts)")
         }
         self.authHeader = Self.resolveAuthHeader(config: config)
-        self.skipTLSVerify = (config.additionalFields["esSkipTLSVerify"] == "true")
-            || (config.ssl.isEnabled && !config.ssl.verifiesCertificate)
-        self.tunneledTrustPolicy = Self.tunneledTrustPolicy(for: config, skipTLSVerify: skipTLSVerify)
+        self.tlsDelegate = try PluginServerTrustDelegate(
+            ssl: config.ssl,
+            skipsVerification: config.additionalFields["esSkipTLSVerify"] == "true",
+            serverName: config.tunneledServerName
+        )
         self.connectTimeoutMilliseconds = PluginConnectTimeout.milliseconds(
             in: config.additionalFields,
             default: Int(HttpQueryTimeout.sessionBootstrapRequestTimeout * 1_000)
@@ -119,7 +124,7 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
         let sessionConfig = URLSessionConfiguration.default
         sessionConfig.timeoutIntervalForRequest = connectTimeout
         sessionConfig.timeoutIntervalForResource = HttpQueryTimeout.sessionResourceTimeout
-        let session = URLSession(configuration: sessionConfig, delegate: self, delegateQueue: nil)
+        let session = URLSession(configuration: sessionConfig, delegate: tlsDelegate, delegateQueue: nil)
         lock.withLock { _session = session }
 
         do {
@@ -170,10 +175,13 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
             guard info.statusCode == 200 else {
                 throw mapError(info, fallback: "Connection check failed")
             }
-            let number = ((info.json as? [String: Any])?["version"] as? [String: Any])?["number"] as? String
+            let versionInfo = (info.json as? [String: Any])?["version"] as? [String: Any]
+            let number = versionInfo?["number"] as? String
+            let release = ElasticsearchServerRelease(versionInfo: versionInfo)
             lock.withLock {
                 _activeNode = index
                 if let number { _serverVersion = number }
+                _serverRelease = release
             }
             return
         }
@@ -181,9 +189,8 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
     }
 
     func disconnect() {
+        inFlight.cancelAll()
         lock.withLock {
-            _currentTask?.cancel()
-            _currentTask = nil
             _session?.finishTasksAndInvalidate()
             _session = nil
         }
@@ -197,11 +204,9 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
     }
 
     func cancelCurrentRequest() {
-        lock.withLock {
-            _currentTask?.cancel()
-            _currentTask = nil
-            _cancelGeneration &+= 1
-        }
+        // Before the cancel, so a request that ends from it is not sent again to the next node.
+        lock.withLock { _cancelGeneration &+= 1 }
+        inFlight.cancelAll()
     }
 
     // MARK: - API Operations
@@ -262,10 +267,14 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
         return (json["count"] as? Int) ?? 0
     }
 
-    func search(index: String?, body: [String: Any]) async throws -> ElasticsearchResponse {
+    func search(
+        index: String?,
+        body: [String: Any],
+        limit: JSONReplyLimit? = nil
+    ) async throws -> ElasticsearchResponse {
         let path = index.map { "/\(encode($0))/_search" } ?? "/_search"
         let bodyString = try serialize(body)
-        let response = try await request(method: "POST", path: path, body: bodyString, isRead: true)
+        let response = try await request(method: "POST", path: path, body: bodyString, isRead: true, limit: limit)
         guard response.statusCode == 200 else { throw mapError(response, fallback: "Search failed") }
         return response
     }
@@ -319,7 +328,8 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
         method: String,
         path: String,
         body: String? = nil,
-        isRead: Bool? = nil
+        isRead: Bool? = nil,
+        limit: JSONReplyLimit? = nil
     ) async throws -> ElasticsearchResponse {
         let session: URLSession = try lock.withLock {
             guard let session = _session else { throw ElasticsearchError.notConnected }
@@ -339,7 +349,8 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
                     to: nodes[index],
                     through: session,
                     timeoutInterval: queryTimeout.requestTimeoutInterval,
-                    taskBox: nil
+                    taskBox: nil,
+                    limit: limit
                 )
                 if isLastAttempt || !isRead
                     || !ElasticsearchFailover.nodeUnavailable(statusCode: response.statusCode) {
@@ -373,7 +384,8 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
         to node: ElasticsearchNode,
         through session: URLSession,
         timeoutInterval: TimeInterval,
-        taskBox: PluginURLSessionTaskBox?
+        taskBox: PluginURLSessionTaskBox?,
+        limit: JSONReplyLimit? = nil
     ) async throws -> ElasticsearchResponse {
         // A console path such as `//other.example/x` resolves to another host, which would get the
         // Authorization header.
@@ -392,12 +404,17 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
             urlRequest.setValue(authHeader, forHTTPHeaderField: "Authorization")
         }
         if let body {
-            urlRequest.httpBody = Data(body.utf8)
+            urlRequest.httpBody = ElasticsearchRequestBody.data(for: body)
         }
         urlRequest.timeoutInterval = timeoutInterval
 
         let dataAndResponse: (Data, URLResponse)
-        if let taskBox {
+        var isCut = false
+        if let limit {
+            let (reply, response) = try await performLimited(urlRequest, through: session, limit: limit)
+            dataAndResponse = (reply.body, response)
+            isCut = reply.isCut
+        } else if let taskBox {
             dataAndResponse = try await withTaskCancellationHandler {
                 try await perform(urlRequest, through: session, taskBox: taskBox)
             } onCancel: {
@@ -414,7 +431,25 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
 
         let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
         let rawText = String(data: data, encoding: .utf8) ?? ""
-        return ElasticsearchResponse(statusCode: httpResponse.statusCode, json: json, rawText: rawText)
+        return ElasticsearchResponse(statusCode: httpResponse.statusCode, json: json, rawText: rawText, isCut: isCut)
+    }
+
+    // The task delegate leaves the certificate to the session's own, as a task without one does.
+    private func performLimited(
+        _ request: URLRequest,
+        through session: URLSession,
+        limit: JSONReplyLimit
+    ) async throws -> (LimitedJSONReply, URLResponse) {
+        let delegate = PluginTrackedTaskDelegate(registry: inFlight)
+        defer { delegate.finish() }
+        do {
+            return try await session.limitedJSONReply(
+                for: request, delegate: delegate, startGate: delegate.startGate, limit: limit
+            )
+        } catch let error as URLError where error.code == .cancelled {
+            let refusal: Error? = tlsDelegate.takeRefusal()
+            throw refusal ?? ElasticsearchError.requestCancelled
+        }
     }
 
     private func perform(
@@ -422,13 +457,15 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
         through session: URLSession,
         taskBox: PluginURLSessionTaskBox?
     ) async throws -> (Data, URLResponse) {
-        try await withCheckedThrowingContinuation { continuation in
-            let task = session.dataTask(with: request) { [weak self] data, response, error in
-                taskBox?.finish()
-                self?.lock.withLock { self?._currentTask = nil }
+        let taskBox = taskBox ?? PluginURLSessionTaskBox()
+        inFlight.add(taskBox)
+        defer { inFlight.remove(taskBox) }
+        return try await withCheckedThrowingContinuation { continuation in
+            let task = session.dataTask(with: request) { [tlsDelegate] data, response, error in
+                taskBox.finish()
                 if let error {
                     if let urlError = error as? URLError, urlError.code == .cancelled {
-                        let refusal: Error? = self?.takeTrustRefusal()
+                        let refusal: Error? = tlsDelegate.takeRefusal()
                         continuation.resume(throwing: refusal ?? ElasticsearchError.requestCancelled)
                     } else if let urlError = error as? URLError {
                         continuation.resume(throwing: urlError)
@@ -443,8 +480,7 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
                 }
                 continuation.resume(returning: (data, response))
             }
-            self.lock.withLock { self._currentTask = task }
-            taskBox?.set(task)
+            taskBox.set(task)
             task.resume()
         }
     }
@@ -491,13 +527,6 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
         return (upper == "GET" || upper == "HEAD") ? "POST" : method
     }
 
-    private static func tunneledTrustPolicy(for config: DriverConnectionConfig, skipTLSVerify: Bool) -> SecPolicy? {
-        guard !skipTLSVerify, config.ssl.verifiesCertificate, let serverName = config.tunneledServerName else {
-            return nil
-        }
-        return SecPolicyCreateSSL(true, config.ssl.verifiesHostname ? serverName as CFString : nil)
-    }
-
     private static func resolveAuthHeader(config: DriverConnectionConfig) -> String? {
         switch config.additionalFields["esAuthMethod"] {
         case "apiKey":
@@ -510,62 +539,5 @@ internal final class ElasticsearchConnection: NSObject, @unchecked Sendable {
             let credentials = "\(config.username):\(config.password)"
             return "Basic \(Data(credentials.utf8).base64EncodedString())"
         }
-    }
-}
-
-extension ElasticsearchConnection: URLSessionTaskDelegate {
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              let trust = challenge.protectionSpace.serverTrust
-        else {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-        if skipTLSVerify {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-            return
-        }
-        guard let tunneledTrustPolicy else {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-        var evaluationError: CFError?
-        guard SecTrustSetPolicies(trust, tunneledTrustPolicy) == errSecSuccess,
-              SecTrustEvaluateWithError(trust, &evaluationError) else {
-            lock.withLock { _trustRefusal = Self.refusal(for: evaluationError) }
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-        completionHandler(.useCredential, URLCredential(trust: trust))
-    }
-
-    private func takeTrustRefusal() -> SSLHandshakeError? {
-        lock.withLock {
-            defer { _trustRefusal = nil }
-            return _trustRefusal
-        }
-    }
-
-    private static func refusal(for error: CFError?) -> SSLHandshakeError {
-        let message = error.map { CFErrorCopyDescription($0) as String } ?? ""
-        guard let error, CFErrorGetCode(error) == Int(errSecHostNameMismatch) else {
-            return .untrustedCertificate(serverMessage: message)
-        }
-        return .hostnameMismatch(serverMessage: message)
-    }
-
-    // A redirect would carry the credentials to wherever it points.
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
     }
 }

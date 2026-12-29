@@ -19,52 +19,42 @@ enum IntegrationsActivitySection: String, Hashable, CaseIterable, Identifiable {
             String(localized: "Connected Clients")
         }
     }
+}
 
-    var systemImage: String {
-        switch self {
-        case .activityLog:
-            "list.bullet.rectangle"
-        case .connectedClients:
-            "person.2.circle"
+// Two views of one window, so a segmented switcher in the toolbar picks between them; a sidebar of two one-row
+// sections only took width from the log (design.md: a segmented picker for a mode).
+struct IntegrationsActivityContent: View {
+    @State private var section = IntegrationsActivitySection.activityLog
+
+    var body: some View {
+        Group {
+            switch section {
+            case .activityLog:
+                IntegrationsActivityLogPane(section: $section)
+            case .connectedClients:
+                IntegrationsConnectedClientsPane(section: $section)
+            }
+        }
+        .navigationTitle(String(localized: "MCP Activity"))
+        .secondaryWindowToolbar {
+            ToolbarItem(placement: .principal) { IntegrationsActivitySwitcher(section: $section) }
         }
     }
 }
 
-struct IntegrationsActivitySidebar: View {
-    @ObservedObject var selection: SidebarSelection<IntegrationsActivitySection>
+// In the toolbar from macOS 14; before it each pane puts it at the leading edge of its own bar.
+struct IntegrationsActivitySwitcher: View {
+    @Binding var section: IntegrationsActivitySection
 
     var body: some View {
-        List(selection: $selection.value) {
-            Section(String(localized: "Activity")) {
-                Label(IntegrationsActivitySection.activityLog.title,
-                      systemImage: IntegrationsActivitySection.activityLog.systemImage)
-                    .tag(IntegrationsActivitySection.activityLog)
-            }
-            Section(String(localized: "Status")) {
-                Label(IntegrationsActivitySection.connectedClients.title,
-                      systemImage: IntegrationsActivitySection.connectedClients.systemImage)
-                    .tag(IntegrationsActivitySection.connectedClients)
+        Picker(String(localized: "View"), selection: $section) {
+            ForEach(IntegrationsActivitySection.allCases) { section in
+                Text(section.title).tag(section)
             }
         }
-        .listStyle(.sidebar)
-    }
-}
-
-struct IntegrationsActivityDetail: View {
-    @ObservedObject var selection: SidebarSelection<IntegrationsActivitySection>
-
-    var body: some View {
-        switch selection.value {
-        case .activityLog:
-            IntegrationsActivityLogPane()
-        case .connectedClients:
-            IntegrationsConnectedClientsPane()
-        case .none:
-            UnavailableStateView(
-                String(localized: "No Selection"),
-                systemImage: "sidebar.left",
-                description: Text(String(localized: "Choose a section from the sidebar."))
-            )
-        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+        .accessibilityIdentifier("mcp-activity-view")
     }
 }

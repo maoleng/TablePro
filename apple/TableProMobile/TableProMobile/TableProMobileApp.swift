@@ -19,6 +19,8 @@ struct TableProMobileApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        // A write to a connection the server dropped then fails instead of ending the app.
+        signal(SIGPIPE, SIG_IGN)
         ConnectionListTips.configure()
         // Nothing transfers at launch, so whatever tmp/Exports and tmp/Imports hold was left by a kill.
         TransferFiles.sweep()
@@ -60,6 +62,8 @@ struct TableProMobileApp: App {
             lockState.handleScenePhase(phase)
             switch phase {
             case .active:
+                appState.refreshManagedConfiguration()
+                appState.account.sceneBecameActive()
                 Task { await appState.queryActivities.reapOrphans() }
                 appState.backgroundRelease.cancelPreparation()
                 MemoryPressureMonitor.shared.start()
@@ -88,9 +92,9 @@ struct TableProMobileApp: App {
                 break
             }
         }
-        .onChange(of: appState.onboarding.usageDataChoice) { _, choice in
+        .onChange(of: appState.onboarding.isUsageDataEnabled) { _, enabled in
             guard !TestRuntime.isActive else { return }
-            Telemetry.shared.setEnabled(choice == true)
+            Telemetry.shared.setEnabled(enabled)
         }
         .backgroundTask(.appRefresh(Self.backgroundSyncIdentifier)) {
             await runBackgroundSync()

@@ -50,10 +50,6 @@ final class SchemaService: ObservableObject {
         let scope: DatabaseScope
     }
 
-    func generationToken(for connectionId: UUID) -> Int {
-        generations[connectionId] ?? 0
-    }
-
     func bumpGeneration(_ connectionId: UUID) {
         generations[connectionId, default: 0] &+= 1
     }
@@ -63,6 +59,7 @@ final class SchemaService: ObservableObject {
     let triggersDedup = OnceTask<LoadKey, [TriggerInfo]>()
     let typesDedup = OnceTask<LoadKey, [UserDefinedTypeInfo]>()
     let schemasDedup = OnceTask<LoadKey, [String]>()
+    let sideObjectsDedup = OnceTask<LoadKey, CatalogSideObjects>()
     private let perSchemaDedup = OnceTask<SchemaFetchKey, [TableInfo]>()
     private let perSchemaRoutinesDedup = OnceTask<SchemaFetchKey, [RoutineInfo]>()
     private let perSchemaTriggersDedup = OnceTask<SchemaFetchKey, [TriggerInfo]>()
@@ -180,9 +177,11 @@ final class SchemaService: ObservableObject {
 
     private func catalogKey(for scope: DatabaseScope, type: DatabaseType?) -> CatalogKey {
         let keepsSchema = type.map { PluginManager.shared.databaseGroupingStrategy(for: $0) == .bySchema } ?? false
+        // Redis lists the server's databases as its objects, and that list is the same from each of them.
+        let listsDatabases = type?.pathFieldRole == .databaseIndex
         return CatalogKey(
             connectionId: scope.connectionId,
-            database: scope.database,
+            database: listsDatabases ? "" : scope.database,
             schema: keepsSchema ? scope.schema : nil
         )
     }
@@ -916,6 +915,7 @@ final class SchemaService: ObservableObject {
         await typesDedup.cancel { $0.connectionId == connectionId }
         await serverObjectsDedup.cancel { $0.load.connectionId == connectionId }
         await schemasDedup.cancel { $0.connectionId == connectionId }
+        await sideObjectsDedup.cancel { $0.connectionId == connectionId }
         await cancelSchemaLoads { $0.schemaKey.connectionId == connectionId }
     }
 
@@ -1425,5 +1425,17 @@ extension SchemaService.LoadKey {
         hasher.combine(connectionId)
         hasher.combine(scope?.catalogKey)
         hasher.combine(scope?.isSessionBound)
+    }
+}
+
+extension SchemaService {
+    // A move back to a scope whose kept catalog is still current, with its completion loaded, reads nothing again.
+    func keepsCurrentCatalog(for connectionId: UUID, browsing scope: DatabaseScope?, providers: SchemaProviderRegistry) -> Bool {
+        guard hasLoadedContent(for: connectionId),
+              isCatalogCurrent(for: connectionId),
+              let scope,
+              loadedScope(for: connectionId) == scope
+        else { return false }
+        return providers.isPopulated(scope)
     }
 }

@@ -1,8 +1,9 @@
 use gtk4::prelude::*;
 use libadwaita as adw;
 
+use super::query_plan::QueryPlanView;
 use super::results_pane::ResultPage;
-use super::run_log::{EntryKind, RunLogEntry};
+use super::run_log::{EntryKind, RunLogEntry, TimeLimit};
 use crate::ui::export::ExportSource;
 use crate::ui::icons;
 use crate::ui::result_pane::{ResultGrid, ResultGridDeps, result_set_page};
@@ -56,6 +57,10 @@ where
                 grid: Some(grid),
             };
         }
+        EntryKind::QueryPlan(answer) => {
+            let view = QueryPlanView::new(answer, Some(&grid_deps.settings));
+            return ResultPage::plain(view.upcast());
+        }
         EntryKind::Command { rows_affected } => {
             let title = match rows_affected {
                 Some(rows) => crate::i18n::ngettext_f(
@@ -71,7 +76,11 @@ where
         EntryKind::Notice { message } => {
             status_page(&crate::i18n::gettext("Notice"), message, icons::TEXT_X_GENERIC).upcast()
         }
-        EntryKind::Failed { message, error_char } => failed_page(message, *error_char, go_to_error, fix),
+        EntryKind::Failed {
+            message,
+            error_char,
+            file_access_off,
+        } => failed_page(message, *error_char, *file_access_off, go_to_error, fix),
         EntryKind::ClientWarning { message } => status_page(
             &crate::i18n::gettext("Check the Script"),
             message,
@@ -84,23 +93,15 @@ where
             icons::PROCESS_STOP,
         )
         .upcast(),
-        EntryKind::TimedOut { server_cancelled } => {
-            let description = if *server_cancelled {
-                crate::i18n::gettext(
-                    "The statement ran past the time limit set in Preferences, so the server stopped it.",
-                )
-            } else {
-                crate::i18n::gettext(
-                    "The statement ran past the time limit set in Preferences. The server may still be running it.",
-                )
-            };
-            status_page(
-                &crate::i18n::gettext("Query Timed Out"),
-                &description,
-                icons::DIALOG_WARNING,
-            )
-            .upcast()
-        }
+        EntryKind::TimedOut {
+            limit,
+            server_cancelled,
+        } => status_page(
+            &crate::i18n::gettext("Query Timed Out"),
+            &timed_out_text(*limit, *server_cancelled),
+            icons::DIALOG_WARNING,
+        )
+        .upcast(),
         EntryKind::NotRun => status_page(
             &crate::i18n::gettext("Not Run"),
             &crate::i18n::gettext("Skipped because an earlier statement failed or the run was stopped."),
@@ -111,48 +112,87 @@ where
     ResultPage::plain(widget)
 }
 
+fn timed_out_text(limit: TimeLimit, server_cancelled: bool) -> String {
+    match (limit, server_cancelled) {
+        (TimeLimit::Connection, true) => crate::i18n::gettext(
+            "The statement ran past this connection’s Custom Query Timeout, so the server stopped it.",
+        ),
+        (TimeLimit::Connection, false) => crate::i18n::gettext(
+            "The statement ran past this connection’s Custom Query Timeout. The server may still be running it.",
+        ),
+        (TimeLimit::Preferences, true) => {
+            crate::i18n::gettext("The statement ran past the query timeout in Preferences, so the server stopped it.")
+        }
+        (TimeLimit::Preferences, false) => crate::i18n::gettext(
+            "The statement ran past the query timeout in Preferences. The server may still be running it.",
+        ),
+        (TimeLimit::Other, true) => {
+            crate::i18n::gettext("The statement ran past its time limit, so the server stopped it.")
+        }
+        (TimeLimit::Other, false) => {
+            crate::i18n::gettext("The statement ran past its time limit. The server may still be running it.")
+        }
+    }
+}
+
 /// A failed statement's page: Go to Error where the server says where,
-/// and Fix with AI while the assistant may send from here.
-fn failed_page<G, F>(message: &str, error_char: Option<usize>, go_to_error: G, fix: Option<FixHook<F>>) -> gtk4::Widget
+/// Fix with AI while the assistant may send from here, and Allow File
+/// Access when the connection kept the statement from a file.
+fn failed_page<G, F>(
+    message: &str,
+    error_char: Option<usize>,
+    file_access_off: bool,
+    go_to_error: G,
+    fix: Option<FixHook<F>>,
+) -> gtk4::Widget
 where
     G: Fn(usize) + 'static,
     F: Fn() + 'static,
 {
     let page = status_page(&crate::i18n::gettext("Statement Failed"), message, icons::DIALOG_ERROR);
-    let go = error_char.map(|position| {
-        let button = gtk4::Button::builder()
-            .label(crate::i18n::gettext("Go to Error"))
-            .halign(gtk4::Align::Center)
-            .build();
-        button.add_css_class("pill");
+    let mut buttons = Vec::new();
+    if let Some(position) = error_char {
+        let button = pill(&crate::i18n::gettext("_Go to Error"));
         button.connect_clicked(move |_| go_to_error(position));
-        button
-    });
-    let fix = fix.map(|FixHook { run, available }| {
-        let button = gtk4::Button::builder()
-            .label(crate::i18n::gettext("Fix with AI"))
-            .halign(gtk4::Align::Center)
-            .build();
-        button.add_css_class("pill");
+        buttons.push(button);
+    }
+    if let Some(FixHook { run, available }) = fix {
+        let button = pill(&crate::i18n::gettext("_Fix with AI"));
         available
             .bind_property("enabled", &button, "visible")
             .sync_create()
             .build();
         button.connect_clicked(move |_| run());
-        button
-    });
-    match (go, fix) {
-        (Some(go), Some(fix)) => {
-            let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-            buttons.set_halign(gtk4::Align::Center);
-            buttons.append(&go);
-            buttons.append(&fix);
-            page.set_child(Some(&buttons));
+        buttons.push(button);
+    }
+    if file_access_off {
+        let button = pill(&crate::i18n::gettext("_Allow File Access…"));
+        button.set_action_name(Some("win.allow-file-access"));
+        buttons.push(button);
+    }
+    match buttons.len() {
+        0 => {}
+        1 => page.set_child(buttons.first()),
+        _ => {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+            row.set_halign(gtk4::Align::Center);
+            for button in &buttons {
+                row.append(button);
+            }
+            page.set_child(Some(&row));
         }
-        (Some(only), None) | (None, Some(only)) => page.set_child(Some(&only)),
-        (None, None) => {}
     }
     page.upcast()
+}
+
+fn pill(label: &str) -> gtk4::Button {
+    let button = gtk4::Button::builder()
+        .label(label)
+        .use_underline(true)
+        .halign(gtk4::Align::Center)
+        .build();
+    button.add_css_class("pill");
+    button
 }
 
 /// A status page whose description is shown as written. The property
@@ -172,6 +212,22 @@ mod tests {
     use super::*;
     use crate::runtime::AppRuntime;
     use crate::test_support::MemorySettings;
+
+    #[test]
+    fn a_timeout_names_the_limit_and_says_stopped_only_when_the_server_confirmed() {
+        for (limit, names) in [
+            (TimeLimit::Connection, "past this connection’s Custom Query Timeout"),
+            (TimeLimit::Preferences, "past the query timeout in Preferences"),
+            (TimeLimit::Other, "past its time limit"),
+        ] {
+            let (stopped, unknown) = (timed_out_text(limit, true), timed_out_text(limit, false));
+
+            assert!(stopped.contains(names), "{stopped}");
+            assert!(stopped.ends_with("so the server stopped it."), "{stopped}");
+            assert!(unknown.contains(names), "{unknown}");
+            assert!(unknown.ends_with("The server may still be running it."), "{unknown}");
+        }
+    }
 
     /// What a result grid reads, and what keeps it alive for the test.
     struct GridDeps {
@@ -239,6 +295,7 @@ mod tests {
             kind: EntryKind::Failed {
                 message: "column <b>name</b> & more".to_owned(),
                 error_char: None,
+                file_access_off: false,
             },
             batch: Some(0),
             preview: String::new(),
@@ -255,11 +312,39 @@ mod tests {
     }
 
     #[gtk4::test]
+    fn a_file_the_connection_kept_out_offers_to_allow_file_access() {
+        let entry = |file_access_off| RunLogEntry {
+            kind: EntryKind::Failed {
+                message: "kept out".to_owned(),
+                error_char: None,
+                file_access_off,
+            },
+            batch: Some(0),
+            preview: String::new(),
+        };
+        let page = |file_access_off| {
+            entry_widget(0, &entry(file_access_off), &grid_deps().deps, None, actions(|_| {}))
+                .widget
+                .downcast::<adw::StatusPage>()
+                .expect("a status page")
+        };
+
+        let offered = page(true)
+            .child()
+            .and_downcast::<gtk4::Button>()
+            .expect("Allow File Access");
+
+        assert_eq!(offered.action_name().as_deref(), Some("win.allow-file-access"));
+        assert!(page(false).child().is_none());
+    }
+
+    #[gtk4::test]
     fn go_to_error_reports_the_buffer_position() {
         let entry = RunLogEntry {
             kind: EntryKind::Failed {
                 message: "syntax error".to_owned(),
                 error_char: Some(42),
+                file_access_off: false,
             },
             batch: Some(0),
             preview: String::new(),
@@ -287,6 +372,7 @@ mod tests {
             kind: EntryKind::Failed {
                 message: "syntax error".to_owned(),
                 error_char: Some(3),
+                file_access_off: false,
             },
             batch: Some(0),
             preview: String::new(),
@@ -313,7 +399,7 @@ mod tests {
         let fix = crate::test_support::descendants(&widget)
             .into_iter()
             .filter_map(|widget| widget.downcast::<gtk4::Button>().ok())
-            .find(|button| button.label().as_deref() == Some("Fix with AI"))
+            .find(|button| button.label().as_deref() == Some("_Fix with AI"))
             .expect("Fix with AI");
         fix.emit_clicked();
 
@@ -325,7 +411,7 @@ mod tests {
             crate::test_support::descendants(&widget)
                 .into_iter()
                 .filter_map(|widget| widget.downcast::<gtk4::Button>().ok())
-                .any(|button| button.label().as_deref() == Some("Go to Error"))
+                .any(|button| button.label().as_deref() == Some("_Go to Error"))
         );
     }
 }

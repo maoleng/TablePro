@@ -13,20 +13,11 @@ internal struct CreateTableFormPreview: View {
         Group {
             switch preview {
             case .statements(let text):
-                DDLTextView(ddl: text, fontSize: .constant(13), databaseType: databaseType)
+                CodeViewer(text, databaseType: databaseType, layout: .source, accessibilityIdentifier: "create-table-sql")
             case .message(let message):
-                VStack(spacing: 8) {
-                    Image(systemName: "doc.plaintext")
-                        .font(.largeTitle)
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    Text(message)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .valueStandInBackground()
+                CreateTableSQLPreviewStandIn(content: .message(message))
+            case .failed(let message):
+                CreateTableSQLPreviewStandIn(content: .failed(message))
             }
         }
         .accessibilityElement(children: .contain)

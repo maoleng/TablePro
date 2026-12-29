@@ -42,11 +42,15 @@ final class DataFileController: ObservableObject {
     var saveEncoding: TabularTextEncoding?
     var lastWrittenDialect: DelimitedDialect?
     @Published private(set) var raggedRowCount = 0
+    // While set, the grid shows only these rows: the ragged ones, after Show These Rows.
+    @Published var shownRowKeys: Set<Int>?
+    @Published var isRaggedNoticeDismissed = false
+    // A new table, from a load or a sheet switch, so work started on the one before never lands on it.
+    private(set) var installRevision = 0
     @Published private(set) var undecodableLineCount = 0
     private(set) var chosenDialect: DelimitedDialect?
 
     @Published var filterState = TabFilterState()
-    @Published var searchText = ""
     @Published var sortState = SortState() {
         didSet {
             guard gridModel.store.sortState != sortState else { return }
@@ -207,6 +211,7 @@ final class DataFileController: ObservableObject {
         sheets = content.sheets
         dialect = content.dialect
         raggedRowCount = content.raggedRowCount
+        isRaggedNoticeDismissed = false
         undecodableLineCount = content.undecodableLineCount
         selectedSheetIndex = content.initialSheetIndex
         undoManager?.removeAllActions()
@@ -261,10 +266,14 @@ final class DataFileController: ObservableObject {
         let sheet = sheets[index]
         guard let sheetTable = sheet.table else { return }
         table = sheetTable
+        installRevision &+= 1
+        // A query started on the table before may ignore cancellation; a new revision keeps its keys off this one.
+        _ = nextQueryRevision()
+        setQueryRunning(false)
+        shownRowKeys = nil
         inferredKinds = sheet.kinds
         kindOverrides = [:]
         filterState = TabFilterState()
-        searchText = ""
         sortState = SortState()
         sortReferences = []
         displayKeys = nil
@@ -501,12 +510,47 @@ final class DataFileController: ObservableObject {
 
     // Every edit, mutation and undo lands here, so find searches the file again.
     func replaceTable(_ newTable: TabularTable) {
+        let previousNames = columnNames
         table = newTable
         if sheets.indices.contains(selectedSheetIndex) {
             sheets[selectedSheetIndex].table = newTable
         }
         refreshColumnNames()
+        carryColumnState(from: previousNames)
         gridModel.findDatasetDidChange()
+    }
+
+    // A display name depends on position (`Column 2`, `name (2)`), so inserting or deleting a column renames
+    // its neighbours. Filter rows, the layout and Display As follow the column by id instead. Not on a sheet
+    // switch: column ids repeat across sheets.
+    private func carryColumnState(from previous: DataFileColumnNames) {
+        let current = columnNames
+        guard previous != current else { return }
+        let newName = { (name: String) in previous.carrying(name, to: current) }
+
+        var carried = filterState
+        carried.remapColumns(newName)
+        if carried != filterState {
+            filterState = carried
+        }
+        columnLayout = columnLayout.remappingColumns(newName)
+
+        let formats = gridModel.store.displayFormats
+        if formats.contains(where: { $0 != nil }) {
+            gridModel.store.displayFormats = current.ids.map { id in
+                previous.index(of: id).flatMap { formats.indices.contains($0) ? formats[$0] : nil }
+            }
+        }
+    }
+
+    // Whether `updated` lacks a column a filter row names, so committing it drops that row.
+    func dropsFilterRows(_ updated: TabularTable, appliedOnly: Bool = false) -> Bool {
+        let applied = filterState.applied?.filters ?? []
+        let rows = appliedOnly ? applied : filterState.filters + applied
+        return rows.contains { row in
+            guard !row.isRawSQL, let id = columnNames.id(forName: row.columnName) else { return false }
+            return updated.columnIndex(of: id) == nil
+        }
     }
 
     func setInferredKind(_ kind: TabularInferredKind, for id: TabularColumnID) {

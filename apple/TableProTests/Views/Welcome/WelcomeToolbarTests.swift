@@ -8,100 +8,6 @@ import TableProTestSupport
 import Testing
 
 @MainActor
-private final class WelcomeLibraryFixture {
-    let viewModel: WelcomeViewModel
-    let tags: [ConnectionTag]
-    private let suite: EphemeralDefaults
-    private let directory: URL
-
-    // Alpha carries "prod" and "eu-west", Beta "prod", Gamma nothing; "unused" is on no connection.
-    init() throws {
-        suite = try EphemeralDefaults()
-        let defaults = suite.defaults
-        directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tablepro-tests")
-            .appendingPathComponent("welcome-toolbar-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let events = AppEvents()
-        let tracker = SyncChangeTracker(metadataStorage: SyncMetadataStorage(userDefaults: defaults))
-        let connectionStorage = ConnectionStorage(
-            fileURL: directory.appendingPathComponent("connections.json"),
-            userDefaults: defaults,
-            syncTracker: tracker
-        )
-        let groupStorage = GroupStorage(userDefaults: defaults, syncTracker: tracker, connectionStorage: connectionStorage)
-        let tagStorage = TagStorage(userDefaults: defaults, syncTracker: tracker, appEvents: events)
-        let prod = ConnectionTag(name: "prod", color: .red)
-        let euWest = ConnectionTag(name: "eu-west", color: .blue)
-        let unused = ConnectionTag(name: "unused-prod", color: .gray)
-        for tag in [prod, euWest, unused] {
-            try tagStorage.addTag(tag)
-        }
-        tags = [prod, euWest, unused]
-
-        var alpha = DatabaseConnection(name: "Alpha", type: .mysql, sortOrder: 0)
-        alpha.tagIds = [prod.id, euWest.id]
-        var beta = DatabaseConnection(name: "Beta", type: .postgresql, sortOrder: 1)
-        beta.tagIds = [prod.id]
-        let gamma = DatabaseConnection(name: "Gamma", type: .mysql, sortOrder: 2)
-        #expect(connectionStorage.saveConnections([alpha, beta, gamma]))
-
-        let live = AppServices.live
-        let services = AppServices(
-            appEvents: events,
-            appSettings: live.appSettings,
-            appSettingsStorage: AppSettingsStorage(userDefaults: defaults),
-            connectionStorage: connectionStorage,
-            databaseManager: live.databaseManager,
-            pluginManager: live.pluginManager,
-            schemaService: live.schemaService,
-            schemaRefreshService: live.schemaRefreshService,
-            schemaProviderRegistry: live.schemaProviderRegistry,
-            catalogChangeService: live.catalogChangeService,
-            sqlFavoriteManager: live.sqlFavoriteManager,
-            favoriteTablesStorage: live.favoriteTablesStorage,
-            favoriteDatabasesStorage: live.favoriteDatabasesStorage,
-            tableFolderStorage: live.tableFolderStorage,
-            aiChatStorage: live.aiChatStorage,
-            aiKeyStorage: live.aiKeyStorage,
-            aiAccessApprovals: live.aiAccessApprovals,
-            groupStorage: groupStorage,
-            tagStorage: tagStorage,
-            sshProfileStorage: live.sshProfileStorage,
-            credentialProfileStorage: live.credentialProfileStorage,
-            featureAccess: live.featureAccess,
-            syncMetadataStorage: live.syncMetadataStorage,
-            favoritesExpansionState: live.favoritesExpansionState,
-            linkedFolderWatcher: live.linkedFolderWatcher,
-            queryHistoryManager: live.queryHistoryManager,
-            dateFormattingService: live.dateFormattingService,
-            copilotService: live.copilotService,
-            mcpServerManager: live.mcpServerManager,
-            syncTracker: tracker,
-            welcomeRouter: WelcomeRouter(),
-            telemetry: live.telemetry
-        )
-        viewModel = WelcomeViewModel(
-            services: services,
-            importableAppDetector: { false },
-            groupExpansionStore: WelcomeGroupExpansionStore(defaults: defaults),
-            recentConnections: RecentConnectionsStore(defaults: defaults, appEvents: events),
-            listPreferences: ConnectionListPreferences(defaults: defaults, appEvents: events),
-            isUITestSandbox: false
-        )
-        viewModel.loadConnections()
-    }
-
-    var prod: ConnectionTag { tags[0] }
-    var euWest: ConnectionTag { tags[1] }
-    var unused: ConnectionTag { tags[2] }
-
-    isolated deinit {
-        try? FileManager.default.removeItem(at: directory)
-    }
-}
-
-@MainActor
 private final class RecordingOutline: WelcomeOutlineControlling {
     var focusRequests: [Bool] = []
     var onFocus: (() -> Void)?
@@ -130,15 +36,15 @@ struct WelcomeToolbarTests {
         try #require(window.toolbar?.items.first { $0.itemIdentifier == identifier })
     }
 
-    private func viewOptionsMenu() throws -> NSMenu {
-        let menu = try #require((try item(.welcomeViewOptions) as? NSMenuToolbarItem)?.menu)
+    private func menu(_ identifier: NSToolbarItem.Identifier) throws -> NSMenu {
+        let menu = try #require((try item(identifier) as? NSMenuToolbarItem)?.menu)
         controller.menuNeedsUpdate(menu)
         return menu
     }
 
     private func choose(_ title: String, in menu: NSMenu) throws {
         let index = menu.indexOfItem(withTitle: title)
-        try #require(index >= 0, "View Options has no \(title)")
+        try #require(index >= 0, "\(menu.title) has no \(title)")
         menu.performActionForItem(at: index)
     }
 
@@ -156,63 +62,104 @@ struct WelcomeToolbarTests {
         }
     }
 
-    @Test("The buttons lead the list pane and search trails it, as they did")
+    @Test("The project pop-up leads the list pane, and Tags, Sort By and Actions sit beside the search field")
     func itemsKeepTheirPlaces() throws {
         let identifiers = try #require(window.toolbar).items.map { $0.itemIdentifier }
         #expect(identifiers == [
-            .sidebarTrackingSeparator, .welcomeNewConnection, .welcomeNewGroup, .welcomeViewOptions, .flexibleSpace,
+            .sidebarTrackingSeparator, .welcomeProject, .flexibleSpace, .welcomeTags, .welcomeSort, .welcomeActions,
             .welcomeSearch,
         ])
     }
 
+    @Test("The project pop-up shows the scope in force and follows a switch made elsewhere")
+    func projectPopUpFollowsTheScope() throws {
+        let item = try item(.welcomeProject)
+        #expect(item.label == "Project")
+        let button = try #require(item.view as? NSPopUpButton)
+        #expect(button.accessibilityIdentifier() == "welcome-project-switcher")
+        #expect(button.titleOfSelectedItem == "All Connections")
+        #expect(button.itemTitles == ["All Connections", "", "New Project…", "Manage Projects…"])
+
+        let acme = try fixture.projects.createProject(name: "Acme")
+        fixture.scope.setActiveProject(acme.id)
+        fixture.viewModel.loadConnections()
+
+        #expect(button.titleOfSelectedItem == "Acme")
+        #expect(button.itemTitles == ["All Connections", "Acme", "", "New Project…", "Manage Projects…"])
+    }
+
     @Test("Each item names itself, which is what VoiceOver and UI tests read")
     func itemsNameThemselves() throws {
-        #expect(try item(.welcomeNewConnection).label == "New Connection")
-        #expect(try item(.welcomeNewConnection).toolTip?.hasPrefix("New Connection") == true)
-        #expect(try item(.welcomeNewGroup).label == "New Group")
-        let viewOptions = try #require(try item(.welcomeViewOptions) as? NSMenuToolbarItem)
-        #expect(viewOptions.label == "View Options")
-        #expect(viewOptions.showsIndicator)
+        let tags = try #require(try item(.welcomeTags) as? NSMenuToolbarItem)
+        #expect(tags.label == "Tags")
+        #expect(tags.showsIndicator)
+        let sort = try #require(try item(.welcomeSort) as? NSMenuToolbarItem)
+        #expect(sort.label == "Sort By")
+        #expect(sort.showsIndicator)
+        let actions = try #require(try item(.welcomeActions) as? NSMenuToolbarItem)
+        #expect(actions.label == "Actions")
+        #expect(actions.showsIndicator)
         let search = try #require(try item(.welcomeSearch) as? NSSearchToolbarItem)
         #expect(search.searchField.placeholderString == "Search Connections")
         #expect(search.searchField.accessibilityIdentifier() == "welcome-toolbar-search")
     }
 
-    @Test("View Options sorts, and lists only the tags a connection carries")
-    func viewOptionsSortsAndListsUsedTags() throws {
-        let menu = try viewOptionsMenu()
-        let titles = menu.items.filter { !$0.isSeparatorItem }.map { $0.title }
-        #expect(titles == ["Sort By", "Manual", "Name", "Database Type", "Last Connected", "Filter by Tag", "prod", "eu-west"])
-        #expect(!titles.contains("Match"))
-        #expect(!titles.contains("Clear Filters"))
+    @Test("Sort By lists the four orders and marks the one in force")
+    func sortMenuSorts() throws {
+        let items = try menu(.welcomeSort).items
+        // AppKit's pull-down owns item 0 as its title, action included, so only its missing value says it is no option.
+        #expect(items.first?.representedObject == nil)
+        #expect(items.dropFirst().map { $0.title } == ["Manual", "Name", "Database Type", "Last Connected"])
 
-        try choose("Name", in: menu)
+        try choose("Name", in: try menu(.welcomeSort))
 
         #expect(fixture.viewModel.sortMode == .name)
-        let reopened = try viewOptionsMenu()
+        let reopened = try menu(.welcomeSort)
         #expect(reopened.item(withTitle: "Name")?.state == .on)
         #expect(reopened.item(withTitle: "Manual")?.state == .off)
     }
 
-    @Test("Two tags from View Options add Match and Clear Filters, and fill the glyph")
-    func viewOptionsFiltersByTag() throws {
-        #expect(controller.viewOptionsSymbol == ToolbarSymbols.filter(isActive: false))
+    @Test("Actions holds the selected connection's commands, and creating when nothing is selected")
+    func actionsFollowTheSelection() throws {
+        fixture.viewModel.selection = []
+        #expect(try menu(.welcomeActions).items.dropFirst().first?.title == "New Connection…")
 
-        try choose("prod", in: try viewOptionsMenu())
-        try choose("eu-west", in: try viewOptionsMenu())
+        let alpha = try #require(fixture.viewModel.connectionsById.values.first { $0.name == "Alpha" })
+        fixture.viewModel.selection = [.connection(alpha.id, section: .connections)]
+        let actions = try menu(.welcomeActions)
+        for title in ["Connect", "Edit…", "Duplicate", "Share", "Move to Group", "Delete…"] {
+            #expect(actions.item(withTitle: title) != nil, "Actions has no \(title)")
+        }
+        #expect(!actions.items.contains { !$0.keyEquivalent.isEmpty })
+    }
+
+    @Test("Tags lists only the tags a connection carries")
+    func tagsMenuListsUsedTags() throws {
+        let titles = try menu(.welcomeTags).items.dropFirst().filter { !$0.isSeparatorItem }.map { $0.title }
+        #expect(titles == ["prod", "eu-west"])
+    }
+
+    @Test("Two tags add Match and Clear Filters, and fill the Tags glyph and say so")
+    func tagsMenuFiltersByTag() throws {
+        #expect(controller.tagsSymbol == WelcomeToolbarController.tagsSymbol(isActive: false))
+
+        try choose("prod", in: try menu(.welcomeTags))
+        try choose("eu-west", in: try menu(.welcomeTags))
 
         #expect(fixture.viewModel.tagFilterIds == [fixture.prod.id, fixture.euWest.id])
-        #expect(controller.viewOptionsSymbol == ToolbarSymbols.filter(isActive: true))
-        let menu = try viewOptionsMenu()
-        #expect(menu.item(withTitle: "prod")?.state == .on)
-        #expect(menu.item(withTitle: "Any Selected Tag")?.state == .on)
+        #expect(controller.tagsSymbol == WelcomeToolbarController.tagsSymbol(isActive: true))
+        #expect(try item(.welcomeTags).image?.accessibilityDescription == "Tags, Filtered")
+        let tags = try menu(.welcomeTags)
+        #expect(tags.item(withTitle: "prod")?.state == .on)
+        #expect(tags.item(withTitle: "Any Selected Tag")?.state == .on)
 
-        try choose("All Selected Tags", in: menu)
+        try choose("All Selected Tags", in: tags)
         #expect(fixture.viewModel.tagMatch == .all)
 
-        try choose("Clear Filters", in: try viewOptionsMenu())
+        try choose("Clear Filters", in: try menu(.welcomeTags))
         #expect(fixture.viewModel.tagFilterIds.isEmpty)
-        #expect(controller.viewOptionsSymbol == ToolbarSymbols.filter(isActive: false))
+        #expect(controller.tagsSymbol == WelcomeToolbarController.tagsSymbol(isActive: false))
+        #expect(try item(.welcomeTags).image?.accessibilityDescription == "Tags")
     }
 
     @Test("Typing sets the query, and a query the model clears empties the field")
@@ -271,6 +218,64 @@ struct WelcomeOutlineFocusTests {
     func focusPicksFromTheCurrentOutline() throws {
         let viewModel = fixture.viewModel
         let outlineView = WelcomeNSOutlineView()
+        let window = makeWindow(hosting: outlineView)
+        defer { window.orderOut(nil) }
+        let coordinator = attach(outlineView: outlineView, to: viewModel)
+        let beta = try #require(viewModel.connections.first { $0.name == "Beta" })
+
+        // Only Beta's name holds a "b"; the outline view still lists all three until a revision reaches it.
+        viewModel.searchText = "b"
+        viewModel.submitSearch()
+
+        #expect(coordinator.selectedRows() == [.connection(beta.id, section: .connections)])
+        #expect(window.firstResponder === outlineView)
+    }
+
+    @Test("Return in a search picks the matching connection, not its group or a row selected before the search")
+    func submittedSearchPicksTheConnection() throws {
+        let viewModel = fixture.viewModel
+        let group = ConnectionGroup(name: "Production")
+        try viewModel.groupStorage.addGroup(group)
+        viewModel.loadConnections()
+        let beta = try #require(viewModel.connections.first { $0.name == "Beta" })
+        viewModel.moveConnections([beta.id], toGroup: group.id, before: nil, undoManager: nil)
+        let outlineView = WelcomeNSOutlineView()
+        let window = makeWindow(hosting: outlineView)
+        defer { window.orderOut(nil) }
+        let coordinator = attach(outlineView: outlineView, to: viewModel)
+        outlineView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        #expect(coordinator.selectedRows() == [.group(group.id)])
+
+        viewModel.searchText = "beta"
+        viewModel.submitSearch()
+
+        #expect(coordinator.selectedRows() == [.connection(beta.id, section: .connections)])
+
+        outlineView.collapseItem(outlineView.item(atRow: 0))
+        #expect(coordinator.selectedRows() != [.connection(beta.id, section: .connections)])
+        viewModel.submitSearch()
+
+        #expect(coordinator.selectedRows() == [.connection(beta.id, section: .connections)])
+    }
+
+    @Test("Return in a search that finds only an empty group picks the group")
+    func submittedSearchPicksAnEmptyGroup() throws {
+        let viewModel = fixture.viewModel
+        let empty = ConnectionGroup(name: "Sandbox")
+        try viewModel.groupStorage.addGroup(empty)
+        viewModel.loadConnections()
+        let outlineView = WelcomeNSOutlineView()
+        let window = makeWindow(hosting: outlineView)
+        defer { window.orderOut(nil) }
+        let coordinator = attach(outlineView: outlineView, to: viewModel)
+
+        viewModel.searchText = "sandbox"
+        viewModel.submitSearch()
+
+        #expect(coordinator.selectedRows() == [.group(empty.id)])
+    }
+
+    private func makeWindow(hosting outlineView: WelcomeNSOutlineView) -> NSWindow {
         let scrollView = SidebarOutlineScaffold.makeScrollView(
             outlineView: outlineView,
             configuration: SidebarOutlineScaffold.Configuration(
@@ -288,19 +293,15 @@ struct WelcomeOutlineFocusTests {
         )
         window.isReleasedWhenClosed = false
         window.contentView = scrollView
-        defer { window.orderOut(nil) }
+        return window
+    }
+
+    private func attach(outlineView: WelcomeNSOutlineView, to viewModel: WelcomeViewModel) -> WelcomeOutlineCoordinator {
         let coordinator = WelcomeOutlineCoordinator(viewModel: viewModel)
         outlineView.dataSource = coordinator
         outlineView.delegate = coordinator
         coordinator.attach(outlineView: outlineView)
-        let beta = try #require(viewModel.connections.first { $0.name == "Beta" })
-
-        // Only Beta's name holds a "b"; the outline view still lists all three until a revision reaches it.
-        viewModel.searchText = "b"
-        viewModel.submitSearch()
-
-        #expect(coordinator.selectedRows() == [.connection(beta.id, section: .connections)])
-        #expect(window.firstResponder === outlineView)
+        return coordinator
     }
 }
 
@@ -347,100 +348,5 @@ struct WelcomeTagSuggestionsTests {
         #expect(fixture.viewModel.tagFilterIds == [fixture.prod.id])
         #expect(fixture.viewModel.searchText.isEmpty)
         #expect(suggestions.textField(NSSearchField(), textCompletionFor: item) == nil)
-    }
-}
-
-@MainActor
-struct WelcomeTagFilterBarTests {
-    private let fixture: WelcomeLibraryFixture
-
-    init() throws {
-        fixture = try WelcomeLibraryFixture()
-    }
-
-    private func bar() -> WelcomeTagFilterBar {
-        let bar = WelcomeTagFilterBar(viewModel: fixture.viewModel)
-        bar.apply(fixture.viewModel.tagFilter)
-        return bar
-    }
-
-    @Test("The filter names its tags from storage, in the order they were turned on")
-    func filterFollowsTheOrderTagsWereTurnedOn() {
-        fixture.viewModel.setTagFilter(fixture.euWest.id, isOn: true)
-        fixture.viewModel.setTagFilter(fixture.prod.id, isOn: true)
-
-        let filter = fixture.viewModel.tagFilter
-        let names = filter.tags.map(\.name)
-        #expect(names == ["eu-west", "prod"])
-        #expect(filter.isActive)
-        #expect(filter.offersMatch)
-    }
-
-    @Test("One toggle per active tag, all on, with Any or All once two are on")
-    func oneTogglePerTag() {
-        fixture.viewModel.setTagFilter(fixture.prod.id, isOn: true)
-        let single = bar()
-        let singleTitles = single.tagButtons.map { $0.title }
-        #expect(singleTitles == ["prod"])
-        #expect(single.matchPopUp == nil)
-        #expect(single.clearButton.title == "Clear Filters")
-
-        fixture.viewModel.setTagFilter(fixture.euWest.id, isOn: true)
-        let both = bar()
-        let bothTitles = both.tagButtons.map { $0.title }
-        #expect(bothTitles == ["prod", "eu-west"])
-        #expect(both.tagButtons.allSatisfy { $0.state == .on })
-        let labels = both.tagButtons.map { $0.accessibilityLabel() }
-        #expect(labels == ["prod", "eu-west"])
-        #expect(both.matchPopUp?.titleOfSelectedItem == "Any Selected Tag")
-    }
-
-    @Test("Clicking a tag stops filtering by that tag alone")
-    func clickingATagRemovesIt() throws {
-        fixture.viewModel.setTagFilter(fixture.prod.id, isOn: true)
-        fixture.viewModel.setTagFilter(fixture.euWest.id, isOn: true)
-
-        try #require(bar().tagButtons.first).performClick(nil)
-
-        #expect(fixture.viewModel.tagFilterIds == [fixture.euWest.id])
-    }
-
-    @Test("The match pop-up and Clear Filters reach the model")
-    func matchAndClearReachTheModel() throws {
-        fixture.viewModel.setTagFilter(fixture.prod.id, isOn: true)
-        fixture.viewModel.setTagFilter(fixture.euWest.id, isOn: true)
-        let bar = bar()
-        let popUp = try #require(bar.matchPopUp)
-
-        popUp.selectItem(withTitle: "All Selected Tags")
-        popUp.sendAction(popUp.action, to: popUp.target)
-        #expect(fixture.viewModel.tagMatch == .all)
-
-        bar.clearButton.performClick(nil)
-        #expect(fixture.viewModel.tagFilterIds.isEmpty)
-    }
-
-    @Test("The bar exists only while a tag filters the list")
-    func barComesAndGoesWithTheFilter() throws {
-        let split = WelcomeSplitViewController(viewModel: fixture.viewModel)
-        _ = split.view
-        let listItem = try #require(split.splitViewItems.last)
-        #expect(split.tagFilterBar == nil)
-
-        fixture.viewModel.setTagFilter(fixture.prod.id, isOn: true)
-        let bar = try #require(split.tagFilterBar)
-        if #available(macOS 26.0, *) {
-            let accessories = listItem.topAlignedAccessoryViewControllers
-            #expect(accessories.count == 1)
-            #expect(accessories.first?.view === bar)
-        } else {
-            #expect(bar.superview != nil)
-        }
-
-        fixture.viewModel.clearTagFilters()
-        #expect(split.tagFilterBar == nil)
-        if #available(macOS 26.0, *) {
-            #expect(listItem.topAlignedAccessoryViewControllers.isEmpty)
-        }
     }
 }

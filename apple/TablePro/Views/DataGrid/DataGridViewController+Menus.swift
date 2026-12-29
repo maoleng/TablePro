@@ -102,16 +102,24 @@ extension DataGridViewController {
             return commands.canPaste(scope)
         case #selector(delete(_:)):
             return commands.canDelete(scope)
+        case #selector(undoDeleteFromMenu(_:)):
+            return commands.offers(.undoDelete) && !commands.deletedRowIDs(scope).isEmpty
         case #selector(NSTableView.selectAll(_:)):
             return !selectionContext.isEmpty
         case #selector(GridCopyCommandResponding.copyCellValue(_:)):
             return commands.focusCell(scope) != nil
         case #selector(GridRowCopyCommandResponding.copyRowsWithHeaders(_:)),
-             #selector(GridRowCopyCommandResponding.copyRowsAsJson(_:)),
              #selector(GridCopyCommandResponding.copyRowsAsCsv(_:)),
-             #selector(GridCopyCommandResponding.copyRowsAsCsvWithHeaders(_:)),
              #selector(GridCopyCommandResponding.copyRowsAsMarkdown(_:)):
             return appliesRowFormat && commands.canCopy(scope)
+        case #selector(GridRowCopyCommandResponding.copyRowsAsJson(_:)):
+            return canCopyRows(scope, as: .json)
+        case #selector(GridCopyCommandResponding.copyRowsAsCsvWithHeaders(_:)):
+            return canCopyRows(scope, as: .csvWithHeaders)
+        case #selector(DefinitionCopyCommandResponding.copyDefinitionNames(_:)):
+            return canCopyDefinitions(scope, as: .names)
+        case #selector(DefinitionCopyCommandResponding.copyDefinitionStatements(_:)):
+            return canCopyDefinitions(scope, as: .statements)
         case #selector(GridCopyCommandResponding.copyRowsAsInClause(_:)):
             return appliesRowFormat && commands.canCopy(scope) && commands.inClauseColumn(scope) != nil
         case #selector(GridCopyCommandResponding.copyRowsAsInsertStatements(_:)):
@@ -120,6 +128,14 @@ extension DataGridViewController {
             return appliesRowFormat && commands.canCopyAsUpdate(scope)
         case #selector(SetValueCommandResponding.setCellsToValue(_:)):
             return commands.isSetCellsToValueOffered(for: commands.cells(scope))
+        case #selector(GridSortCommandResponding.sortAscendingByActiveColumn(_:)):
+            (item as? NSMenuItem)?.state = sortMenuState(for: .ascending)
+            return activeSortColumn != nil
+        case #selector(GridSortCommandResponding.sortDescendingByActiveColumn(_:)):
+            (item as? NSMenuItem)?.state = sortMenuState(for: .descending)
+            return activeSortColumn != nil
+        case #selector(GridSortCommandResponding.clearSortFromDataMenu(_:)):
+            return model.configuration.supportsColumnSort && model.store.sortState.isSorting
         // A grid that does not offer it dims the View menu's item instead of leaving it lit and doing nothing.
         case #selector(toggleWrapText(_:)):
             let state: NSControl.StateValue = model.wrapsText ? .on : .off
@@ -131,6 +147,7 @@ extension DataGridViewController {
             if let command = Self.setValueCommand(for: action) {
                 return commands.isSetValueOffered(command, for: commands.cells(scope))
             }
+            if let isEnabled = validateColumnCommand(item) { return isEnabled }
             // The menus build these items only where they apply.
             return Self.contextMenuActions.contains(action) ? true : nil
         }

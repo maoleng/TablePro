@@ -120,9 +120,8 @@ struct TableListingViewModelTests {
     }
 
     private func names(_ state: MetadataLoadState<TableListing>) -> [String]? {
-        state.value?.rows.rows.map { row in
-            row.values.first.flatMap { $0.asText } ?? ""
-        }
+        guard let rows = state.value?.rows else { return nil }
+        return (0..<rows.count).map { rows.value(at: $0, column: 0).asText ?? "" }
     }
 
     @Test("A load lists the tab's own schema and commits the rows the server returned")
@@ -272,6 +271,7 @@ struct TableListingViewModelTests {
         #expect(viewModel.state.value?.isIncomplete == true)
         #expect(viewModel.state.value?.rows.rows.isEmpty == true)
         #expect(viewModel.state.value?.notice == String(localized: "The driver returned part of the listing."))
+        #expect(viewModel.state.value.map { TableListingTabView.noticeTitle(for: $0) } == String(localized: "Some Tables Aren't Listed"))
     }
 
     @Test("A complete listing carries the driver's notice without calling itself partial")
@@ -279,6 +279,7 @@ struct TableListingViewModelTests {
         let listing = TableListing(rows: TableRows(), isIncomplete: false, statusMessage: "NOTICE: stats are stale")
         #expect(!listing.isIncomplete)
         #expect(listing.notice == "NOTICE: stats are stale")
+        #expect(TableListingTabView.noticeTitle(for: listing) == String(localized: "Message from the Server"))
         #expect(TableListing(rows: TableRows(), isIncomplete: false, statusMessage: "").notice == nil)
     }
 
@@ -351,7 +352,8 @@ struct TableListingViewModelTests {
     // MARK: - Grid
 
     private func gridNames(_ viewModel: TableListingViewModel) -> [String] {
-        viewModel.grid.model.rows.rows.map { $0.values.first.flatMap { $0.asText } ?? "" }
+        let rows = viewModel.grid.model.rows
+        return (0..<rows.count).map { rows.value(at: $0, column: 0).asText ?? "" }
     }
 
     @Test("A landed listing reaches the tab's grid")

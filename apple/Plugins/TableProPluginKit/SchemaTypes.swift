@@ -47,6 +47,10 @@ public struct PluginColumnDefinition: Sendable {
     /// The column's own `CHECK` expression, restated by a driver whose server drops it on `MODIFY`.
     /// `PluginColumnInfo.columnCheck` says where it comes from.
     public let columnCheck: String?
+    // Nil on an identity column leaves the seed and increment to the driver.
+    public let identity: PluginIdentityOptions?
+    // Restated by a driver whose server makes the column visible again on a `MODIFY` that leaves it out.
+    public var isInvisible = false
 
     /// The signature published before generated-column detail existed. Kept byte-identical and
     /// disfavoured so already-built plugins keep resolving their own mangled symbol.
@@ -82,6 +86,7 @@ public struct PluginColumnDefinition: Sendable {
         self.ddlGenerationExpression = nil
         self.ddlCollation = nil
         self.columnCheck = nil
+        self.identity = nil
     }
 
     /// The signature published before the DDL spellings existed, kept byte-identical and disfavoured
@@ -120,6 +125,7 @@ public struct PluginColumnDefinition: Sendable {
         self.ddlGenerationExpression = nil
         self.ddlCollation = nil
         self.columnCheck = nil
+        self.identity = nil
     }
 
     /// The signature published before `ddlCollation` existed, kept byte-identical and disfavoured for
@@ -161,6 +167,7 @@ public struct PluginColumnDefinition: Sendable {
         self.ddlGenerationExpression = ddlGenerationExpression
         self.ddlCollation = nil
         self.columnCheck = nil
+        self.identity = nil
     }
 
     /// The signature published before `columnCheck` existed, kept byte-identical and disfavoured for
@@ -203,8 +210,11 @@ public struct PluginColumnDefinition: Sendable {
         self.ddlGenerationExpression = ddlGenerationExpression
         self.ddlCollation = ddlCollation
         self.columnCheck = nil
+        self.identity = nil
     }
 
+    // The signature published before `identity` existed, kept so a built plugin still finds its symbol.
+    @_disfavoredOverload
     public init(
         name: String,
         dataType: String,
@@ -243,6 +253,49 @@ public struct PluginColumnDefinition: Sendable {
         self.ddlGenerationExpression = ddlGenerationExpression
         self.ddlCollation = ddlCollation
         self.columnCheck = columnCheck
+        self.identity = nil
+    }
+
+    public init(
+        name: String,
+        dataType: String,
+        isNullable: Bool = true,
+        defaultValue: String? = nil,
+        isPrimaryKey: Bool = false,
+        autoIncrement: Bool = false,
+        comment: String? = nil,
+        unsigned: Bool = false,
+        onUpdate: String? = nil,
+        charset: String? = nil,
+        collation: String? = nil,
+        generationExpression: String?,
+        generationKind: GenerationKind?,
+        ddlSpelling: String?,
+        ddlDefault: String?,
+        ddlGenerationExpression: String?,
+        ddlCollation: String?,
+        columnCheck: String?,
+        identity: PluginIdentityOptions?
+    ) {
+        self.name = name
+        self.dataType = dataType
+        self.isNullable = isNullable
+        self.defaultValue = defaultValue
+        self.isPrimaryKey = isPrimaryKey
+        self.autoIncrement = autoIncrement
+        self.comment = comment
+        self.unsigned = unsigned
+        self.onUpdate = onUpdate
+        self.charset = charset
+        self.collation = collation
+        self.generationExpression = generationExpression
+        self.generationKind = generationKind
+        self.ddlSpelling = ddlSpelling
+        self.ddlDefault = ddlDefault
+        self.ddlGenerationExpression = ddlGenerationExpression
+        self.ddlCollation = ddlCollation
+        self.columnCheck = columnCheck
+        self.identity = identity
     }
 
     public var isGenerated: Bool { generationExpression?.isEmpty == false }
@@ -279,6 +332,12 @@ public struct PluginIndexDefinition: Sendable {
     /// `whereClause` as a `CREATE INDEX` on another schema has to write it, or nil to write
     /// `whereClause`.
     public let ddlWhereClause: String?
+    // See `PluginIndexInfo.descendingColumns`.
+    public let descendingColumns: [String]?
+    // See `PluginIndexInfo.isConstraint`.
+    public let isConstraint: Bool
+    // See `PluginIndexInfo.schema`.
+    public let schema: String?
 
     /// The signature published before key expressions, `INCLUDE` columns and the DDL spellings
     /// existed, kept byte-identical and disfavoured for the same reason as `PluginIndexInfo`'s.
@@ -301,8 +360,12 @@ public struct PluginIndexDefinition: Sendable {
         self.includedColumns = nil
         self.ddlMethodAndKeys = nil
         self.ddlWhereClause = nil
+        self.descendingColumns = nil
+        self.isConstraint = false
+        self.schema = nil
     }
 
+    @_disfavoredOverload
     public init(
         name: String,
         columns: [String],
@@ -325,6 +388,39 @@ public struct PluginIndexDefinition: Sendable {
         self.includedColumns = includedColumns
         self.ddlMethodAndKeys = ddlMethodAndKeys
         self.ddlWhereClause = ddlWhereClause
+        self.descendingColumns = nil
+        self.isConstraint = false
+        self.schema = nil
+    }
+
+    public init(
+        name: String,
+        columns: [String],
+        isUnique: Bool = false,
+        indexType: String? = nil,
+        columnPrefixes: [String: Int]? = nil,
+        whereClause: String? = nil,
+        expressions: [String]?,
+        includedColumns: [String]?,
+        ddlMethodAndKeys: String?,
+        ddlWhereClause: String?,
+        descendingColumns: [String]?,
+        isConstraint: Bool,
+        schema: String? = nil
+    ) {
+        self.name = name
+        self.columns = columns
+        self.isUnique = isUnique
+        self.indexType = indexType
+        self.columnPrefixes = columnPrefixes
+        self.whereClause = whereClause
+        self.expressions = expressions
+        self.includedColumns = includedColumns
+        self.ddlMethodAndKeys = ddlMethodAndKeys
+        self.ddlWhereClause = ddlWhereClause
+        self.descendingColumns = descendingColumns
+        self.isConstraint = isConstraint
+        self.schema = schema
     }
 }
 

@@ -24,7 +24,7 @@ public sealed partial class ShellTests
         using var app = AppSession.Launch(theme);
 
         app.Find("SettingsButton").AsButton().Invoke();
-        app.Find("SettingsPage");
+        app.ShowSettingsPage("Editor");
         Assert.Equal(ToggleState.Off, app.Find("WordWrapSwitch").Patterns.Toggle.Pattern.ToggleState.Value);
         Assert.Equal(ToggleState.On, app.Find("StatementSwitch").Patterns.Toggle.Pattern.ToggleState.Value);
         Assert.Equal(ToggleState.On, app.Find("FoldingSwitch").Patterns.Toggle.Pattern.ToggleState.Value);
@@ -59,7 +59,7 @@ public sealed partial class ShellTests
     public void WordWrapBreaksALongLineOverSeveralRows(string theme)
     {
         var folder = AppSession.NewDataFolder(theme);
-        File.WriteAllText(Path.Combine(folder, "settings.json"), $$"""{ "theme": "{{theme}}", "wordWrap": true }""");
+        File.WriteAllText(Path.Combine(folder, "settings.json"), $$"""{ "theme": "{{theme}}", "setupGuideSeen": true, "wordWrap": true }""");
         using var app = AppSession.Relaunch(folder, theme);
 
         OpenSample(app);
@@ -86,13 +86,13 @@ public sealed partial class ShellTests
         var editor = app.FindEditor("Query 1");
         Assert.Equal(1, VisibleRuns(editor));
 
-        app.RightClick(editor, () => app.TryFindMenuItem("Fold All") is not null);
-        app.FindMenuItem("Fold All").Patterns.Invoke.Pattern.Invoke();
+        app.RightClick(editor, () => app.TryFindMenuItem("Fold all") is not null);
+        app.FindMenuItem("Fold all").Patterns.Invoke.Pattern.Invoke();
         Assert.True(Retry.WhileFalse(() => VisibleRuns(editor) == 2, AppSession.Wait, throwOnTimeout: false).Success);
         app.Screenshot("135-folded");
 
-        app.RightClick(editor, () => app.TryFindMenuItem("Unfold All") is not null);
-        app.FindMenuItem("Unfold All").Patterns.Invoke.Pattern.Invoke();
+        app.RightClick(editor, () => app.TryFindMenuItem("Unfold all") is not null);
+        app.FindMenuItem("Unfold all").Patterns.Invoke.Pattern.Invoke();
         Assert.True(Retry.WhileFalse(() => VisibleRuns(editor) == 1, AppSession.Wait, throwOnTimeout: false).Success);
     }
 
@@ -126,6 +126,7 @@ public sealed partial class ShellTests
             $$"""
             {
               "theme": "{{theme}}",
+              "setupGuideSeen": true,
               "editorLightScheme": "tablepro.github-light",
               "editorDarkScheme": "tablepro.dracula"
             }
@@ -139,7 +140,7 @@ public sealed partial class ShellTests
 
     private static void OpenSample(AppSession app)
     {
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.FindByName("Track", app.Find("ObjectTree"));
     }
 

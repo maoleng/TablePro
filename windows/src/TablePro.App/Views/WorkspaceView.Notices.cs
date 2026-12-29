@@ -9,6 +9,16 @@ public sealed partial class WorkspaceView
 {
     private void OnRunEnded(object? sender, RunEnd end)
     {
+        // The license ask's one moment, whether or not the run was in sight.
+        if (end is { Cancelled: false, Failure: null })
+        {
+            Host?.NoteQueryFinished();
+            if (_connection.Session is { } session)
+            {
+                _workbench.UsageData?.QueryExecuted(session.EngineId);
+            }
+        }
+
         if (sender is not QueryTabView query
             || !FinishNotice.Tells(_workbench.Settings, end, FinishNotifications.IsInView(query)))
         {
@@ -35,11 +45,11 @@ public sealed partial class WorkspaceView
     // The tab a clicked notification came from comes forward; false when this workspace does not hold it.
     internal bool SelectTab(object content)
     {
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>())
+        foreach (var item in _tabManager.TabItems)
         {
-            if (ReferenceEquals(item.Content, content))
+            if (ReferenceEquals(_tabManager.ContentOf(item), content))
             {
-                Tabs.SelectedItem = item;
+                _tabManager.SelectedItem = item;
                 return true;
             }
         }

@@ -1,14 +1,19 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
+use crate::admin::PrincipalManagement;
 use crate::call_options::CallOptions;
+use crate::catalog_details::CatalogDetails;
 use crate::column::ColumnInfo;
 use crate::commit::{CommitResolution, CommitToken};
+use crate::connection_warning::ConnectionWarning;
 use crate::ddl::{CharacterSet, DatabaseChoices, InboundForeignKey, OutboundForeignKey, TableDefinition};
+use crate::debug::RoutineDebugger;
 use crate::dialect::SqlDialect;
-use crate::dump::{DumpCatalog, DumpScope};
+use crate::dump::{DumpCatalog, DumpScope, TableScript};
 use crate::editor_session::{EditorSession, EditorSessionOptions};
 use crate::error::DriverError;
 use crate::foreign_key_info::ForeignKeyInfo;
@@ -16,8 +21,9 @@ use crate::keyspace::{KeyListing, KeyPage, KeyScan, KeyWindow};
 use crate::link_watch::LinkState;
 use crate::meta::{
     IndexInfo, ObjectDefinition, ObjectInfo, ObjectScope, RowIdentity, SchemaInfo, TableEstimate, TableInfo, TableRef,
+    TableStorage,
 };
-use crate::query_result::QueryResult;
+use crate::query_result::{QueryResult, QueryResultSink};
 use crate::read_statement::ReadStatement;
 use crate::result_sink::ResultSink;
 use crate::row_limit::RowLimit;
@@ -40,17 +46,43 @@ use crate::write_report::WriteReport;
 pub trait Connection: Send + Sync {
     fn server_info(&self) -> &ServerInfo;
 
+    // Users, roles and grants, where the driver manages them.
+    fn principals(&self) -> Option<&dyn PrincipalManagement> {
+        None
+    }
+
     /// Built from the server version at connect, so generated SQL
     /// matches what this server accepts.
     fn dialect(&self) -> Arc<dyn SqlDialect>;
 
     fn read_only(&self) -> bool;
 
+    // The database the connection opened in where its driver picked one the request left out, which a client
+    // started for the session must open too. None where the server alone decides.
+    fn default_database(&self) -> Option<&str> {
+        None
+    }
+
+    /// What the user should know about how the connection opened.
+    fn warnings(&self) -> Vec<ConnectionWarning> {
+        Vec::new()
+    }
+
+    /// None on a driver that cannot debug routines, so a menu can ask
+    /// without a call.
+    fn routine_debugger(&self) -> Option<&dyn RoutineDebugger> {
+        None
+    }
+
     fn link_state(&self) -> LinkState;
 
     /// Resolves once the link is lost, for a monitor that waits on it
     /// without holding the connection busy.
     fn lost(&self) -> WaitForCancellationFutureOwned;
+
+    fn catalog_details(&self) -> Option<&dyn CatalogDetails> {
+        None
+    }
 
     /// Whether the server answers. Never waits for a pool slot: a busy
     /// pool is not a dead server, so with every slot taken the probe
@@ -136,6 +168,42 @@ pub trait Connection: Send + Sync {
         })
     }
 
+    // None for what no file can carry: no table of that name, or one of a kind a dump leaves out. A table the script would
+    // change or leave a part of out is an error, so nobody takes it for whole.
+    async fn fetch_table_script(
+        &self,
+        _table: &TableRef,
+        _options: CallOptions,
+    ) -> Result<Option<TableScript>, DriverError> {
+        Err(DriverError::Unsupported {
+            feature: UnsupportedFeature::SqlDump,
+        })
+    }
+
+    // Any object but a table, the same way, with its indexes and comments in `after_rows`. An error where the engine's
+    // client would run a line of it as a command.
+    async fn fetch_object_script(
+        &self,
+        _object: &ObjectInfo,
+        _options: CallOptions,
+    ) -> Result<Option<TableScript>, DriverError> {
+        Err(DriverError::Unsupported {
+            feature: UnsupportedFeature::SqlDump,
+        })
+    }
+
+    /// Copy the whole database, as it is at one moment, into the file at
+    /// `destination`, which is replaced once the copy is complete and
+    /// untouched otherwise. An encrypted database stays encrypted with the
+    /// same key. A destination this app has open, the database itself
+    /// included, is `FileIo` with `ErrorKind::ResourceBusy`. Offered where
+    /// `FileFormat::backs_up_to_file` is set.
+    async fn backup_to_file(&self, _destination: &Path, _options: CallOptions) -> Result<(), DriverError> {
+        Err(DriverError::Unsupported {
+            feature: UnsupportedFeature::FileBackup,
+        })
+    }
+
     /// The server's databases the login can open, the connection's own
     /// marked as the default and the engine's own as system.
     async fn list_databases(&self, _options: CallOptions) -> Result<Vec<SchemaInfo>, DriverError> {
@@ -155,6 +223,14 @@ pub trait Connection: Send + Sync {
         Ok(TableInfo::default())
     }
 
+    /// How `table` keeps its rows, resolved as the engine resolves the
+    /// name: an unqualified one in the session's search order. A table
+    /// the engine does not find, or an engine with no storage that limits
+    /// a column's type, says nothing.
+    async fn table_storage(&self, _table: &TableRef, _options: CallOptions) -> Result<TableStorage, DriverError> {
+        Ok(TableStorage::default())
+    }
+
     /// Run a generated read and keep at most `limit` rows, marking the
     /// result truncated when there were more.
     async fn query_bound(
@@ -162,7 +238,25 @@ pub trait Connection: Send + Sync {
         statement: &Statement,
         limit: RowLimit,
         options: CallOptions,
-    ) -> Result<QueryResult, DriverError>;
+    ) -> Result<QueryResult, DriverError> {
+        let mut rows = QueryResultSink::default();
+        self.stream_bound(statement, limit, &mut rows, options).await?;
+        Ok(rows.into_result())
+    }
+
+    /// `query_bound` a batch at a time: `ResultSetStarted`, `Rows` as
+    /// they are decoded, then `ResultSetFinished`, whose truncation is
+    /// `ReadPastLimit` when the read had more than `limit` rows. Each
+    /// batch is accepted before the next is read, so the sink bounds what
+    /// a page of large values keeps. A sink that is gone ends the read
+    /// with `DriverError::Cancelled`.
+    async fn stream_bound(
+        &self,
+        statement: &Statement,
+        limit: RowLimit,
+        sink: &mut dyn ResultSink,
+        options: CallOptions,
+    ) -> Result<(), DriverError>;
 
     /// Read one page of a generated read the server pages itself, on an
     /// engine whose dialect says it does (`TablePaging::ServerState`).

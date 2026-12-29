@@ -60,9 +60,9 @@ final class DataGridAccessibilityCellView: NSTableCellView {
         controller?.model.row(at: row)
     }
 
-    // The row number the reader sees, page offset included.
+    // The row number the reader sees in the gutter.
     private var shownRowNumber: Int {
-        (controller?.model.dataSource?.gridRowNumberOffset ?? 0) + row + 1
+        controller?.model.rowNumber(atDisplayRow: row) ?? row + 1
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -95,6 +95,10 @@ final class DataGridAccessibilityCellView: NSTableCellView {
             return NSNumber(value: mark == .checked)
         }
         return controller?.presenter.accessibilityText(of: rowModel, column: column.model) ?? ""
+    }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+        showEnclosingRowContextMenu() || super.accessibilityPerformShowMenu()
     }
 
     override func accessibilityPerformPress() -> Bool {
@@ -131,6 +135,14 @@ final class DataGridAccessibilityCellView: NSTableCellView {
             )
         }
         return String(format: String(localized: "Row %d, column %d: %@"), rowNumber, columnNumber, text)
+    }
+
+    // The row number is the handle of a reorder drag, whose help tag only the pointer finds.
+    override func accessibilityHelp() -> String? {
+        guard case .rowNumber = slot, let reason = controller?.model.configuration.rowReorder.unavailableReason else {
+            return super.accessibilityHelp()
+        }
+        return reason
     }
 
     private func checkboxMark(row: Row, column: DataGridColumn) -> DataGridCheckboxMark? {
@@ -273,8 +285,8 @@ extension DataGridViewController {
         guard selection.hasMultipleCells, let rect = selection.boundingRectangle else {
             return String(localized: "Cell selection cleared")
         }
-        return String(
-            format: String(localized: "%d cells selected, rows %d to %d, columns %d to %d"),
+        return String.localizedStringWithFormat(
+            String(localized: "%d cells selected, rows %d to %d, columns %d to %d"),
             selection.uniqueCellCount,
             rect.rows.lowerBound + 1,
             rect.rows.upperBound + 1,

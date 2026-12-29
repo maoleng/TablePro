@@ -3,7 +3,8 @@ use tablepro_foreign_import::review::{
     ConnectionRow, QueryAvailability, QueryRow, QueryStatus, Resolution, RowNote, TlsFileReason,
 };
 use tablepro_foreign_import::{
-    ForeignApp, ForeignImportError, ForeignSslMode, Inventory, PasswordOutcome, PasswordSource, SavedQuerySupport,
+    ForeignApp, ForeignImportError, ForeignSource, ForeignSslMode, PasswordOutcome, PasswordSource, SavedQuerySupport,
+    SourceAvailability, UnreadableReason,
 };
 use tablepro_storage::GroupTree;
 
@@ -15,12 +16,15 @@ pub(super) struct OptionText {
     pub subtitle: String,
 }
 
-pub(super) fn source_subtitle(app: ForeignApp, available: bool, inventory: Inventory) -> String {
-    if app.picked_file_extensions().is_some() {
+pub(crate) fn source_subtitle(source: &ForeignSource) -> String {
+    if source.picks_file() {
         return gettext("Choose an export file to import");
     }
-    if !available {
-        return gettext("Not found on this computer");
+    let inventory = source.inventory;
+    match &source.availability {
+        SourceAvailability::NotFound => return gettext("Not found on this computer"),
+        SourceAvailability::Unreadable(reason) => return unreadable_text(reason),
+        SourceAvailability::Available => {}
     }
     let connections = ngettext_f(
         "{n} connection found",
@@ -38,6 +42,17 @@ pub(super) fn source_subtitle(app: ForeignApp, available: bool, inventory: Inven
         &[("n", &inventory.saved_queries.to_string())],
     );
     format!("{connections} · {queries}")
+}
+
+// The row says why its count is missing; the error's own text, with its path, goes in the tooltip.
+pub(crate) fn unreadable_text(reason: &UnreadableReason) -> String {
+    match reason.code {
+        "foreign_import.parse" | "foreign_import.unsupported_format" => {
+            gettext("Found, but its files are in a form TablePro does not know")
+        }
+        "foreign_import.unreadable" => gettext("Found, but its files could not be read"),
+        _ => gettext("Found, but its connections could not be counted"),
+    }
 }
 
 // What the passwords switch can do for this app on Linux, said before anything is read.
@@ -96,6 +111,13 @@ pub(super) fn saved_query_option(app: ForeignApp) -> OptionText {
     }
 }
 
+pub(super) fn missing_banner(app: ForeignApp) -> String {
+    gettext_f(
+        "Some {app} connections could not be read, so they are not listed",
+        &[("app", app.display_name())],
+    )
+}
+
 pub(super) fn password_banner(app: ForeignApp, outcome: PasswordOutcome) -> Option<String> {
     match outcome {
         PasswordOutcome::LeftInKeychain => Some(gettext_f(
@@ -126,7 +148,7 @@ pub(super) fn collect_failure(app: ForeignApp, error: &ForeignImportError) -> St
                 &[("app", app.display_name())],
             )
         }
-        ForeignImportError::Cancelled => gettext("The import was cancelled."),
+        ForeignImportError::Cancelled => gettext("The import was stopped."),
     }
 }
 
@@ -182,7 +204,13 @@ pub(super) fn note_text(note: &RowNote) -> String {
             "SSL {from} becomes {to}",
             &[("from", &ssl_mode_name(*from)), ("to", &tls_mode_name(*to))],
         ),
-        RowNote::TlsSettingsNotRead => gettext("Its TLS settings could not be read, so it would connect without TLS"),
+        RowNote::TlsSettingsNotRead { mode: TlsMode::Disable } => {
+            gettext("Its TLS settings could not be read, and this engine connects without TLS")
+        }
+        RowNote::TlsSettingsNotRead { mode } => gettext_f(
+            "Its TLS settings could not be read, so it imports with SSL set to “{mode}”",
+            &[("mode", &tls_mode_name(*mode))],
+        ),
         RowNote::TlsFromDriverDefault { mode } => gettext_f(
             "SSL {mode} is on because the other app encrypts this connection by default",
             &[("mode", &ssl_mode_name(*mode))],
@@ -210,6 +238,7 @@ pub(super) fn note_text(note: &RowNote) -> String {
             "The key {path} of jump host {host} is not kept",
             &[("host", host), ("path", path)],
         ),
+        RowNote::SshConfigFileNotKept { path } => gettext_f("SSH config file {path} is not kept", &[("path", path)]),
         RowNote::FieldsNotKept { fields } => gettext_f("Not kept: {fields}", &[("fields", &fields.join(", "))]),
     }
 }
@@ -245,7 +274,7 @@ pub(super) fn query_subtitle(row: &QueryRow, status: Option<QueryStatus>) -> Str
         }
         Some(QueryAvailability::ConnectionSkipped) => gettext("Not imported: its connection is not imported"),
         Some(QueryAvailability::TooLarge) => gettext("Not imported: larger than a saved query can be"),
-        Some(QueryAvailability::NameTooLong) => gettext("Not imported: its name is longer than a saved query's can be"),
+        Some(QueryAvailability::NameTooLong) => gettext("Not imported: its name is longer than a saved query’s can be"),
         Some(QueryAvailability::AddedByAnotherRow) => {
             gettext("Another query of this name is imported for its connection")
         }

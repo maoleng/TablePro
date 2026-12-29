@@ -1,7 +1,6 @@
 import Foundation
 @testable import TableProMobile
 import TableProModels
-import TableProOracleCore
 import TableProSSHTransport
 import Testing
 
@@ -74,20 +73,35 @@ struct ConnectionFormEditsTests {
         #expect(saved.host == "replica.example.com")
     }
 
-    @Test("A tag pick replaces only the first of the tags the record holds now")
-    func tagPickReplacesTheCurrentFirstTag() {
+    @Test("Tags added and removed here land on the tags the record holds now")
+    func tagEditsMergeWithTheCurrentTags() {
         let snapshot = storedConnection()
         let viewModel = ConnectionFormViewModel(editing: snapshot)
-        let macFirst = UUID()
-        let macSecond = UUID()
+        let opened = snapshot.tagIds[0]
+        let addedOnMac = UUID()
         let picked = UUID()
         var current = snapshot
-        current.tagIds = [macFirst, macSecond]
+        current.tagIds = [opened, addedOnMac]
 
-        viewModel.tagId = picked
+        viewModel.tagIds = [picked]
         let saved = viewModel.applyingEdits(to: current)
 
-        #expect(saved.tagIds == [picked, macSecond])
+        #expect(saved.tagIds == [addedOnMac, picked])
+    }
+
+    @Test("The environment picked here is stored where the Mac reads it, and None removes it")
+    func environmentIsStoredInTheMacField() {
+        let snapshot = storedConnection()
+        let viewModel = ConnectionFormViewModel(editing: snapshot)
+
+        viewModel.environment = .production
+        let production = viewModel.applyingEdits(to: snapshot)
+        #expect(production.additionalFields[ConnectionEnvironment.fieldKey] == "production")
+
+        let reopened = ConnectionFormViewModel(editing: production)
+        #expect(reopened.environment == .production)
+        reopened.environment = .none
+        #expect(reopened.applyingEdits(to: production).additionalFields[ConnectionEnvironment.fieldKey] == nil)
     }
 
     @Test("Editing a connection that uses a Mac socket keeps the socket path")
@@ -126,6 +140,23 @@ struct ConnectionFormEditsTests {
         #expect(saved.sshConfiguration?.jumpHosts == ssh.jumpHosts)
         #expect(saved.sshConfiguration?.totpMode == "autoGenerate")
         #expect(saved.sshConfiguration?.macAgentSocketPath == "/tmp/agent.sock")
+    }
+
+    @Test("A key path picked again in another Unicode form is saved, as it can name another file")
+    func respelledKeyPathIsSaved() {
+        var ssh = SSHConfiguration(host: "bastion.example.com", port: 22, username: "deploy")
+        ssh.authMethod = .privateKey
+        ssh.privateKeyPath = "/keys/caf\u{E9}"
+        var snapshot = storedConnection()
+        snapshot.sshEnabled = true
+        snapshot.sshConfiguration = ssh
+        let viewModel = ConnectionFormViewModel(editing: snapshot)
+
+        viewModel.sshKeyPath = "/keys/cafe\u{301}"
+        #expect(viewModel.hasChanges, "so leaving the form asks before discarding it")
+        let saved = viewModel.applyingEdits(to: snapshot)
+
+        #expect(saved.sshConfiguration?.privateKeyPath.map { Array($0.utf8) } == Array("/keys/cafe\u{301}".utf8))
     }
 
     @Test("A tunnel the Mac left without a port keeps it unset when another field is edited")

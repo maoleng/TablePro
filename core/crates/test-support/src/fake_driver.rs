@@ -64,19 +64,32 @@ impl FakeDriver {
 
     /// Files named as SQLite's are, with an empty file read as an empty
     /// database, as SQLite reads one.
+    const FILE_FORMAT: FileFormat = FileFormat {
+        signature: FileSignature {
+            offset: 0,
+            bytes: b"Fake format 1\0",
+        },
+        suffixes: &["sqlite3", "db"],
+        mime_types: &["application/vnd.sqlite3"],
+        empty_file_is_database: true,
+        opens_encrypted_files: false,
+        backs_up_to_file: false,
+    };
+
     pub const FILE_CAPABILITIES: DriverCapabilities = DriverCapabilities {
-        endpoint: EndpointKind::File(FileFormat {
-            signature: FileSignature {
-                offset: 0,
-                bytes: b"Fake format 1\0",
-            },
-            suffixes: &["sqlite3", "db"],
-            mime_types: &["application/vnd.sqlite3"],
-            empty_file_is_database: true,
-        }),
+        endpoint: EndpointKind::File(Self::FILE_FORMAT),
         auth_modes: &[],
         tls: None,
         ..Self::NETWORK_CAPABILITIES
+    };
+
+    /// `FILE_CAPABILITIES` on an engine whose files may be encrypted.
+    pub const ENCRYPTED_FILE_CAPABILITIES: DriverCapabilities = DriverCapabilities {
+        endpoint: EndpointKind::File(FileFormat {
+            opens_encrypted_files: true,
+            ..Self::FILE_FORMAT
+        }),
+        ..Self::FILE_CAPABILITIES
     };
 
     /// A second file engine, whose files carry `SIGNED_FILE_SIGNATURE`
@@ -87,6 +100,8 @@ impl FakeDriver {
             suffixes: &["duckdb"],
             mime_types: &[],
             empty_file_is_database: false,
+            opens_encrypted_files: false,
+            backs_up_to_file: false,
         }),
         ..Self::FILE_CAPABILITIES
     };
@@ -183,7 +198,6 @@ impl DatabaseDriver for FakeDriver {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::time::Duration;
 
     use tablepro_core::{
@@ -195,7 +209,7 @@ mod tests {
 
     fn options() -> ConnectOptions {
         ConnectOptions {
-            target: ConnectTarget::File(FileEndpoint::open_existing(PathBuf::from("/fake.db")).unwrap()),
+            target: ConnectTarget::File(FileEndpoint::open_existing(crate::fake_db_path()).unwrap()),
             workspace_settings: WorkspaceSettings::workspace(false),
             liveness: LivenessPolicy::DESKTOP,
             environment: ConnectEnvironment::new("test"),

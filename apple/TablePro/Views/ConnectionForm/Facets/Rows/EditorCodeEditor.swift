@@ -21,7 +21,9 @@ struct EditorCodeEditor: View {
     private let language: EditorCodeLanguage
     private let row: EditorRow
     @ObservedObject private var store: ConnectionEditorStore
+    @ObservedObject private var themeEngine = ThemeEngine.shared
     private let minHeight: CGFloat
+    private let titleOverride: String?
 
     private static let maxHeight: CGFloat = 320
     private static let wellShape = RoundedRectangle(cornerRadius: 6)
@@ -31,13 +33,15 @@ struct EditorCodeEditor: View {
         language: EditorCodeLanguage,
         row: EditorRow,
         store: ConnectionEditorStore,
-        minHeight: CGFloat = 96
+        minHeight: CGFloat = 96,
+        title: String? = nil
     ) {
         _text = text
         self.language = language
         self.row = row
         self.store = store
         self.minHeight = minHeight
+        titleOverride = title
     }
 
     var body: some View {
@@ -60,7 +64,8 @@ struct EditorCodeEditor: View {
             borderType: .noBorder,
             movesFocusOnTab: true,
             style: language == .plain ? .plain : .code,
-            drawsBackground: false
+            drawsBackground: false,
+            accessibilityLabel: title
         )
         .accessibilityIdentifier(row.accessibilityIdentifier)
         if language == .plain {
@@ -70,11 +75,17 @@ struct EditorCodeEditor: View {
         }
     }
 
+    // The section header names the editor on screen, so it names it for VoiceOver too. A caller that draws the editor
+    // under a header of its own passes that header.
+    private var title: String? {
+        titleOverride ?? store.layout.facets.lazy.compactMap { $0.section(containing: row)?.title }.first
+    }
+
     private var font: NSFont {
         let size = NSFont.systemFontSize
         return language == .plain
             ? .systemFont(ofSize: size)
-            : .monospacedSystemFont(ofSize: size, weight: .regular)
+            : themeEngine.editorFonts.font(ofSize: size)
     }
 
     // Hard line breaks only: a wrapped long line scrolls inside the editor rather than growing it.

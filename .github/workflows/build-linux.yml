@@ -37,6 +37,8 @@ env:
   CARGO_SHEAR_VERSION: 1.13.4
   LYCHEE_VERSION: 0.24.2
   LYCHEE_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
+  # The fixtures' Docker Hub images, as the job images below (.claude/rules/ci.md, Writing a workflow).
+  TABLEPRO_TEST_DOCKER_HUB_MIRROR: mirror.gcr.io
 
 jobs:
   docs:
@@ -70,7 +72,7 @@ jobs:
     # ubuntu:26.04 gives GLib 2.88 plus the meson, appstream and
     # desktop-file-utils packages the data suite validates with.
     container:
-      image: ubuntu:26.04
+      image: mirror.gcr.io/library/ubuntu:26.04
       env:
         DEBIAN_FRONTEND: noninteractive
     defaults:
@@ -96,8 +98,9 @@ jobs:
         # install, then the meson toolchain, the -dev packages the
         # workspace links, the runtime pieces the test suites need (xvfb,
         # dbus, gnome-keyring for the Secret Service step, openssh-client
-        # for the SSH transport, glycin-loaders for a value's picture),
-        # and xz for the source tarball.
+        # for the SSH transport, glycin-loaders for a value's picture,
+        # flatpak for the session helper the terminal's host spawn is
+        # tested against), and xz for the source tarball.
         run: |
           apt-get install -y --no-install-recommends \
             build-essential \
@@ -113,7 +116,6 @@ jobs:
             libgtk-4-dev \
             libadwaita-1-dev \
             libgtksourceview-5-dev \
-            libsqlite3-dev \
             libkrb5-dev \
             liblcms2-dev \
             libseccomp-dev \
@@ -127,8 +129,9 @@ jobs:
             xvfb \
             xauth \
             dbus-daemon \
+            flatpak \
             xz-utils
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
           components: rustfmt, clippy
@@ -144,6 +147,10 @@ jobs:
       # rust-cache restores DuckDB's unpacked sources as empty folders, which its build script cannot unpack over.
       - name: Drop the emptied DuckDB sources
         run: rm -rf _build/cargo-target/duckdb-sources
+      # The workspace's clippy runs build ghostty-vt-sys, and each links this one build of the library.
+      - uses: ./.github/actions/setup-ghostty-vt
+        with:
+          target: x86_64-unknown-linux-gnu
       - name: Generate the en_US.UTF-8 locale
         # glibc loads no catalogue under C or C.UTF-8, so the i18n
         # catalogue test needs a real locale on the machine.
@@ -224,6 +231,21 @@ jobs:
         run: meson devenv -C _build cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
       - name: Build
         run: meson compile -C _build
+      - name: Report cold start and memory
+        if: ${{ !inputs.docs-only && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        continue-on-error: true
+        run: |
+          xvfb-run -a dbus-run-session -- meson devenv -C _build \
+            bash "$GITHUB_WORKSPACE/linux/build-aux/tests/startup-report.sh" \
+            "$RUNNER_TEMP/startup-report" "$GITHUB_WORKSPACE/linux/_build/crates/app/tablepro"
+      - name: Keep the startup report
+        if: always() && !inputs.docs-only && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: startup-report-linux
+          path: ${{ runner.temp }}/startup-report
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Tests
         # The package builds run the tests under a soft limit of 1024 open files, and the gtk suite is one process.
         run: |
@@ -256,7 +278,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
-      image: ubuntu:26.04
+      image: mirror.gcr.io/library/ubuntu:26.04
       env:
         DEBIAN_FRONTEND: noninteractive
     defaults:
@@ -269,14 +291,19 @@ jobs:
       - name: Install the package's build dependencies
         # The toolchain comes from ppa:rust-toolchain/staging, as on
         # Launchpad. The test-only ones are left out: no test runs here.
+        # So is Zig, which setup-ghostty-vt brings.
         # Cargo needs the CA certificates to fetch the crates.
         id: toolchain
         run: |
           version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' ../Cargo.toml)"
           sh build-aux/packaging/add-rust-toolchain-ppa.sh "$version"
           apt-get install -y --no-install-recommends ca-certificates
-          apt-get build-dep -y --no-install-recommends -P nocheck ./build-aux
+          apt-get build-dep -y --no-install-recommends -P nocheck,pkg.tablepro.noterminal ./build-aux
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-ghostty-vt
+        with:
+          target: x86_64-unknown-linux-gnu
+          cargo: cargo-${{ steps.toolchain.outputs.version }}
       - name: Check with and without default features
         env:
           RUST_VERSION: ${{ steps.toolchain.outputs.version }}
@@ -294,7 +321,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container:
-      image: ubuntu:26.04
+      image: mirror.gcr.io/library/ubuntu:26.04
       env:
         DEBIAN_FRONTEND: noninteractive
     # The runner passes a step's working directory to docker exec unquoted,
@@ -307,15 +334,20 @@ jobs:
             ca-certificates git curl build-essential pkgconf meson ninja-build gettext \
             desktop-file-utils appstream libglib2.0-bin libxml2-utils \
             libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev \
-            libsqlite3-dev libkrb5-dev liblcms2-dev libseccomp-dev clang libclang-dev
+            libkrb5-dev liblcms2-dev libseccomp-dev clang libclang-dev xz-utils
           git config --global --add safe.directory "$GITHUB_WORKSPACE/source tree"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: source tree
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
+      # build.rs builds libghostty-vt from the spaced checkout too, with the Zig fetch.sh unpacks there.
+      - name: Fetch the terminal's sources and Zig
+        run: |
+          cd "source tree"
+          scripts/ghostty-vt/fetch.sh > /dev/null
       - name: Build and install both executables and the completions
         run: |
           cd "source tree/linux"
@@ -340,10 +372,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@${{ env.CARGO_DENY_VERSION }},cargo-shear@${{ env.CARGO_SHEAR_VERSION }},cargo-about@${{ env.CARGO_ABOUT_VERSION }}
       - name: Bans, licenses and sources
@@ -384,7 +416,7 @@ jobs:
     # 0.26 read Rust but skip those calls, and an older one falls back to
     # its C lexer.
     container:
-      image: ubuntu:26.10
+      image: mirror.gcr.io/library/ubuntu:26.10
       env:
         DEBIAN_FRONTEND: noninteractive
     defaults:
@@ -409,7 +441,7 @@ jobs:
             build-essential pkgconf meson ninja-build gettext \
             desktop-file-utils appstream libglib2.0-bin libglib2.0-dev libxml2-utils \
             libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev \
-            libsqlite3-dev libkrb5-dev liblcms2-dev libseccomp-dev clang libclang-dev cargo rustc
+            libkrb5-dev liblcms2-dev libseccomp-dev clang libclang-dev cargo rustc
       - name: POTFILES.in is current
         run: |
           git ls-files 'crates/app/src/*.rs' 'data/resources/*.ui' 'data/*.desktop.in.in' \
@@ -489,7 +521,8 @@ jobs:
           flatpak-builder-lint --exceptions --user-exceptions linux/build-aux/flatpak/lint-exceptions.json \
             manifest linux/build-aux/flatpak/app.tablepro.TablePro.Devel.json
 
-  # Each fixture starts its engine's default release (docs/testing.md, Server releases).
+  # Each fixture starts its engine's default release (core/docs/testing.md, Server releases).
+  # No Cargo cache here or in the session job (.claude/rules/ci.md, Writing a workflow).
   integration:
     name: Docker tests (${{ matrix.package }})
     if: ${{ !inputs.docs-only }}
@@ -505,9 +538,11 @@ jobs:
           - tablepro-driver-mysql
           - tablepro-driver-cassandra
           - tablepro-driver-mssql
+          - tablepro-driver-oracle
           - tablepro-driver-postgres
           - tablepro-driver-clickhouse
           - tablepro-test-fixtures
+          - tablepro-driver-libsql
           - tablepro-driver-mongodb
           - tablepro-ssh
           - tablepro-driver-redis
@@ -530,24 +565,17 @@ jobs:
         env:
           EXTRA_PACKAGES: ${{ matrix.apt }}
         run: |
+          # The runner's packages.microsoft.com source fails the update with a 403 at times, and nothing here comes from it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
           sudo apt-get update
           # shellcheck disable=SC2086 # the matrix names zero or more packages
           sudo apt-get install -y build-essential pkg-config $EXTRA_PACKAGES
       - &docker-toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
-      # Saved from main only: a pull request's cache serves that pull request alone and pushes main's out.
-      # Without the job's id, the nightly's other server releases reuse each package's cache rather than keep a copy.
-      - &docker-cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: .
-          key: ${{ matrix.package }}
-          add-job-id-key: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - &docker-nextest
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@${{ env.CARGO_NEXTEST_VERSION }}
       - &docker-available
@@ -565,7 +593,7 @@ jobs:
           name: junit-${{ matrix.package }}
           path: target/nextest/ci/junit.xml
 
-  # Nightly: each driver's whole suite again on every other release it supports (docs/testing.md, Server releases).
+  # Nightly: each driver's whole suite again on every other release it supports (core/docs/testing.md, Server releases).
   integration-releases:
     name: Docker tests (${{ matrix.package }}, ${{ matrix.release }})
     if: ${{ inputs.extended }}
@@ -582,8 +610,9 @@ jobs:
             apt: openssh-client
             features: tablepro-ssh/in-process
           - package: tablepro-driver-postgres
-            release: postgres-14
+            release: postgres-14-cockroach-25.4
             postgres: "14"
+            cockroach: "25.4"
           - package: tablepro-driver-postgres
             release: postgres-15
             postgres: "15"
@@ -607,6 +636,15 @@ jobs:
           - package: tablepro-driver-mssql
             release: mssql-2025
             mssql: "2025"
+          - package: tablepro-driver-oracle
+            release: oracle-11
+            oracle: "11"
+          - package: tablepro-driver-oracle
+            release: oracle-18
+            oracle: "18"
+          - package: tablepro-driver-oracle
+            release: oracle-21
+            oracle: "21"
           - package: tablepro-driver-clickhouse
             release: clickhouse-26.3
             clickhouse: "26.3"
@@ -627,16 +665,17 @@ jobs:
       - *docker-checkout
       - *docker-system
       - *docker-toolchain
-      - *docker-cache
       - *docker-nextest
       - *docker-available
       - name: Docker tests
         env:
           PACKAGE: ${{ matrix.package }}
           TABLEPRO_TEST_POSTGRES: ${{ matrix.postgres }}
+          TABLEPRO_TEST_COCKROACH: ${{ matrix.cockroach }}
           TABLEPRO_TEST_MYSQL: ${{ matrix.mysql }}
           TABLEPRO_TEST_MARIADB: ${{ matrix.mariadb }}
           TABLEPRO_TEST_MSSQL: ${{ matrix.mssql }}
+          TABLEPRO_TEST_ORACLE: ${{ matrix.oracle }}
           TABLEPRO_TEST_CLICKHOUSE: ${{ matrix.clickhouse }}
           TABLEPRO_TEST_CASSANDRA: ${{ matrix.cassandra }}
           TABLEPRO_TEST_SCYLLA: ${{ matrix.scylla }}
@@ -663,7 +702,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
-      image: ubuntu:26.04
+      image: mirror.gcr.io/library/ubuntu:26.04
       env:
         DEBIAN_FRONTEND: noninteractive
       options: -v /var/run/docker.sock:/var/run/docker.sock
@@ -681,27 +720,20 @@ jobs:
         with:
           persist-credentials: false
       - name: Install system dependencies
-        # The glib, sqlite and clang development packages the fast job
-        # builds storage with, plus openssh-client for the tunnel tests.
+        # glib, which the fast job links, and openssh-client for the tunnel tests.
         run: |
           apt-get install -y --no-install-recommends \
             build-essential \
             curl \
             pkgconf \
             libglib2.0-dev \
-            libsqlite3-dev \
             clang \
             libclang-dev \
             openssh-client
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: .
-          key: tablepro-session
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@${{ env.CARGO_NEXTEST_VERSION }}
       - name: Verify docker is available
@@ -727,7 +759,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
-      image: ubuntu:26.04
+      image: mirror.gcr.io/library/ubuntu:26.04
       env:
         DEBIAN_FRONTEND: noninteractive
       options: -v /var/run/docker.sock:/var/run/docker.sock
@@ -756,7 +788,6 @@ jobs:
             libgtk-4-dev \
             libadwaita-1-dev \
             libgtksourceview-5-dev \
-            libsqlite3-dev \
             libkrb5-dev \
             liblcms2-dev \
             libseccomp-dev \
@@ -765,7 +796,7 @@ jobs:
             xvfb \
             xauth \
             dbus-daemon
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -776,7 +807,11 @@ jobs:
       # As in the fast job: the cache restores DuckDB's sources without files.
       - name: Drop the emptied DuckDB sources
         run: rm -rf ../target/duckdb-sources
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      # The app links libghostty-vt by default, through its terminal feature.
+      - uses: ./.github/actions/setup-ghostty-vt
+        with:
+          target: x86_64-unknown-linux-gnu
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@${{ env.CARGO_NEXTEST_VERSION }}
       - name: Verify docker is available

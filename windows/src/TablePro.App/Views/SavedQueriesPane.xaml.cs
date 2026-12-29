@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using TablePro.App.Model;
 using TablePro.App.Services;
+using TablePro.Graphics;
 using TablePro.Interop;
 using Windows.System;
 
@@ -15,26 +16,30 @@ namespace TablePro.App.Views;
 public sealed partial class SavedQueriesPane : UserControl
 {
     private readonly SavedQueries? _store;
+    private readonly Workbench? _workbench;
     private readonly Guid _connectionId;
     private readonly Func<string> _connectionName;
 
     // Folders the user opened, kept across the rebuild each change makes.
-    private readonly HashSet<long> _expanded = [];
+    private readonly HashSet<Guid> _expanded = [];
     private SavedQueryList _list = new([], []);
-    private long? _reveal;
+    private Guid? _reveal;
     private int _reading;
     private int _rebuild;
 
     // Clearing the rows reports them collapsed, which is not the user's doing.
     private bool _rebuilding;
 
-    // Null store: the history's database could not open, so nothing is kept or shown.
-    internal SavedQueriesPane(SavedQueries? store, Guid connectionId, Func<string> connectionName)
+    // Null store: the saved queries' database could not open, so nothing is kept or shown. Null workbench: no Team
+    // Library section.
+    internal SavedQueriesPane(SavedQueries? store, Guid connectionId, Func<string> connectionName, Workbench? workbench)
     {
         InitializeComponent();
         _store = store;
+        _workbench = workbench;
         _connectionId = connectionId;
         _connectionName = connectionName;
+        FollowTeamLibrary();
         if (store is null)
         {
             NewFolderButton.IsEnabled = false;
@@ -140,7 +145,7 @@ public sealed partial class SavedQueriesPane : UserControl
     // The tree sets each new row's state in a later pass, which can fold a row opened here (seen on Arm64).
     private void Settle(int rebuild, int passes)
     {
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        DispatcherQueue.TryEnqueueUi(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             if (rebuild != _rebuild)
             {
@@ -278,7 +283,7 @@ public sealed partial class SavedQueriesPane : UserControl
         }
 
         args.Handled = true;
-        var menu = item.Node.Query is { } query ? QueryMenu(query) : FolderMenu(item.Node.Folder!);
+        var menu = item.Node.Query is { } query ? QueryMenu(query, (FrameworkElement)sender) : FolderMenu(item.Node.Folder!);
         if (args.TryGetPosition(sender, out var point))
         {
             menu.ShowAt(sender, new FlyoutShowOptions { Position = point });
@@ -289,14 +294,14 @@ public sealed partial class SavedQueriesPane : UserControl
         }
     }
 
-    private MenuFlyout QueryMenu(SavedQuery query)
+    private MenuFlyout QueryMenu(SavedQuery query, FrameworkElement row)
     {
         var insert = MenuItem("SavedQueryMenuInsert", Symbol.Paste);
         insert.Click += (_, _) => InsertRequested?.Invoke(this, query.Sql);
         var open = MenuItem("SavedQueryMenuOpen", Symbol.Add);
         open.Click += (_, _) => OpenRequested?.Invoke(this, query.Sql);
         var copy = MenuItem("SavedQueryMenuCopy", Symbol.Copy);
-        copy.Click += (_, _) => WorkspaceView.CopyText(query.Sql);
+        copy.Click += (_, _) => AppClipboard.Copy(query.Sql, row);
         var edit = MenuItem("MenuEdit", Symbol.Edit);
         edit.Click += async (_, _) => await EditAsync(query).ConfigureAwait(true);
         var delete = MenuItem("MenuDelete", Symbol.Delete);
@@ -382,7 +387,7 @@ public sealed partial class SavedQueriesPane : UserControl
         }
     }
 
-    private async Task MoveAsync(SavedQuery query, long? folderId)
+    private async Task MoveAsync(SavedQuery query, Guid? folderId)
     {
         _reveal = folderId;
         await ChangeAsync(store => store.MoveAsync(query.Id, folderId)).ConfigureAwait(true);
@@ -400,7 +405,7 @@ public sealed partial class SavedQueriesPane : UserControl
     }
 
     // Null parent: a folder at the top level.
-    private async Task NewFolderAsync(long? parentId)
+    private async Task NewFolderAsync(Guid? parentId)
     {
         if (_store is not { } store)
         {

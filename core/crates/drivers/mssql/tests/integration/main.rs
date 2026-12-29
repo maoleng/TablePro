@@ -8,6 +8,7 @@
     reason = "the setup helpers fail a test the way the test functions themselves do"
 )]
 
+mod activity;
 mod cancellation;
 mod catalog_operations;
 mod conformance_engine;
@@ -18,9 +19,12 @@ mod dump;
 mod filter;
 mod identity_insert;
 mod metadata;
+mod query_plan;
 mod read_only;
 mod round_trip;
+mod schema_sync;
 mod sessions;
+mod single_row_write;
 mod strict;
 mod support;
 mod tls;

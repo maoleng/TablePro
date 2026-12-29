@@ -43,14 +43,14 @@ struct DatabaseDropRequest: Identifiable, Equatable {
         guard targets.count != 1 else {
             return String(
                 format: String(localized: "Drop %1$@ “%2$@”?"),
-                entityName.lowercased(),
+                entityName,
                 targets[0].name
             )
         }
         return String(
             format: String(localized: "Drop %1$lld %2$@?"),
             targets.count,
-            entityNamePlural.lowercased()
+            entityNamePlural
         )
     }
 
@@ -77,6 +77,7 @@ struct DatabaseDropRequest: Identifiable, Equatable {
         if dropsDependentObjects {
             lines.append(String(localized: "Objects that depend on them will be dropped too."))
         }
+        lines.append(String(localized: "Nothing is dropped until you save your changes."))
         return lines.joined(separator: "\n\n")
     }
 

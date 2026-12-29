@@ -1,4 +1,5 @@
 import SwiftUI
+import TableProFFI
 
 // Settings > Account (clients.md): identity, Plan, then the Features, Devices, Teams and Offline File pages.
 internal struct AccountSettingsView: View {
@@ -8,7 +9,15 @@ internal struct AccountSettingsView: View {
     var body: some View {
         let content = model.content
         Form {
-            AccountIdentitySection(model: model, identity: content.identity, canRefresh: content.canRefresh)
+            AccountIdentitySection(
+                model: model,
+                identity: content.identity,
+                signedInWithLicenseKey: content.signedInWithLicenseKey,
+                canRefresh: content.canRefresh,
+                removedFromAccount: content.removedFromAccount
+            )
+
+            AccountServerSection(model: model, content: content)
 
             if content.showsPlan {
                 AccountPlanSection(model: model, content: content, showDevices: showDevices)
@@ -33,7 +42,16 @@ internal struct AccountSettingsView: View {
                     )
                 }
 
-                SettingsDrillRow(route: SettingsRoute.page(.accountOffline), title: SettingsPage.accountOffline.title)
+                if content.showsEncryption {
+                    SettingsDrillRow(
+                        route: SettingsRoute.page(.accountEncryption),
+                        title: SettingsPage.accountEncryption.title
+                    )
+                }
+
+                if content.sellsPlans {
+                    SettingsDrillRow(route: SettingsRoute.page(.accountOffline), title: SettingsPage.accountOffline.title)
+                }
             }
         }
         .formStyle(.grouped)
@@ -45,7 +63,9 @@ internal struct AccountSettingsView: View {
 private struct AccountIdentitySection: View {
     @ObservedObject var model: AccountSettingsModel
     let identity: AccountSettingsContent.Identity
+    let signedInWithLicenseKey: Bool
     let canRefresh: Bool
+    let removedFromAccount: Bool
 
     var body: some View {
         Section {
@@ -54,8 +74,6 @@ private struct AccountIdentitySection: View {
                 signedIn(name: name, email: email)
             case .account(let name, let email, false):
                 offlineFile(name: name, email: email)
-            case .licenseKey(let isValid):
-                licenseKey(isValid: isValid)
             case .signedOut:
                 signedOut
             }
@@ -68,7 +86,8 @@ private struct AccountIdentitySection: View {
             systemImage: "person.crop.circle.fill",
             tint: .secondary,
             title: name ?? email ?? String(localized: "Signed in"),
-            subtitles: name == nil ? [] : [email].compactMap { $0 },
+            subtitles: (name == nil ? [] : [email].compactMap { $0 })
+                + (signedInWithLicenseKey ? [String(localized: "Signed in with a license key")] : []),
             fullText: email
         ) {
             if model.activity == .signingOut {
@@ -78,21 +97,63 @@ private struct AccountIdentitySection: View {
             }
 
             Button(String(localized: "Sign Out…")) {
-                model.requestSignOut()
+                Task { await model.signOut() }
             }
             .disabled(model.isBusy)
             .fixedSize()
             .accessibilityIdentifier("account-sign-out")
         }
 
+        if signedInWithLicenseKey {
+            accountSignIn
+        }
+
         LabeledContent {
             Button(String(localized: "Manage Account…")) {
-                model.openPortal(model.services.configuration.accountURL)
+                model.openPortal(model.services.portal.accountURL)
             }
             .fixedSize()
             .accessibilityIdentifier("account-manage")
         } label: {
-            Text("Profile, sign-in methods and billing")
+            if model.services.server.isProduction {
+                Text("Profile, sign-in methods and billing")
+            } else {
+                Text("Profile and teams")
+            }
+        }
+    }
+
+    // The account's own sign-in replaces the license key's, for the same account, keeping this Mac's data and device.
+    @ViewBuilder
+    private var accountSignIn: some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                if model.activity == .signingIn {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel(Text("Signing in"))
+                }
+
+                Button(LicenseNoticeAction.renewSignIn.title) {
+                    Task {
+                        await model.renewSignIn(using: WebAuthenticationSessionAuthenticator { NSApp.keyWindow ?? NSApp.mainWindow })
+                    }
+                }
+                .disabled(model.isBusy)
+                .fixedSize()
+                .accessibilityIdentifier("account-renew-sign-in")
+            }
+        } label: {
+            Text("Sign in to your TablePro account")
+            Text("TablePro Sync, end-to-end encryption and team management need it. This Mac keeps its data and stays one of your devices.")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("account-license-key-sign-in")
+
+        signInFailure
+
+        if model.services.server.isProduction {
+            SettingsHelpRow(SignInCopy.codeHint)
         }
     }
 
@@ -112,37 +173,59 @@ private struct AccountIdentitySection: View {
         signInFailure
     }
 
-    // The key exchange signs this Mac in, so a sign-in here would leave the key unexchanged.
-    private func licenseKey(isValid: Bool) -> some View {
-        AccountIdentityRow(
-            systemImage: isValid ? "checkmark.seal.fill" : "seal",
-            tint: isValid ? .green : .secondary,
-            title: String(localized: "License key"),
-            subtitles: [
-                isValid
-                    ? String(localized: "TablePro signs you in with your license key the next time it reaches the server.")
-                    : String(localized: "Connect to the internet to verify your license."),
-            ],
-            wrapsSubtitles: true
-        ) {
-            if canRefresh {
-                AccountRefreshControl(model: model)
-            }
-        }
-    }
-
     @ViewBuilder
     private var signedOut: some View {
+        let server = model.services.server
         LabeledContent {
             signInControl
         } label: {
-            Text("Sign in to TablePro")
-            Text("Your account unlocks the features your plan includes on this Mac. Everything else works without an account.")
+            if server.isProduction {
+                Text("Sign in to TablePro")
+                Text("Your account unlocks the features your plan includes on this Mac. Everything else works without an account.")
+            } else {
+                Text(String(format: String(localized: "Sign in to %@"), server.host))
+                Text("Your organization's TablePro server.")
+            }
         }
 
         signInFailure
 
-        SettingsHelpRow(SignInCopy.codeHint)
+        if removedFromAccount {
+            AccountFailureLine(
+                message: String(localized: "This Mac was removed from your account. Sign in again to use it here."),
+                identifier: "account-removed"
+            )
+        }
+
+        if server.isProduction, server.othersAllowed {
+            LabeledContent {
+                Button(String(localized: "Use a Company Server…")) {
+                    model.presentSignIn(entersCompanyServer: true)
+                }
+                .disabled(model.isBusy)
+                .fixedSize()
+                .accessibilityIdentifier("account-use-company-server")
+            } label: {
+                Text("Company server")
+                Text("Sign in to your organization's own TablePro server.")
+            }
+        } else if server.othersAllowed {
+            LabeledContent {
+                Button(String(localized: "Use TablePro's Server")) {
+                    Task { await model.useTableProServer() }
+                }
+                .disabled(model.isBusy)
+                .fixedSize()
+                .accessibilityIdentifier("account-use-tablepro-server")
+            } label: {
+                Text("TablePro server")
+                Text("Sign in to tablepro.app instead of your organization's server.")
+            }
+        }
+
+        if server.isProduction {
+            SettingsHelpRow(SignInCopy.codeHint)
+        }
     }
 
     private var signInControl: some View {
@@ -155,7 +238,7 @@ private struct AccountIdentitySection: View {
 
             Button(String(localized: "Sign In")) {
                 Task {
-                    await model.signIn(using: WebAuthenticationSessionAuthenticator())
+                    await model.signIn(using: WebAuthenticationSessionAuthenticator { NSApp.keyWindow ?? NSApp.mainWindow })
                 }
             }
             .disabled(model.isBusy)
@@ -236,21 +319,19 @@ private struct AccountPlanSection: View {
                 AccountPlanRow(plan: plan, model: model)
             }
 
-            if content.isFree {
+            if let purchase = content.freePlanPurchase {
                 LabeledContent {
-                    Button(String(localized: "Upgrade…")) {
-                        Telemetry.shared.upgradeClicked(from: .licenseSettings)
-                        model.openPortal(model.services.configuration.portalBilling)
-                    }
-                    .fixedSize()
-                    .accessibilityIdentifier("account-upgrade")
+                    Button(purchase.title) { model.buy(purchase) }
+                        .fixedSize()
+                        .accessibilityIdentifier("account-buy-license")
                 } label: {
                     Text("You're on Free")
                     Text("A paid plan adds the features listed under Features.")
                 }
             }
 
-            if content.notices.isEmpty, content.plans.isEmpty, !content.isFree {
+            // A company server's license is in the Server section, and its entitlement may name no plan of its own.
+            if content.notices.isEmpty, content.plans.isEmpty, content.freePlanPurchase == nil, content.sellsPlans {
                 AccountLoadingRow(label: String(localized: "Checking your plan"))
             }
 
@@ -412,8 +493,10 @@ private struct AccountVerificationRow: View {
 
     private var title: String {
         switch state {
-        case .verified(let at, _):
+        case .verified(let at?, _):
             String(format: String(localized: "Verified %@"), at.formatted(.relative(presentation: .named)))
+        case .verified(nil, _):
+            String(localized: "Verified")
         case .offlineFile, .offlineFileExpired:
             String(localized: "Offline file")
         case .expired:
@@ -458,6 +541,12 @@ private struct AccountRefreshControl: View {
 
 internal struct AccountDevicesPage: View {
     @ObservedObject var model: AccountSettingsModel
+    @ObservedObject var keys: AccountKeysModel
+
+    init(model: AccountSettingsModel) {
+        _model = ObservedObject(wrappedValue: model)
+        _keys = ObservedObject(wrappedValue: model.deviceKeys)
+    }
 
     var body: some View {
         let devices = model.content.devices
@@ -472,10 +561,10 @@ internal struct AccountDevicesPage: View {
                     ForEach(devices) { device in
                         AccountDeviceRow(
                             device: device,
-                            isRemoving: model.activity == .removing(device.id),
-                            isDisabled: model.isBusy
+                            isRemoving: model.activity == .removing(device.id) || keys.removingRow == device.id,
+                            isDisabled: model.isBusy || keys.removingRow != nil || keys.sheet != nil
                         ) {
-                            model.pendingRemoval = device
+                            Task { await model.requestRemoval(device) }
                         }
                     }
                 } else if model.devices.isLoading {
@@ -488,16 +577,24 @@ internal struct AccountDevicesPage: View {
                     }
                 }
 
-                SettingsHelpRow("A plan works on up to 3 devices at a time. Removing one signs TablePro out there.")
+                if model.services.server.isProduction {
+                    SettingsHelpRow("A plan works on up to 3 devices at a time. Removing one signs TablePro out there.")
+                } else {
+                    SettingsHelpRow("Removing a device signs TablePro out there.")
+                }
             }
         }
         .formStyle(.grouped)
+        // Another device can sign in while the pane stays open, so the list is read again each time it shows.
+        .task { await model.loadDevices() }
+        .modifier(AccountKeysPresentations(model: keys))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(SettingsPage.accountDevices.pageIdentifier)
     }
 }
 
-private struct AccountDeviceRow: View {
+// One device row for Settings > Account > Devices and the device-limit list.
+internal struct AccountDeviceRow: View {
     let device: AccountSettingsContent.DeviceRow
     let isRemoving: Bool
     let isDisabled: Bool
@@ -506,7 +603,7 @@ private struct AccountDeviceRow: View {
     var body: some View {
         SettingsRecordRow(
             title: device.name,
-            subtitle: AccountDeviceText.detail(system: device.system, lastSeenAt: device.lastSeenAt, isThisMac: device.isThisMac)
+            subtitle: AccountDeviceText.detail(system: device.system, lastSeenAt: device.lastSeenAt, isThisDevice: device.isThisDevice)
         ) {
             if let offlineUntil = device.offlineUntil {
                 Text(AccountDeviceText.offlineFile(until: offlineUntil))
@@ -569,22 +666,23 @@ internal struct AccountTeamsPage: View {
 private struct AccountTeamRow: View {
     let team: AccountSettingsContent.TeamRow
     @ObservedObject var model: AccountSettingsModel
+    @ObservedObject private var library = TeamLibrary.shared
 
     private var subtitle: String {
         let seat = team.hasSeat ? String(localized: "Seat assigned") : String(localized: "No seat")
-        guard let role = team.role else { return seat }
-        return String(format: String(localized: "%@ · %@"), role, seat)
+        let pair = String(localized: "%1$@, %2$@")
+        let line = team.role.map { String(format: pair, $0, seat) } ?? seat
+        guard let encryption = library.encryption[team.id].flatMap({ TeamEncryptionText.name(of: $0) }) else { return line }
+        return String(format: pair, line, encryption)
     }
 
+    // The team's keys page holds Manage on the Web too, so the row opens it. A drill row, as the pane's own pages are, so
+    // the link carries the team's name and its drill identifier.
     var body: some View {
-        SettingsRecordRow(title: team.name, subtitle: subtitle) {
-            Button(String(localized: "Manage…")) { model.openPortal(team.manage) }
-                .fixedSize()
-                .accessibilityLabel(Text(String(format: String(localized: "Manage %@"), team.name)))
-        }
-        .modifier(AccountRowMenu(title: String(localized: "Manage…")) {
-            model.openPortal(team.manage)
-        })
+        SettingsDrillRow(route: SettingsRoute.team(id: team.id, name: team.name), name: team.name, detail: subtitle)
+            .modifier(AccountRowMenu(title: String(localized: "Manage…")) {
+                model.openPortal(team.manage)
+            })
     }
 }
 
@@ -628,17 +726,22 @@ internal struct AccountOfflinePage: View {
                 }
             }
 
+            // A key signs in only a Mac that is signed out: over a sign-in it would take what the account's own allows.
             Section {
                 LabeledContent {
                     Button(String(localized: "Use License Key…")) {
                         model.presentLicenseKey()
                     }
-                    .disabled(model.isBusy)
+                    .disabled(model.isBusy || model.access.state.isSignedIn)
                     .fixedSize()
                     .accessibilityIdentifier("account-use-license-key")
                 } label: {
                     Text("License key")
-                    Text("Sign this Mac in with a key from an older version of TablePro.")
+                    if model.access.state.isSignedIn {
+                        Text("Sign out first to sign this Mac in with a key from an older version of TablePro.")
+                    } else {
+                        Text("Sign this Mac in with a key from an older version of TablePro.")
+                    }
                 }
             }
         }
@@ -716,8 +819,9 @@ private struct AccountRowMenu: ViewModifier {
         if isAvailable {
             content
                 .contextMenu {
-                    Button(title, action: action)
-                        .disabled(isDisabled)
+                    if !isDisabled {
+                        Button(title, action: action)
+                    }
                 }
                 .accessibilityAction(named: Text(title)) {
                     if !isDisabled { action() }

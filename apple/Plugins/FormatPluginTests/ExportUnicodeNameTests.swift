@@ -23,6 +23,7 @@ private struct Relation {
     var indexes: [PluginIndexInfo] = []
     var sequences: [PluginSequenceInfo] = []
     var types: [PluginEnumTypeInfo] = []
+    var postData: [String] = []
 }
 
 private func same(_ lhs: String, _ rhs: String) -> Bool {
@@ -69,6 +70,18 @@ private final class ByteExactCatalog: PluginExportDataSource, @unchecked Sendabl
             answer[relation.name, default: []] += values(relation)
         }
         return answer
+    }
+
+    // The columns each streamed table said its file leaves out, so a test sees what the host would not count.
+    var unwrittenColumns: [[String]] {
+        lock.withLock { streamedUnwritten }
+    }
+
+    private var streamedUnwritten: [[String]] = []
+
+    func streamRows(for object: PluginExportTable) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        lock.withLock { streamedUnwritten.append(object.unwrittenColumns) }
+        return streamRows(table: object.name, databaseName: object.databaseName)
     }
 
     func streamRows(table: String, databaseName: String) -> AsyncThrowingStream<PluginStreamElement, Error> {
@@ -119,6 +132,10 @@ private final class ByteExactCatalog: PluginExportDataSource, @unchecked Sendabl
         relation(table, in: databaseName)?.indexes ?? []
     }
 
+    func fetchIndexDDL(table: String, databaseName: String) async throws -> [String] {
+        relation(table, in: databaseName)?.postData ?? []
+    }
+
     func fetchAllIndexes(databaseName: String) async throws -> [String: [PluginIndexInfo]] {
         try group(databaseName, \.indexes)
     }
@@ -147,6 +164,10 @@ private func count(_ line: String, in text: String) -> Int {
     lines(text).filter { $0 == Array(line.utf8) }.count
 }
 
+private func createTypeIfMissing(_ definition: String) -> String {
+    "DO $tablepro$ BEGIN CREATE TYPE \(definition); EXCEPTION WHEN duplicate_object THEN NULL; END $tablepro$;"
+}
+
 private func firstLine(of line: String, in text: String) -> Int? {
     lines(text).firstIndex(of: Array(line.utf8))
 }
@@ -173,6 +194,22 @@ private func dictionary(_ tables: [PluginExportTable], from source: ByteExactCat
         progress: PluginExportProgress(progress: Progress(totalUnitCount: 0))
     )
     return try String(contentsOf: destination, encoding: .utf8)
+}
+
+// The replayed sequence's own direction and bounds place it after the table's own rows, as SQLExportPlugin writes it.
+private func identitySetval(table: String, column: String) -> String {
+    let relation = "'\(table)'::pg_catalog.regclass"
+    let ownRows = "(r.tableoid OPERATOR(pg_catalog.=) \(relation) OR (SELECT k.relkind FROM pg_catalog.pg_class k "
+        + "WHERE k.oid OPERATOR(pg_catalog.=) \(relation)) OPERATOR(pg_catalog.=) 'p')"
+    let inBounds = "r.\"\(column)\" OPERATOR(pg_catalog.>=) s.seqmin AND r.\"\(column)\" OPERATOR(pg_catalog.<=) s.seqmax"
+    func edge(_ aggregate: String) -> String {
+        "(SELECT pg_catalog.\(aggregate)(r.\"\(column)\") FROM \(table) AS r WHERE \(ownRows) AND \(inBounds))"
+    }
+    return "SELECT pg_catalog.setval(s.seqrelid, COALESCE(e.edge, s.seqstart), e.edge IS NOT NULL) "
+        + "FROM pg_catalog.pg_sequence s CROSS JOIN LATERAL (SELECT CASE WHEN s.seqincrement OPERATOR(pg_catalog.>) 0 "
+        + "THEN \(edge("max")) ELSE \(edge("min")) END AS edge) e "
+        + "WHERE s.seqrelid OPERATOR(pg_catalog.=) "
+        + "pg_catalog.pg_get_serial_sequence('\(table)', '\(column)')::pg_catalog.regclass;"
 }
 
 private func column(_ name: String, identity: IdentityKind? = nil) -> PluginColumnInfo {
@@ -208,17 +245,29 @@ struct ExportUnicodeNameTests {
         let parent = try #require(firstLine(of: "-- Table: \(composed)", in: output.text))
         let child = try #require(firstLine(of: "-- Table: \(decomposed)", in: output.text))
         #expect(parent < child)
-        #expect(count("INSERT INTO \"\(composed)\" (\"id\", \"a\") OVERRIDING SYSTEM VALUE VALUES", in: output.text) == 1)
-        #expect(count("INSERT INTO \"\(decomposed)\" (\"id\", \"b\") VALUES", in: output.text) == 1)
         #expect(count(
-            "SELECT pg_catalog.setval(pg_catalog.pg_get_serial_sequence('\"\(composed)\"', 'id'), "
-                + "GREATEST(COALESCE((SELECT MAX(\"id\") FROM \"\(composed)\"), 0), 1), true);",
-            in: output.text) == 1)
+            "INSERT INTO \"uni\".\"\(composed)\" (\"id\", \"a\") OVERRIDING SYSTEM VALUE VALUES", in: output.text) == 1)
+        #expect(count("INSERT INTO \"uni\".\"\(decomposed)\" (\"id\", \"b\") VALUES", in: output.text) == 1)
+        #expect(count(identitySetval(table: "\"uni\".\"\(composed)\"", column: "id"), in: output.text) == 1)
         #expect(lines(output.text).filter { $0.starts(with: Array("SELECT pg_catalog.setval".utf8)) }.count == 1)
         #expect(count(
-            "ALTER TABLE \"\(decomposed)\" ADD CONSTRAINT \"child_fk\" FOREIGN KEY (\"b\") REFERENCES \"\(composed)\" (\"id\");",
+            "ALTER TABLE \"uni\".\"\(decomposed)\" ADD CONSTRAINT \"child_fk\" FOREIGN KEY (\"b\") "
+                + "REFERENCES \"uni\".\"\(composed)\" (\"id\");",
             in: output.text) == 1)
         #expect(lines(output.text).filter { $0.starts(with: Array("ALTER TABLE".utf8)) }.count == 1)
+    }
+
+    @Test("An identity column's sequence is set before the post-data statements, which can force row-level security")
+    func identitySequenceIsSetBeforeRowSecurity() async throws {
+        let force = "ALTER TABLE \"uni\".\"t\" FORCE ROW LEVEL SECURITY"
+        let source = ByteExactCatalog([
+            Relation(schema: "uni", name: "t", columns: [column("id", identity: .always)], postData: [force])
+        ])
+        let output = try await dump([table("t", in: "uni")], from: source)
+
+        let setval = try #require(lines(output.text).firstIndex { $0.starts(with: Array("SELECT pg_catalog.setval".utf8)) })
+        let forced = try #require(lines(output.text).firstIndex { $0.starts(with: Array(force.utf8)) })
+        #expect(setval < forced)
     }
 
     @Test("Two schemas whose names differ only in Unicode form each take their own group read and qualified names")
@@ -232,10 +281,7 @@ struct ExportUnicodeNameTests {
         #expect(source.calls.filter { $0.hasPrefix("all columns") }.count == 2)
         #expect(count("INSERT INTO \"\(composed)\".\"t\" (\"id\") VALUES", in: output.text) == 1)
         #expect(count("INSERT INTO \"\(decomposed)\".\"t\" (\"other\") VALUES", in: output.text) == 1)
-        #expect(count(
-            "SELECT pg_catalog.setval(pg_catalog.pg_get_serial_sequence('\"\(composed)\".\"t\"', 'id'), "
-                + "GREATEST(COALESCE((SELECT MAX(\"id\") FROM \"\(composed)\".\"t\"), 0), 1), true);",
-            in: output.text) == 1)
+        #expect(count(identitySetval(table: "\"\(composed)\".\"t\"", column: "id"), in: output.text) == 1)
         #expect(lines(output.text).filter { $0.starts(with: Array("SELECT pg_catalog.setval".utf8)) }.count == 1)
     }
 
@@ -253,8 +299,8 @@ struct ExportUnicodeNameTests {
 
         #expect(count("CREATE SEQUENCE \"\(composed)\";", in: output.text) == 1)
         #expect(count("CREATE SEQUENCE \"\(decomposed)\";", in: output.text) == 1)
-        #expect(count("CREATE TYPE \"\(composed)\" AS ENUM ('x');", in: output.text) == 1)
-        #expect(count("CREATE TYPE \"\(decomposed)\" AS ENUM ('y');", in: output.text) == 1)
+        #expect(count(createTypeIfMissing("\"\(composed)\" AS ENUM ('x')"), in: output.text) == 1)
+        #expect(count(createTypeIfMissing("\"\(decomposed)\" AS ENUM ('y')"), in: output.text) == 1)
     }
 
     @Test("A column group read that fails reads each table's columns alone instead of dropping them")
@@ -268,8 +314,22 @@ struct ExportUnicodeNameTests {
 
         #expect(output.warnings.isEmpty)
         #expect(source.calls == ["all columns app", "columns orders", "columns lines"])
-        #expect(output.text.contains("INSERT INTO \"orders\" (\"id\") OVERRIDING SYSTEM VALUE VALUES"))
-        #expect(output.text.contains("pg_get_serial_sequence('\"orders\"', 'id')"))
+        #expect(output.text.contains("INSERT INTO \"app\".\"orders\" (\"id\") OVERRIDING SYSTEM VALUE VALUES"))
+        #expect(output.text.contains("pg_get_serial_sequence('\"app\".\"orders\"', 'id')"))
+    }
+
+    @Test("A column group answer with no table in it reads each table alone, so a generated column is left out")
+    func emptyColumnGroupReadsEachTableAlone() async throws {
+        let source = ByteExactCatalog([
+            Relation(schema: "app", name: "orders", columns: [
+                column("id"), PluginColumnInfo(name: "total", dataType: "integer", isGenerated: true),
+            ]),
+        ])
+        source.columnGroupAnswer = [:]
+        let output = try await dump([table("orders", in: "app")], from: source)
+
+        #expect(source.calls == ["all columns app", "columns orders"])
+        #expect(output.text.contains("INSERT INTO \"app\".\"orders\" (\"id\") VALUES"))
     }
 
     @Test("A column group answer holding a name in another Unicode form reads that table alone")
@@ -283,7 +343,7 @@ struct ExportUnicodeNameTests {
 
         #expect(source.calls.contains { same($0, "columns \(decomposed)") })
         #expect(!source.calls.contains("columns plain"))
-        #expect(count("INSERT INTO \"\(decomposed)\" (\"b\") VALUES", in: output.text) == 1)
+        #expect(count("INSERT INTO \"uni\".\"\(decomposed)\" (\"b\") VALUES", in: output.text) == 1)
         #expect(!output.text.contains("OVERRIDING SYSTEM VALUE"))
     }
 
@@ -374,7 +434,9 @@ struct ExportUnicodeNameTests {
         ])
         let output = try await dump([table("t", in: "uni")], from: source)
 
-        #expect(count("INSERT INTO \"t\" (\"id\", \"\(composedAcute)\") VALUES", in: output.text) == 1)
+        #expect(count("INSERT INTO \"uni\".\"t\" (\"id\", \"\(composedAcute)\") VALUES", in: output.text) == 1)
+        // The source counts unreadable text in what it hands over, so it hears which column the INSERTs leave out.
+        #expect(source.unwrittenColumns == [[decomposedAcute]])
     }
 
     @Test("Two keys of one table whose names differ only in Unicode form are each added")
@@ -389,10 +451,12 @@ struct ExportUnicodeNameTests {
         let output = try await dump([table("p", in: "uni"), table("t", in: "uni")], from: source)
 
         #expect(count(
-            "ALTER TABLE \"t\" ADD CONSTRAINT \"fk_\(composedAcute)\" FOREIGN KEY (\"a\") REFERENCES \"p\" (\"id\");",
+            "ALTER TABLE \"uni\".\"t\" ADD CONSTRAINT \"fk_\(composedAcute)\" FOREIGN KEY (\"a\") "
+                + "REFERENCES \"uni\".\"p\" (\"id\");",
             in: output.text) == 1)
         #expect(count(
-            "ALTER TABLE \"t\" ADD CONSTRAINT \"fk_\(decomposedAcute)\" FOREIGN KEY (\"b\") REFERENCES \"p\" (\"id\");",
+            "ALTER TABLE \"uni\".\"t\" ADD CONSTRAINT \"fk_\(decomposedAcute)\" FOREIGN KEY (\"b\") "
+                + "REFERENCES \"uni\".\"p\" (\"id\");",
             in: output.text) == 1)
     }
 

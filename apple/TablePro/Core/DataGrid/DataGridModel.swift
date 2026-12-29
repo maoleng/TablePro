@@ -13,8 +13,14 @@ protocol DataGridMountedView: AnyObject {
     func sortDidChange()
     func summaryRulesDidChange()
     func viewportSample() -> (row: Int, offset: CGFloat)?
+    func emptyStateDidChange()
     @discardableResult func beginEditing(row: Int, displayColumn: Int) -> Bool
     var isEditing: Bool { get }
+    // Text in a detached value window, or a refused draft, that is not staged.
+    var holdsUnstagedDraft: Bool { get }
+    // A commit would end the editor and lose its text: a cell's text its column refuses, hex that does not parse, or an
+    // edit in an array or vector editor, which stages only from its own Done.
+    var holdsRefusedDraft: Bool { get }
     // A viewer, the value filter or the foreign key preview: a reload closes or repoints each of them.
     var holdsTransientUI: Bool { get }
     // A live scroll or a selection drag, which a reload would move rows under.
@@ -27,8 +33,17 @@ protocol DataGridMountedView: AnyObject {
 }
 
 extension DataGridMountedView {
+    var holdsUnstagedDraft: Bool { false }
+    var holdsRefusedDraft: Bool { false }
     var holdsTransientUI: Bool { false }
     var isTrackingInteraction: Bool { false }
+    func emptyStateDidChange() {}
+}
+
+// The two revisions the status bar reads: the selected-row count rides `selection`, the displayed-row count `display`.
+struct DataGridStatusCountRevision: Equatable, Sendable {
+    let selection: Int
+    let display: Int
 }
 
 @MainActor
@@ -51,6 +66,14 @@ final class DataGridModel: ObservableObject {
 
     var themeScope: ThemeScope {
         didSet { mountedView?.configurationDidChange() }
+    }
+
+    // Shown only while the grid holds no rows, so an added row replaces it at once.
+    var emptyState: DataGridEmptyState? {
+        didSet {
+            guard emptyState != oldValue else { return }
+            mountedView?.emptyStateDidChange()
+        }
     }
 
     private(set) var columns: DataGridColumnSet = .empty
@@ -93,6 +116,15 @@ final class DataGridModel: ObservableObject {
     var changeState: AnyChangeManager? { dataSource?.gridChangeState }
     var rowCount: Int { order.count(in: rows) }
 
+    // Fires when the selected-row count or the displayed-row set may have moved. A reader that shows only those, the
+    // status bar, subscribes here instead of observing the whole model, so an editability or fitting-height publish
+    // does not rebuild it. The value carries the two revisions so the subscriber needs no main-actor read of its own.
+    var statusCountRevisions: AnyPublisher<DataGridStatusCountRevision, Never> {
+        $selectionRevision.combineLatest($displayRevision)
+            .map { DataGridStatusCountRevision(selection: $0, display: $1) }
+            .eraseToAnyPublisher()
+    }
+
     func rowID(at displayIndex: Int) -> RowID? {
         order.rowID(at: displayIndex, in: rows)
     }
@@ -103,6 +135,21 @@ final class DataGridModel: ObservableObject {
 
     func displayIndex(of rowID: RowID) -> Int? {
         order.displayIndex(of: rowID, in: rows)
+    }
+
+    // The row number the gutter, VoiceOver and a value window show: the number the row has with no filter, page
+    // offset included, so a value filter hides rows and never renumbers them.
+    func rowNumber(atDisplayRow displayIndex: Int) -> Int? {
+        let rows = rows
+        guard let id = order.rowID(at: displayIndex, in: rows) else { return nil }
+        if let number = dataSource?.gridRowNumber(of: id) { return number }
+        let offset = dataSource?.gridRowNumberOffset ?? 0
+        guard order.isFiltered else { return offset + displayIndex + 1 }
+        return rows.index(of: id).map { offset + $0 + 1 }
+    }
+
+    var rowNumberCeiling: Int {
+        dataSource?.gridRowNumberCeiling ?? (dataSource?.gridRowNumberOffset ?? 0) + rows.count
     }
 
     func reloadRows() {
@@ -224,8 +271,17 @@ final class DataGridModel: ObservableObject {
         order.rowIDs(atDisplayIndexes: selection.affectedRows, in: rows)
     }
 
+    // Built once per selection or row-set change and memoized, so a reader that runs every SwiftUI pass (JSON, Map)
+    // takes the runs without rewalking a million-row selection each time.
+    private var selectedRowRunsCache: (selection: Int, display: Int, runs: RowIDRuns)?
+
     var selectedRowRuns: RowIDRuns {
-        order.rowIDRuns(atDisplayIndexes: selection.affectedRows, in: rows)
+        if let cache = selectedRowRunsCache, cache.selection == selectionRevision, cache.display == displayRevision {
+            return cache.runs
+        }
+        let runs = order.rowIDRuns(atDisplayIndexes: selection.affectedRows, in: rows)
+        selectedRowRunsCache = (selectionRevision, displayRevision, runs)
+        return runs
     }
 
     var activeCell: (rowID: RowID, column: DataGridColumn)? {
@@ -367,7 +423,7 @@ final class DataGridModel: ObservableObject {
                 columns.displayPosition(of: $0.id)
             })
             if !positions.isEmpty {
-                mountedView?.apply(.rowsUpdated(IndexSet(0..<rowCount), columns: positions))
+                mountedView?.apply(.columnBandReformatted(positions))
             }
         }
         refreshFind()
@@ -479,9 +535,11 @@ final class DataGridModel: ObservableObject {
                 ids.insert(id)
             }
             if let storageRows {
-                for index in storageRows where index < current.rows.count { collect(current.rows[index]) }
+                for index in storageRows where index < current.count {
+                    if let row = current.materializedRow(at: index) { collect(row) }
+                }
             } else {
-                for row in current.rows { collect(row) }
+                current.forEachRow { _, row in collect(row) }
             }
             wanted[connectionID] = ids
         }
@@ -499,7 +557,8 @@ final class DataGridModel: ObservableObject {
             guard let filter = store.valueFilter.filter(forColumn: dataIndex) else { continue }
             let type = dataIndex < current.columnTypes.count ? current.columnTypes[dataIndex] : nil
             var shown: [RowID: String] = [:]
-            for row in current.rows where dataIndex < row.values.count && row.values[dataIndex] != .null {
+            current.forEachRow { _, row in
+                guard dataIndex < row.values.count, row.values[dataIndex] != .null else { return }
                 let text = GridDisplayOrderResolver.displayValue(
                     row.values[dataIndex], columnType: type, displayFormat: format, databaseType: databaseType
                 )
@@ -515,7 +574,6 @@ final class DataGridModel: ObservableObject {
         let snapshots = registrySwitchSnapshots
         registrySwitchSnapshots = [:]
         let databaseType = configuration.traits.databaseType
-        let rowsByID = Dictionary(current.rows.map { ($0.id, $0) }) { first, _ in first }
         for (dataIndex, shown) in snapshots.values.flatMap({ $0 }) {
             guard let existing = store.valueFilter.filter(forColumn: dataIndex), dataIndex < current.columns.count else { continue }
             let type = dataIndex < current.columnTypes.count ? current.columnTypes[dataIndex] : nil
@@ -523,7 +581,7 @@ final class DataGridModel: ObservableObject {
             var removed = Set<String>()
             var added = Set<String>()
             for (rowID, old) in shown {
-                guard let row = rowsByID[rowID], dataIndex < row.values.count else { continue }
+                guard let row = current.row(withID: rowID), dataIndex < row.values.count else { continue }
                 let new = GridDisplayOrderResolver.displayValue(
                     row.values[dataIndex], columnType: type, displayFormat: format, databaseType: databaseType
                 )
@@ -575,13 +633,14 @@ final class DataGridModel: ObservableObject {
         let databaseType = configuration.traits.databaseType
         var removed = Set<String>()
         var added = Set<String>()
-        for row in rows.rows where dataIndex < row.values.count {
+        rows.forEachRow { _, row in
+            guard dataIndex < row.values.count else { return }
             let raw = row.values[dataIndex]
-            guard raw != .null else { continue }
+            guard raw != .null else { return }
             let old = GridDisplayOrderResolver.displayValue(
                 raw, columnType: type, displayFormat: oldFormat, databaseType: databaseType
             )
-            guard existing.selectedValues.contains(old) else { continue }
+            guard existing.selectedValues.contains(old) else { return }
             let new = GridDisplayOrderResolver.displayValue(
                 raw, columnType: type, displayFormat: newFormat, databaseType: databaseType
             )
@@ -620,6 +679,8 @@ final class DataGridModel: ObservableObject {
     }
 
     var isEditing: Bool { mountedView?.isEditing ?? false }
+    var holdsUnstagedDraft: Bool { mountedView?.holdsUnstagedDraft ?? false }
+    var holdsRefusedDraft: Bool { mountedView?.holdsRefusedDraft ?? false }
     var holdsTransientUI: Bool { mountedView?.holdsTransientUI ?? false }
     var isTrackingInteraction: Bool { mountedView?.isTrackingInteraction ?? false }
 
@@ -648,21 +709,55 @@ final class DataGridModel: ObservableObject {
 
     @discardableResult
     func commit(_ edits: [DataGridCellEdit], actionName: String) -> Bool {
-        guard let actions else { return false }
-        let current = rows
-        let resolved = edits.compactMap { resolve($0, in: current) }
-        guard !resolved.isEmpty else { return false }
-        return actions.gridCommit(resolved, actionName: actionName)
+        commitOutcome(edits, actionName: actionName) == .committed
     }
 
-    private func resolve(_ edit: DataGridCellEdit, in rows: TableRows) -> DataGridResolvedEdit? {
+    // Tells an edit that changes nothing from one the model or its owner refused, for a value window that closes on
+    // the first and keeps its draft on the second.
+    func commitOutcome(_ edits: [DataGridCellEdit], actionName: String) -> DataGridCommitOutcome {
+        commitEach(edits, actionName: actionName).outcome
+    }
+
+    // Which edits were written and how many were refused, for a command that reports per cell, as Replace All does.
+    func commitEach(
+        _ edits: [DataGridCellEdit],
+        actionName: String
+    ) -> (outcome: DataGridCommitOutcome, written: IndexSet, refused: Int) {
+        guard let actions else { return (.refused, [], edits.count) }
+        let current = rows
+        var resolved: [DataGridResolvedEdit] = []
+        var written = IndexSet()
+        var refused = 0
+        for (index, edit) in edits.enumerated() {
+            switch resolve(edit, in: current) {
+            case .edit(let edit):
+                resolved.append(edit)
+                written.insert(index)
+            case .unchanged:
+                break
+            case .refused:
+                refused += 1
+            }
+        }
+        guard !resolved.isEmpty else { return (refused > 0 ? .refused : .unchanged, [], refused) }
+        guard actions.gridCommit(resolved, actionName: actionName) else { return (.refused, [], edits.count) }
+        return (.committed, written, refused)
+    }
+
+    private enum Resolution {
+        case edit(DataGridResolvedEdit)
+        case unchanged
+        case refused
+    }
+
+    private func resolve(_ edit: DataGridCellEdit, in rows: TableRows) -> Resolution {
         guard let column = columns.column(id: edit.columnID) ?? columnOutsidePresentation(edit.columnID, in: rows),
               isColumnWritable(column),
-              let storageIndex = rows.index(of: edit.rowID) else { return nil }
-        let row = rows.rows[storageIndex]
+              let storageIndex = rows.index(of: edit.rowID) else { return .refused }
+        guard let row = rows.materializedRow(at: storageIndex) else { return .refused }
         let dataIndex = column.dataIndex
-        guard dataIndex < row.values.count, changeState?.isRowDeleted(edit.rowID) != true else { return nil }
-        guard rows.unloadedByteCount(row.id, column: dataIndex) == nil else { return nil }
+        guard dataIndex < row.values.count, changeState?.isRowDeleted(edit.rowID) != true else { return .refused }
+        guard rows.unloadedByteCount(row.id, column: dataIndex) == nil else { return .refused }
 
         let newValue: PluginCellValue
         let isExpression: Bool
@@ -683,13 +778,13 @@ final class DataGridModel: ObservableObject {
                 newValue = entered
                 isExpression = false
             } else {
-                return nil
+                return .refused
             }
         case .value(let value, let expression):
             newValue = value
             isExpression = expression
         case .removeField:
-            guard configuration.traits.supportsFieldRemoval else { return nil }
+            guard configuration.traits.supportsFieldRemoval else { return .refused }
             newValue = .null
             isExpression = false
             removesField = true
@@ -703,9 +798,9 @@ final class DataGridModel: ObservableObject {
         )
         let wasExpression = changeState?.isExpression(rowID: row.id, columnIndex: dataIndex) ?? false
         guard oldValue != newValue || absence.wasAbsent != absence.isAbsent || wasExpression != isExpression else {
-            return nil
+            return .unchanged
         }
-        return DataGridResolvedEdit(
+        return .edit(DataGridResolvedEdit(
             rowID: row.id,
             dataIndex: dataIndex,
             columnName: column.name,
@@ -714,7 +809,7 @@ final class DataGridModel: ObservableObject {
             originalRow: Array(row.values),
             absence: absence,
             isExpression: isExpression
-        )
+        ))
     }
 
     // An owner-built edit can target a column the user hid.

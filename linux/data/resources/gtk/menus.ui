@@ -18,6 +18,18 @@
       </item>
     </section>
     <section>
+      <!-- The projects are listed above this one at run time, as one radio section. -->
+      <submenu id="project_menu">
+        <attribute name="label" translatable="yes">Pro_ject</attribute>
+        <section>
+          <item>
+            <attribute name="label" translatable="yes">_New Project…</attribute>
+            <attribute name="action">win.new-project</attribute>
+          </item>
+        </section>
+      </submenu>
+    </section>
+    <section>
       <item>
         <attribute name="label" translatable="yes">_Import Connections…</attribute>
         <attribute name="action">win.import-connections</attribute>
@@ -30,16 +42,33 @@
         <attribute name="label" translatable="yes">_Export Connections…</attribute>
         <attribute name="action">win.export-connections</attribute>
       </item>
+    </section>
+    <section>
       <item>
         <attribute name="label" translatable="yes">_Manage Tags…</attribute>
         <attribute name="action">win.manage-tags</attribute>
       </item>
-    </section>
-    <section>
+      <item>
+        <attribute name="label" translatable="yes">Manage Pr_ojects…</attribute>
+        <attribute name="action">win.manage-projects</attribute>
+      </item>
       <item>
         <attribute name="label" translatable="yes">Manage Shared _Links…</attribute>
         <attribute name="action">app.manage-shared-links</attribute>
       </item>
+    </section>
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">_Setup Guide</attribute>
+        <attribute name="action">win.setup-guide</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">Support _TablePro</attribute>
+        <attribute name="action">app.support</attribute>
+        <attribute name="target">app-support</attribute>
+      </item>
+    </section>
+    <section>
       <item>
         <attribute name="label" translatable="yes">_Preferences</attribute>
         <attribute name="action">app.preferences</attribute>
@@ -47,6 +76,10 @@
       <item>
         <attribute name="label" translatable="yes">_Keyboard Shortcuts</attribute>
         <attribute name="action">app.shortcuts</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">_Help</attribute>
+        <attribute name="action">app.help</attribute>
       </item>
       <item>
         <attribute name="label" translatable="yes">_About TablePro</attribute>
@@ -71,16 +104,49 @@
         <attribute name="action">win.show-saved-queries</attribute>
         <attribute name="hidden-when">action-missing</attribute>
       </item>
+    </section>
+    <section>
       <item>
         <attribute name="label" translatable="yes">E_xport Database…</attribute>
         <attribute name="action">win.export-database</attribute>
         <attribute name="hidden-when">action-missing</attribute>
       </item>
       <item>
+        <attribute name="label" translatable="yes">_Back Up Database…</attribute>
+        <attribute name="action">win.backup-database</attribute>
+        <attribute name="hidden-when">action-disabled</attribute>
+      </item>
+      <item>
         <attribute name="label" translatable="yes">Import SQL _File…</attribute>
         <attribute name="action">win.import-sql-file</attribute>
         <attribute name="hidden-when">action-missing</attribute>
       </item>
+    </section>
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">Server _Processes</attribute>
+        <attribute name="action">win.server-processes</attribute>
+        <attribute name="hidden-when">action-disabled</attribute>
+      </item>
+    </section>
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">New _Terminal Tab</attribute>
+        <attribute name="action">win.new-terminal</attribute>
+        <attribute name="hidden-when">action-missing</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">Open in Command-Line _Client</attribute>
+        <attribute name="action">win.open-cli</attribute>
+        <attribute name="hidden-when">action-missing</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">Open SSH She_ll</attribute>
+        <attribute name="action">win.open-ssh-shell</attribute>
+        <attribute name="hidden-when">action-disabled</attribute>
+      </item>
+    </section>
+    <section>
       <item>
         <attribute name="label" translatable="yes">_Disconnect</attribute>
         <attribute name="action">win.disconnect</attribute>

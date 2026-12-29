@@ -10,7 +10,10 @@ use tablepro_core::{ColumnInfo, QueryResult};
 use tablepro_session::LinkGeneration;
 
 use super::columns_fetch::ColumnFreshness;
-use super::{BrowseModel, BrowseTabOutput, DataInput, Effects, PageReply, PageState, PageView, loading_description};
+use super::{
+    BrowseModel, BrowseRequestKind, BrowseTabOutput, DataInput, Effects, PageReply, PageState, PageView,
+    loading_description,
+};
 use crate::services::change_tracker::pk_identity;
 use crate::services::grid::{GridColumn, RowKeyBuilder, grid_columns};
 use crate::services::save_batch::SaveTarget;
@@ -65,7 +68,23 @@ impl BrowseModel {
                 self.stop_count(true);
                 self.reload_from_columns(ColumnFreshness::Cached);
             }
+            DataInput::Stop => self.stop_reading(fx),
         }
+    }
+
+    /// Stop the read behind the loading page. With rows on screen there is
+    /// nothing to stop: the page that offers it is not shown.
+    fn stop_reading(&mut self, fx: &mut Effects) {
+        if self.load.has_content() || !self.load.is_running() {
+            return;
+        }
+        for kind in [BrowseRequestKind::Columns, BrowseRequestKind::Page] {
+            self.sequencer.cancel(kind);
+        }
+        self.after_columns.clear();
+        // A stopped read is not asked again on the next connection.
+        self.failed.take();
+        self.on_load_failed(LoadFailure::Stopped, fx);
     }
 
     /// The session reconnected. Reads that failed are asked again on the
@@ -109,15 +128,20 @@ impl BrowseModel {
             ContentPage::Content => self.widgets.inner_stack.set_visible_child_name("grid"),
             ContentPage::Error(failure) => {
                 let message = failure.message();
+                self.widgets
+                    .error_page
+                    .set_title(&failure.title(crate::i18n::gettext("Could Not Load Rows")));
+                self.widgets.error_page.set_icon_name(Some(failure.icon()));
                 // The status page reads its description as markup.
                 self.widgets
                     .error_page
                     .set_description(Some(&glib::markup_escape_text(&message)));
+                self.widgets.file_access_button.set_visible(failure.keeps_files_out());
                 // The page takes the place of the rows the focus was in, so
                 // the focus goes to Try Again and the reason is said.
                 self.widgets.inner_stack.set_visible_child_name("error");
-                if content_had_focus && let Some(retry) = self.widgets.error_page.child() {
-                    retry.grab_focus();
+                if content_had_focus {
+                    self.widgets.retry_button.grab_focus();
                 }
                 crate::ui::a11y::announce(
                     &self.widgets.error_page,
@@ -226,7 +250,12 @@ impl BrowseModel {
         let QueryResult { columns, rows, .. } = result;
         // The tracker saves a row by its primary key, so that is what
         // names it here too.
-        let keys = RowKeyBuilder::for_page(&pk_identity(&self.current_columns), &self.current_columns, &layout);
+        let keys = RowKeyBuilder::for_page(
+            &pk_identity(&self.current_columns),
+            &self.current_columns,
+            &layout,
+            &columns,
+        );
         let row_count = rows.len();
         let visible_end = layout.visible.end;
         let rows: Vec<RowData> = rows
@@ -313,6 +342,5 @@ impl BrowseModel {
         self.refresh_crud_buttons();
         self.sync_pager_buttons();
         self.sync_total_chrome();
-        self.suppress_combo_emit.set(false);
     }
 }

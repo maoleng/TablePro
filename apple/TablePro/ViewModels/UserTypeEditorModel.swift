@@ -90,6 +90,8 @@ final class UserTypeEditorModel: ObservableObject {
     /// A save landed but the type could not be read back, so the copy on screen is older than the
     /// server's. Editing waits for a reload: a change compared against it could be dropped as a no-op.
     @Published private(set) var needsReload = false
+    /// Why the type on screen is older than the last reload asked for.
+    @Published private(set) var reloadFailure: String?
     @Published private(set) var support: UserTypeEditSupport = .none
     @Published private(set) var objectRef: DatabaseObjectRef
     /// Kept here rather than in the view, which a tab switch recreates.
@@ -162,13 +164,18 @@ final class UserTypeEditorModel: ObservableObject {
             support = UserTypeEditSupport.of(driverLookup(connection.id), type: fetched)
             loadState = .loaded
             needsReload = false
+            reloadFailure = nil
             return true
         } catch is CancellationError {
             return false
         } catch {
             guard generation == loadGeneration else { return false }
             Self.logger.error("Type load failed: \(error.publicLogShape, privacy: .public)")
-            if serverType == nil { loadState = .failed(error.localizedDescription) }
+            if serverType == nil {
+                loadState = .failed(error.localizedDescription)
+            } else {
+                reloadFailure = error.localizedDescription
+            }
             return false
         }
     }
@@ -267,7 +274,7 @@ final class UserTypeEditorModel: ObservableObject {
         guard !changes.isEmpty else { return .nothingToApply }
         guard !isSaving else { return .refused }
         if let projection, !projection.issues.isEmpty {
-            AlertHelper.showErrorSheet(
+            AlertHelper.showError(
                 title: String(localized: "Some Changes Are Incomplete"),
                 message: changes.compactMap { projection.issues[$0.id] }.joined(separator: "\n"),
                 window: window
@@ -279,9 +286,9 @@ final class UserTypeEditorModel: ObservableObject {
         do {
             plan = try self.plan()
         } catch {
-            AlertHelper.showErrorSheet(
-                title: String(localized: "Error Applying Changes"),
-                message: error.localizedDescription,
+            AlertHelper.showError(
+                error,
+                title: String(localized: "Couldn't Apply Changes"),
                 window: window
             )
             return .failed(error.localizedDescription)
@@ -304,8 +311,8 @@ final class UserTypeEditorModel: ObservableObject {
         } catch {
             let failure = GatedOperationFailure(error)
             if let message = failure.message {
-                AlertHelper.showErrorSheet(
-                    title: String(localized: "Error Applying Changes"),
+                AlertHelper.showError(
+                    title: String(localized: "Couldn't Apply Changes"),
                     message: message,
                     window: window
                 )

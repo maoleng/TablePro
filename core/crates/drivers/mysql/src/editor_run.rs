@@ -10,13 +10,14 @@ use tablepro_core::sql_syntax::{
     SourceTable, SqlGrammar, StatementAccess, source_table, statement_access, turns_read_write,
 };
 use tablepro_core::{
-    DriverError, ErrorCategory, ReadOnlyRefusal, ResultEvent, ResultSink, RowBatch, RowLimit, SinkFlow, Truncation,
+    DriverError, ErrorCategory, ReadOnlyRefusal, ResultBatch, ResultEvent, ResultSink, RowLimit, RunOptions,
+    ScriptPart, SinkFlow, Truncation,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::result_column;
 use crate::column_origins::TracedSet;
-use crate::decode::decode_row;
+use crate::decode::push_row;
 use crate::errors::map_error;
 use crate::flavour::MySqlFlavour;
 use crate::mysql_timestamp_mode::MySqlTimestampMode;
@@ -41,6 +42,10 @@ pub(crate) struct EditorLink {
     pub read_only: bool,
     // None once a SET failed, since a KILL that stopped it may have come after it took.
     pub select_limit: Option<SelectLimit>,
+    // The read-only transaction a run its script goes on from left open, for a SHOW WARNINGS after it.
+    pub read_only_open: bool,
+    // A statement of a script ran a USE, so the session asks where it is once the script ends.
+    pub follow_pending: bool,
 }
 
 impl EditorLink {
@@ -49,7 +54,18 @@ impl EditorLink {
             connection,
             read_only,
             select_limit: Some(SelectLimit::Server),
+            read_only_open: false,
+            follow_pending: false,
         }
+    }
+
+    // A ROLLBACK ends the read-only transaction a script left open when it stopped before its last statement.
+    pub(crate) async fn end_read_only(&mut self, flavour: MySqlFlavour) -> Result<(), DriverError> {
+        if !self.read_only_open {
+            return Ok(());
+        }
+        self.read_only_open = false;
+        execute(&mut self.connection, flavour, READ_ONLY_END).await
     }
 
     async fn limit_selects(&mut self, flavour: MySqlFlavour, wanted: SelectLimit) -> Result<(), DriverError> {
@@ -75,11 +91,13 @@ pub(crate) struct RunOutcome {
 }
 
 // A sink that stops reading cancels `stopped`; the text already sent is still read to its end, unshown, since only that frees the connection.
+// A statement of a script (`options.script_part`) finds the session as the first set it up for all of them, so
+// nothing between two resets what ROW_COUNT() and SHOW WARNINGS read.
 pub(crate) async fn run_script(
     link: &mut EditorLink,
     flavour: MySqlFlavour,
     sql: &str,
-    limit: RowLimit,
+    options: &RunOptions,
     sink: &mut dyn ResultSink,
     stopped: &CancellationToken,
     halt: impl Fn() -> bool,
@@ -89,6 +107,7 @@ pub(crate) async fn run_script(
     if link.read_only && turns_read_write(sql, SqlGrammar::MySql) {
         return Err(DriverError::ReadOnly(ReadOnlyRefusal::ClientGuard));
     }
+    let limit = options.row_limit;
     let texts = script_split::texts(sql);
     // The table is looked up once the run is over, when only a run of one statement still has what that statement read.
     let trace = match texts.as_slice() {
@@ -98,6 +117,7 @@ pub(crate) async fn run_script(
     let mut emitter = Emitter {
         sink,
         limit: limit.get(),
+        cap: None,
         open: None,
         held_back: None,
         sets: 0,
@@ -106,16 +126,30 @@ pub(crate) async fn run_script(
         traced: None,
     };
     let kinds: Vec<TextKind> = texts.iter().map(|text| text_kind(text)).collect();
-    // Once, before the first statement: a SET between two would reset ROW_COUNT() and the warnings.
-    if let Some(wanted) = wanted_select_limit(&kinds, limit) {
+    // Once, before the first statement: a SET between two would reset ROW_COUNT() and the warnings. A script's first
+    // statement sets the limit every statement of it needs, as one run of its text would.
+    let wanted = match &options.script_part {
+        ScriptPart::Whole => wanted_select_limit(&kinds, limit),
+        ScriptPart::First(script) => {
+            let every: Vec<TextKind> = script.iter().map(|text| text_kind(text)).collect();
+            wanted_select_limit(&every, limit).or(Some(SelectLimit::Editor(limit.get())))
+        }
+        ScriptPart::Middle | ScriptPart::Last => None,
+    };
+    if let Some(wanted) = wanted {
         link.limit_selects(flavour, wanted).await?;
     }
+    emitter.cap = match link.select_limit {
+        Some(SelectLimit::Editor(rows)) => Some(rows),
+        Some(SelectLimit::Server) => None,
+        None => Some(limit.get()),
+    };
     let stopping = || stopped.is_cancelled() || halt();
     let mut halted = false;
     // A function a read calls can turn the session's read-only default off, measured on MySQL 8.4.13 and MariaDB
     // 11.4.13, so at read-only every text but a diagnostics one opens a read-only transaction. Each START commits the
     // one before.
-    let mut in_read_only = false;
+    let mut in_read_only = std::mem::take(&mut link.read_only_open);
     let ran: Result<(), DriverError> = async {
         for (text, kind) in texts.into_iter().zip(kinds) {
             if emitter.gone {
@@ -136,6 +170,7 @@ pub(crate) async fn run_script(
                 .read(results, flavour, stopped, kind == TextKind::PlainRead)
                 .await;
             if read.is_err() {
+                emitter.cut().await;
                 emitter.release().await;
             }
             read?;
@@ -151,9 +186,14 @@ pub(crate) async fn run_script(
         Ok(())
     }
     .await;
-    let ended = match in_read_only {
-        true => execute(&mut link.connection, flavour, READ_ONLY_END).await,
-        false => Ok(()),
+    // Kept open past a failed statement too, for a SHOW ERRORS after it; the script ends it when it stops there.
+    let ended = match (in_read_only, options.script_part.continues()) {
+        (true, true) => {
+            link.read_only_open = true;
+            Ok(())
+        }
+        (true, false) => execute(&mut link.connection, flavour, READ_ONLY_END).await,
+        (false, _) => Ok(()),
     };
     ran?;
     ended?;
@@ -290,7 +330,7 @@ async fn described(
 }
 
 struct OpenSet {
-    batch: RowBatch,
+    batch: ResultBatch,
     retained: u64,
     seen: u64,
 }
@@ -298,6 +338,8 @@ struct OpenSet {
 struct Emitter<'a> {
     sink: &'a mut dyn ResultSink,
     limit: u64,
+    // Where sql_select_limit stops the server, which a script's first statement may have set above this one's limit.
+    cap: Option<u64>,
     open: Option<OpenSet>,
     // The rows affected of a text's first answer, an OK with no set, kept until the text ends.
     held_back: Option<u64>,
@@ -341,7 +383,7 @@ impl Emitter<'_> {
             self.release().await;
             self.open_set(row.columns()).await;
             self.open = Some(OpenSet {
-                batch: RowBatch::new(),
+                batch: ResultBatch::new(row.columns().len()),
                 retained: 0,
                 seen: 0,
             });
@@ -354,9 +396,12 @@ impl Emitter<'_> {
         if set.retained >= limit {
             return;
         }
-        let full = set
-            .batch
-            .push(decode_row(row, MySqlWireFormat::Text, MySqlTimestampMode::SessionLocal));
+        let full = push_row(
+            row,
+            MySqlWireFormat::Text,
+            MySqlTimestampMode::SessionLocal,
+            &mut set.batch,
+        );
         set.retained += 1;
         if full {
             let rows = set.batch.take();
@@ -383,7 +428,7 @@ impl Emitter<'_> {
         if !set.batch.is_empty() {
             self.send(ResultEvent::Rows(set.batch.take())).await;
         }
-        let (truncation, total_rows) = truncation(set.seen, self.limit);
+        let (truncation, total_rows) = truncation(set.seen, self.limit, self.cap);
         if truncation != Truncation::Complete {
             self.send(ResultEvent::RowLimitReached { retained: set.retained }).await;
         }
@@ -393,6 +438,19 @@ impl Emitter<'_> {
             truncation,
         })
         .await;
+    }
+
+    // An error or a stop ended the set: the rows it read still go, and it gets no end, since it was not read to one.
+    async fn cut(&mut self) {
+        let Some(mut set) = self.open.take() else {
+            return;
+        };
+        if !set.batch.is_empty() {
+            self.send(ResultEvent::Rows(set.batch.take())).await;
+        }
+        if set.seen > set.retained {
+            self.send(ResultEvent::RowLimitReached { retained: set.retained }).await;
+        }
     }
 
     async fn answered(&mut self, rows_affected: u64, columns: &[MySqlColumn]) {
@@ -425,7 +483,7 @@ impl Emitter<'_> {
     async fn open_set(&mut self, wire_columns: &[MySqlColumn]) {
         let columns: Arc<[ResultColumn]> = wire_columns
             .iter()
-            .map(|column| result_column(column, MySqlTimestampMode::SessionLocal))
+            .map(|column| result_column(column, MySqlWireFormat::Text, MySqlTimestampMode::SessionLocal))
             .collect();
         // Taken at the first set, so a second one leaves none.
         let set_index = self.sets;
@@ -445,11 +503,11 @@ impl Emitter<'_> {
     }
 }
 
-// One row past the limit is where sql_select_limit stops the server, so the total is unknown there.
-pub(crate) fn truncation(seen: u64, limit: u64) -> (Truncation, Option<u64>) {
+// One row past the cap is where sql_select_limit stops the server, so the total is unknown there.
+pub(crate) fn truncation(seen: u64, limit: u64, cap: Option<u64>) -> (Truncation, Option<u64>) {
     match seen {
         seen if seen <= limit => (Truncation::Complete, Some(seen)),
-        seen if seen == limit.saturating_add(1) => (Truncation::ServerStopped, None),
+        seen if cap.is_some_and(|cap| seen == cap.saturating_add(1)) => (Truncation::ServerStopped, None),
         seen => (Truncation::ReadPastLimit, Some(seen)),
     }
 }
@@ -484,19 +542,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_ok_held_back_for_its_columns_keeps_its_place() {
-        let mut kept = Kept::default();
-        let mut emitter = Emitter {
-            sink: &mut kept,
+    fn emitter(sink: &mut Kept) -> Emitter<'_> {
+        Emitter {
+            sink,
             limit: 100,
+            cap: Some(100),
             open: None,
             held_back: None,
             sets: 0,
             gone: false,
             trace: None,
             traced: None,
-        };
+        }
+    }
+
+    fn numbers(range: std::ops::Range<i64>) -> ResultBatch {
+        ResultBatch::with_rows(1, range.map(|n| vec![tablepro_core::Value::Int(n)]).collect())
+    }
+
+    #[tokio::test]
+    async fn an_ok_held_back_for_its_columns_keeps_its_place() {
+        let mut kept = Kept::default();
+        let mut emitter = emitter(&mut kept);
 
         emitter.done(0, true).await;
         let held = emitter.held_back;
@@ -509,12 +576,59 @@ mod tests {
         assert_eq!(kept.0, [command(0), command(2), command(5)]);
     }
 
+    // The server failed the statement, or a stop killed it, after 3 rows and before the set's own end.
+    #[tokio::test]
+    async fn a_set_an_error_cuts_sends_the_rows_it_read_and_no_end() {
+        let mut kept = Kept::default();
+        let mut emitter = emitter(&mut kept);
+        emitter.open = Some(OpenSet {
+            batch: numbers(0..3),
+            retained: 3,
+            seen: 3,
+        });
+
+        emitter.cut().await;
+        emitter.cut().await;
+
+        assert_eq!(kept.0, [ResultEvent::Rows(numbers(0..3))]);
+    }
+
+    #[tokio::test]
+    async fn a_set_cut_past_its_limit_says_it_reached_the_limit() {
+        let mut kept = Kept::default();
+        let mut emitter = emitter(&mut kept);
+        emitter.open = Some(OpenSet {
+            batch: numbers(0..2),
+            retained: 2,
+            seen: 5,
+        });
+
+        emitter.cut().await;
+
+        assert_eq!(
+            kept.0,
+            [
+                ResultEvent::Rows(numbers(0..2)),
+                ResultEvent::RowLimitReached { retained: 2 }
+            ]
+        );
+    }
+
     #[test]
     fn a_set_cut_by_the_server_is_told_from_one_read_past_the_limit() {
-        assert_eq!(truncation(40, 100), (Truncation::Complete, Some(40)));
-        assert_eq!(truncation(100, 100), (Truncation::Complete, Some(100)));
-        assert_eq!(truncation(101, 100), (Truncation::ServerStopped, None));
-        assert_eq!(truncation(150_000, 100), (Truncation::ReadPastLimit, Some(150_000)));
+        assert_eq!(truncation(40, 100, Some(100)), (Truncation::Complete, Some(40)));
+        assert_eq!(truncation(100, 100, Some(100)), (Truncation::Complete, Some(100)));
+        assert_eq!(truncation(101, 100, Some(100)), (Truncation::ServerStopped, None));
+        assert_eq!(
+            truncation(150_000, 100, Some(100)),
+            (Truncation::ReadPastLimit, Some(150_000))
+        );
+        // A later statement of a script keeps fewer rows than the cap its first statement set.
+        assert_eq!(
+            truncation(60_001, 40_000, Some(60_000)),
+            (Truncation::ServerStopped, None)
+        );
+        assert_eq!(truncation(101, 100, None), (Truncation::ReadPastLimit, Some(101)));
     }
 
     #[test]

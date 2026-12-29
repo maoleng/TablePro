@@ -1,9 +1,15 @@
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chrono::{TimeDelta, Utc};
 use secrecy::SecretString;
-use tablepro_account::{BrowserLauncher, RefreshTokenVault, Url};
+use tablepro_account::{
+    Account, AccountSettings, AccountStatus, AppClient, BrowserLauncher, CallbackPage, DeviceDescription, Endpoints,
+    FixedServer, InstallId, LicenseClaim, MachineId, RefreshTokenVault, ServerSettings, SignedIn, Url, fakes,
+};
 use tablepro_core::credentials::SecretError;
+use tokio::sync::watch;
 
 #[derive(Default)]
 pub(crate) struct MemoryKeyring(Mutex<Option<SecretString>>);
@@ -63,4 +69,59 @@ pub(crate) fn deliver(redirect: &Url) {
     .expect("the redirect sent");
     let mut reply = String::new();
     std::io::Read::read_to_string(&mut stream, &mut reply).expect("the listener's answer");
+}
+
+// An account no test serves, on a development stack, which covers nobody the way a company server does.
+pub(crate) fn development_account(dir: &Path, status: watch::Sender<AccountStatus>) -> Account {
+    let machine = MachineId::derive("4c4f5e2a0b6d4f3c9e8a7b6c5d4e3f20\n").expect("a machine ID");
+    let settings = AccountSettings {
+        client: AppClient::LINUX,
+        server: ServerSettings::Fixed(FixedServer {
+            endpoints: Endpoints::new("http://127.0.0.1:1", "http://127.0.0.1:1/v2").expect("the endpoints"),
+            keys: fakes::keys().expect("the test key"),
+            issuer: fakes::ISSUER.to_owned(),
+        }),
+        device: DeviceDescription {
+            name: "Ada's laptop".to_owned(),
+            app_version: "0.1.0".to_owned(),
+            os_version: "Ubuntu 26.04".to_owned(),
+        },
+        machine_id: machine.clone(),
+        install_id: InstallId::derive(&machine, b"1000"),
+        account_file: dir.join("account.json"),
+        callback_page: CallbackPage {
+            finished: String::new(),
+            unknown: String::new(),
+        },
+        legacy_entitlement_file: None,
+    };
+    Account::new(
+        settings,
+        Arc::new(MemoryKeyring::default()),
+        Arc::new(Approving),
+        status,
+    )
+    .expect("an account")
+}
+
+// Signed in with a lifetime license, which the core reads as paid on any server.
+pub(crate) fn licensed_sign_in() -> AccountStatus {
+    let mut claims = fakes::claims(Utc::now() - TimeDelta::days(1), TimeDelta::days(14), &[]);
+    claims.licenses.push(LicenseClaim {
+        id: "lic_1".to_owned(),
+        plan: "starter".to_owned(),
+        cycle: "lifetime".to_owned(),
+        source: "order".to_owned(),
+        status: "active".to_owned(),
+        renews_at: None,
+        ends_at: None,
+        team: None,
+    });
+    AccountStatus::SignedIn(Box::new(SignedIn {
+        entitlement: Some(fakes::entitlement(&claims).expect("an entitlement")),
+        problem: None,
+        remembered: true,
+        session_id: None,
+        method: None,
+    }))
 }

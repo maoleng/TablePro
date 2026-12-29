@@ -59,6 +59,10 @@ internal final class TreeOutlineCellView: NSTableCellView, NSTextFieldDelegate {
         didSet { applyStyle() }
     }
 
+    override internal func accessibilityPerformShowMenu() -> Bool {
+        showEnclosingRowContextMenu() || super.accessibilityPerformShowMenu()
+    }
+
     internal func configure(content: TreeRowContent, fonts: TreeOutlineFonts, accessibilityDescription: String) {
         self.content = content
         valueFont = fonts.value
@@ -144,7 +148,7 @@ internal final class TreeOutlineCellView: NSTableCellView, NSTextFieldDelegate {
         guard let content else { return }
         let isEmphasized = backgroundStyle == .emphasized
         let selectedText = NSColor.alternateSelectedControlTextColor
-        let secondary = isEmphasized ? selectedText.withAlphaComponent(0.7) : TreeValueTone.muted.color
+        let secondary = isEmphasized ? selectedText.withAlphaComponent(0.9) : TreeValueTone.muted.color
 
         keyField.textColor = isEmphasized ? selectedText : TreeValueTone.key.color
         separatorField.textColor = secondary

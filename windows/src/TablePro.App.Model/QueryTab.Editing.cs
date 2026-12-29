@@ -1,5 +1,6 @@
 using TablePro.DataGrid.Model;
 using TablePro.Interop;
+using GridCopy = TablePro.Interop.GridCopy;
 
 namespace TablePro.App.Model;
 
@@ -20,6 +21,9 @@ public enum ResultEditBlock
 
     // No statement to read the rows again: Commit or Roll back ran, the run did not finish, or the database changed.
     RunAgain,
+
+    // Run All sent the rows' statement among others, so its rows are not read again on their own.
+    Script,
 }
 
 // What would replace the result's rows, which the question about their pending edits names.
@@ -31,45 +35,16 @@ public enum ResultReplacement
 }
 
 // What a query tab shows and asks while its result's rows are edited, as a table tab's view does for its page.
-public interface IResultEditView
+public interface IResultEditView : IRowEditView
 {
-    // The edits, or what may be edited, changed.
-    void ShowEdits();
-
-    void ShowSaving(bool saving);
-
-    void ShowEditRefusal(EditRefusal refusal);
-
-    void ShowSaveCancelled();
-
-    // The grid has an editor open, whose text counts as a change until it is kept or cancelled.
-    bool HasOpenEdit { get; }
-
-    // The grid's open editor keeps its text first; false when the text was refused and the editor stays open.
-    bool CommitOpenEdit();
-
-    void FocusRow(int row);
-
-    Task<bool> ConfirmDiscardForReplaceAsync(ResultReplacement reason);
-
-    Task<bool> ConfirmDiscardAsync();
-
-    // Without Save when offerSave is off, as when the connection is being made read only.
-    Task<SaveBeforeClose> AskSaveBeforeCloseAsync(string tab, bool offerSave);
-
-    Task<bool> ConfirmDeleteAsync(string table, int rows);
-
-    Task<bool> ConfirmSaveAsync(string connection, IReadOnlyList<PlannedStatement> statements);
-
-    // A failure takes the place of the statements when the edits cannot be planned.
-    Task ShowPreviewAsync(IReadOnlyList<PlannedStatement> statements, CoreError? failure);
-
-    Task ShowSaveFailedAsync(CoreError failure, bool incomplete);
+    // Pending edits would go with the rows shown. Without Save when offerSave is off, as after an unsure save.
+    Task<SaveBeforeClose> AskSaveBeforeReplaceAsync(ResultReplacement reason, string table, bool offerSave);
 }
 
 // A result that is one keyed table's rows edits as a table tab's page does, and a save reads it again (core ADR 0033).
-public sealed partial class QueryTab
+public sealed partial class QueryTab : IRowsClipboard, IRowEditHost
 {
+    private readonly RowEditing _rowEditing;
     private EditedRows? _editing;
 
     // What locked the result's rows when they were read, as a key the core cannot read back exactly.
@@ -82,8 +57,6 @@ public sealed partial class QueryTab
 
     // Where an editor opened without a database landed: the session's own, when the connection names none.
     private string? _home;
-    private bool _saveBlocked;
-    private Task<bool> _rowSave = Task.FromResult(true);
 
     // The result's pending changes, made anew for each result that edits.
     public TableEdits? ResultEdits => _editing?.Edits;
@@ -101,93 +74,92 @@ public sealed partial class QueryTab
 
     public bool CanEditResult => _editing is not null && ResultRefusal() is null;
 
-    public bool IsSavingRows { get; private set; }
+    public bool IsSavingRows => _rowEditing.IsSaving;
 
     // An open editor counts, so Save takes it and every close asks; both keep its text first.
     public bool HasPendingRows =>
         _editing is { } editing && (editing.Edits.HasChanges || _resultView?.HasOpenEdit == true);
 
-    public bool CanSaveRows => CanEditResult && HasPendingRows && !_saveBlocked;
+    public bool CanSaveRows => _rowEditing.CanSave;
 
     public bool CanDiscardRows => HasPendingRows && !IsRunning && !IsSavingRows;
 
     public bool CanPreviewRows => HasPendingRows && !IsSavingRows;
 
+    public bool CanUndoRows => _rowEditing.CanUndo;
+
+    public bool CanRedoRows => _rowEditing.CanRedo;
+
+    public void UndoRows() => _rowEditing.Undo();
+
+    public void RedoRows() => _rowEditing.Redo();
+
     public int FirstColumnToFill => _editing is { } editing ? EditedRows.FirstColumnToFill(editing.Edits.Columns) : 0;
 
     public bool IsDeleted(int row) => _editing?.Edits.IsDeleted(row) == true;
 
-    public EditRefusal? StartEdit(int row, int column, out string text)
+    public EditRefusal? StartEdit(int row, int column, out string text) =>
+        _rowEditing.StartEdit(row, column, out text);
+
+    public EditRefusal? CommitEdit(int row, int column, string text) =>
+        CommitEdit(row, column, new CellEdit.Text(text));
+
+    // What a type's editor picked.
+    public EditRefusal? CommitEdit(int row, int column, CellEdit edit) => _rowEditing.CommitEdit(row, column, edit);
+
+    public bool CanSetValue(int row, int column, CellValueKind kind) => _rowEditing.CanSetValue(row, column, kind);
+
+    public EditRefusal? SetValue(int row, int column, CellValueKind kind) => _rowEditing.SetValue(row, column, kind);
+
+    public EditRefusal? AddRow(out int row) => _rowEditing.AddRow(out row);
+
+    public EditRefusal? DuplicateRows(IReadOnlyList<int> rows, out int last) => _rowEditing.DuplicateRows(rows, out last);
+
+    public EditRefusal? DeleteRows(IReadOnlyList<int> rows) => _rowEditing.DeleteRows(rows);
+
+    public EditRefusal? RestoreRows(IReadOnlyList<int> rows) => _rowEditing.RestoreRows(rows);
+
+    public bool CanCopyAs(CopyAs format) =>
+        RowsClipboard.CanCopy(format, _editing?.Edits, _results.ShownSet, _session);
+
+    // rows are grid rows and columns the set's in the order the grid shows them; the work runs off the UI thread.
+    public PendingCopy? CopyAs(CopyAs format, IReadOnlyList<int> rows, IReadOnlyList<int> columns, int inClauseColumn) =>
+        RowsClipboard.Copy(
+            format,
+            _editing?.Edits,
+            _results.ShownSet,
+            _session,
+            rows,
+            columns,
+            inClauseColumn,
+            () => (_editing?.Edits, _results.ShownSet));
+
+    public Func<string?>? CopyCells(IReadOnlyList<int> rows, IReadOnlyList<int> columns, bool withHeaders) =>
+        RowsClipboard.Cells(_editing?.Edits, _results.ShownSet, rows, columns, withHeaders);
+
+    public bool CanPaste => CanEditResult;
+
+    public async Task<PasteOutcome> PasteAsync(
+        Func<Task<(PasteSource? Source, PasteOutcome? Ended)>> clipboard, PasteTarget target)
     {
-        text = string.Empty;
-        return ResultRefusal() ?? _editing!.StartEdit(row, column, out text);
-    }
-
-    public EditRefusal? CommitEdit(int row, int column, string text)
-    {
-        ArgumentNullException.ThrowIfNull(text);
-        return ResultRefusal() ?? _editing!.CommitEdit(row, column, text);
-    }
-
-    public bool CanSetValue(int row, int column, CellValueKind kind) =>
-        CanEditResult && EditedRows.CanSetValue(_editing!.Edits, row, column, kind);
-
-    public EditRefusal? SetValue(int row, int column, CellValueKind kind) =>
-        ResultRefusal() ?? _editing!.SetValue(row, column, kind);
-
-    public EditRefusal? AddRow(out int row)
-    {
-        row = -1;
         if (ResultRefusal() is { } refused)
         {
-            return refused;
+            return new PasteOutcome.Rejected(refused);
         }
 
-        row = _editing!.Edits.AddRow();
-        return null;
-    }
-
-    public EditRefusal? DuplicateRows(IReadOnlyList<int> rows, out int last)
-    {
-        ArgumentNullException.ThrowIfNull(rows);
-        last = -1;
-        if (ResultRefusal() is { } refused)
+        if (_editing is not { } editing || _resultView is not { } view)
         {
-            return refused;
+            return PasteOutcome.Changed.Instance;
         }
 
-        if (_editing!.CopyRefusal(rows) is { } copy)
-        {
-            return copy;
-        }
-
-        last = _editing.DuplicateRows(rows);
-        return null;
-    }
-
-    // A new row goes at once; a data row is marked for the save to delete.
-    public EditRefusal? DeleteRows(IReadOnlyList<int> rows)
-    {
-        ArgumentNullException.ThrowIfNull(rows);
-        if (ResultRefusal() is { } refused)
-        {
-            return refused;
-        }
-
-        _editing!.Edits.DeleteRows(rows);
-        return null;
-    }
-
-    public EditRefusal? RestoreRows(IReadOnlyList<int> rows)
-    {
-        ArgumentNullException.ThrowIfNull(rows);
-        if (ResultRefusal() is { } refused)
-        {
-            return refused;
-        }
-
-        _editing!.Edits.RestoreRows(rows);
-        return null;
+        return await RowsClipboard.PasteAsync(
+                editing,
+                clipboard,
+                target,
+                view.ConfirmPasteAsync,
+                () => ReferenceEquals(_editing, editing),
+                ResultRefusal)
+            .ConfigureAwait(true);
     }
 
     // After a save whose outcome is unknown, the statement runs again so the rows show what the server holds.
@@ -205,8 +177,8 @@ public sealed partial class QueryTab
             return;
         }
 
-        var reread = _saveBlocked;
-        _saveBlocked = false;
+        var reread = _rowEditing.SaveBlocked;
+        _rowEditing.SaveBlocked = false;
         editing.Edits.Discard();
         if (reread)
         {
@@ -214,26 +186,10 @@ public sealed partial class QueryTab
         }
     }
 
-    // The same plan a save makes, with the values it binds.
-    public async Task PreviewRowsAsync()
-    {
-        if (_resultView is not { } view || !view.CommitOpenEdit() || !CanPreviewRows || _editing is not { } editing)
-        {
-            return;
-        }
-
-        var (statements, failure) = editing.Preview();
-        await view.ShowPreviewAsync(statements, failure).ConfigureAwait(true);
-    }
+    public Task PreviewRowsAsync() => _rowEditing.PreviewAsync();
 
     // True once every change is written, or there was nothing to write; the statement then runs again.
-    public Task<bool> SaveRowsAsync() => TrackRowSave(SaveRowsOnceAsync(reread: true));
-
-    private Task<bool> TrackRowSave(Task<bool> save)
-    {
-        _rowSave = save;
-        return save;
-    }
+    public Task<bool> SaveRowsAsync() => _editing is null ? Task.FromResult(false) : _rowEditing.SaveAsync(RereadAsync);
 
     private EditRefusal? ResultRefusal()
     {
@@ -250,8 +206,9 @@ public sealed partial class QueryTab
         return ResultLock is { } locked ? new EditRefusal.TableLocked(locked) : null;
     }
 
-    // The edits name rows of the set shown, so a run, a sort or a database switch asks first while any is pending.
-    private async Task<bool> MayReplaceResultAsync(ResultReplacement reason)
+    // The edits name rows of the set shown, so a run, a sort or a database switch asks first while any is pending: Save
+    // goes on only once every change is written, Don't save drops them, and Cancel keeps them and the rows.
+    private async Task<bool> MayReplaceResultAsync(ResultReplacement reason, bool rowsStay = false)
     {
         if (_editing is null || _resultView is not { } view)
         {
@@ -272,19 +229,34 @@ public sealed partial class QueryTab
         _confirming = true;
         try
         {
-            if (!await view.ConfirmDiscardForReplaceAsync(reason).ConfigureAwait(true))
+            while (HasPendingRows)
             {
-                return false;
+                switch (await view.AskSaveBeforeReplaceAsync(reason, EditedTable, CanSaveRows).ConfigureAwait(true))
+                {
+                    // Rows that stay shown are read again as after any save; a run brings its own.
+                    case SaveBeforeClose.Save:
+                        if (!await _rowEditing.SaveAsync(rowsStay ? RereadAsync : null).ConfigureAwait(true))
+                        {
+                            return false;
+                        }
+
+                        break;
+                    case SaveBeforeClose.DontSave:
+                        // A save that may have landed stays blocked until rows are read again, which a held sort does
+                        // not do.
+                        _editing?.Edits.Discard();
+                        return true;
+                    default:
+                        return false;
+                }
             }
+
+            return true;
         }
         finally
         {
             _confirming = false;
         }
-
-        // A save that may have landed stays blocked until rows are read again, which a held sort does not do.
-        _editing?.Edits.Discard();
-        return true;
     }
 
     // What only the app knows refuses first; then the core says whether the rows are one keyed table's.
@@ -406,7 +378,7 @@ public sealed partial class QueryTab
         }
 
         var count = (int)Math.Clamp(_results.ShownRowCount, 0, int.MaxValue);
-        _editing = new EditedRows(editor, new TableEdits(editor.Columns, count), rows);
+        _editing = new EditedRows(editor, new TableEdits(editor, rows, count), rows);
         _resultLock = locked;
         _editing.Edits.Changed += OnResultEditsChanged;
         ResultEditsChanged();
@@ -425,7 +397,7 @@ public sealed partial class QueryTab
         _editing = null;
         _resultLock = null;
         _resultBlock = block;
-        _saveBlocked = false;
+        _rowEditing.SaveBlocked = false;
         if (shown)
         {
             ResultEditsChanged();
@@ -444,9 +416,9 @@ public sealed partial class QueryTab
         {
             editing.Edits.Changed -= OnResultEditsChanged;
             _editing = null;
-            var blocked = _saveBlocked;
+            var blocked = _rowEditing.SaveBlocked;
             Bind(editing.Editor, sorted);
-            _saveBlocked = blocked;
+            _rowEditing.SaveBlocked = blocked;
             return;
         }
 
@@ -474,158 +446,34 @@ public sealed partial class QueryTab
         _sort = _ranSort;
         if (await RunSqlAsync(sql, record: false).ConfigureAwait(true) && held != GridSort.None && !_work.IsClosed)
         {
-            await _work.RunAsync(_ => SortHeldRowsAsync(held)).ConfigureAwait(true);
+            await _work.RunAsync(token => SortHeldRowsAsync(held, token)).ConfigureAwait(true);
         }
     }
 
-    private async Task<bool> SaveRowsOnceAsync(bool reread)
+    IRowEditView? IRowEditHost.View => _resultView;
+
+    EditedRows? IRowEditHost.Rows => _editing;
+
+    bool IRowEditHost.CanEdit => CanEditResult;
+
+    bool IRowEditHost.IsLocked => ResultLock is not null;
+
+    bool IRowEditHost.HasPendingEdits => HasPendingRows;
+
+    bool IRowEditHost.CanPreview => CanPreviewRows;
+
+    string IRowEditHost.EditedTable => EditedTable;
+
+    private string EditedTable => _editing?.Editor.Table?.Name ?? Title;
+
+    string IRowEditHost.ConnectionName => _session.Name;
+
+    EditRefusal? IRowEditHost.Refusal() => ResultRefusal();
+
+    // The session keeps no result, so there is no file to write before the save.
+    void IRowEditHost.SaveStarting()
     {
-        if (_resultView is not { } view || _editing is null || !view.CommitOpenEdit())
-        {
-            return false;
-        }
-
-        if (_saveBlocked || ResultLock is not null)
-        {
-            view.ShowEditRefusal(_saveBlocked ? EditRefusal.SaveBlocked.Instance : ResultRefusal()!);
-            return false;
-        }
-
-        if (!CanSaveRows || _editing is not { } editing)
-        {
-            return false;
-        }
-
-        var planned = editing.Edits.ToRowEdits();
-        IRowSave save;
-        try
-        {
-            save = editing.Plan(planned);
-        }
-        catch (TableProException exception)
-        {
-            await view.ShowSaveFailedAsync(exception.Error, incomplete: false).ConfigureAwait(true);
-            return false;
-        }
-
-        using (save)
-        {
-            return await RunRowSaveAsync(view, save, editing, planned, reread).ConfigureAwait(true);
-        }
     }
 
-    // The delete question comes at every Safe Mode level, as on a table tab, then the level's own.
-    private async Task<bool> RunRowSaveAsync(
-        IResultEditView view, IRowSave save, EditedRows editing, PlannedEdits planned, bool reread)
-    {
-        if (save.IsEmpty)
-        {
-            editing.Edits.Discard();
-            return true;
-        }
-
-        if (save.Gate == SaveGate.Refuse)
-        {
-            view.ShowEditRefusal(new EditRefusal.TableLocked(EditLock.ReadOnlyConnection));
-            return false;
-        }
-
-        var deletes = planned.Edits.Count(edit => edit is RowEdit.Delete);
-        if (deletes > 0
-            && !await view.ConfirmDeleteAsync(editing.Editor.Table?.Name ?? Title, deletes).ConfigureAwait(true))
-        {
-            return false;
-        }
-
-        var confirmed = save.Gate == SaveGate.Run;
-        if (save.Gate == SaveGate.Confirm)
-        {
-            if (!await view.ConfirmSaveAsync(_session.Name, save.Statements).ConfigureAwait(true))
-            {
-                view.ShowSaveCancelled();
-                return false;
-            }
-
-            confirmed = true;
-        }
-
-        // Asked while the tab closed or its rows went, the save no longer names what it was planned for.
-        if (!ReferenceEquals(editing, _editing) || !CanSaveRows)
-        {
-            return false;
-        }
-
-        RowSaveOutcome? outcome = null;
-        CoreError? failure = null;
-        // A save is not stopped halfway: a close waits for the server's answer and for what the answer changes here.
-        await _work.RunAsync(async _ =>
-        {
-            SetSavingRows(true);
-            try
-            {
-                (outcome, failure) = await EditedRows.RunSaveAsync(save, confirmed).ConfigureAwait(true);
-            }
-            finally
-            {
-                SetSavingRows(false);
-            }
-
-            if (outcome is RowSaveOutcome.Saved)
-            {
-                editing.Edits.Discard();
-            }
-            else if (outcome is RowSaveOutcome.Unknown)
-            {
-                _saveBlocked = true;
-                ResultEditsChanged();
-            }
-        }).ConfigureAwait(true);
-
-        // A tab that closed meanwhile says nothing more.
-        if (_work.IsClosed)
-        {
-            return outcome is RowSaveOutcome.Saved;
-        }
-
-        switch (outcome)
-        {
-            case RowSaveOutcome.Saved:
-                if (reread)
-                {
-                    await RereadAsync().ConfigureAwait(true);
-                }
-
-                return true;
-            case RowSaveOutcome.RolledBack rolledBack:
-                await view.ShowSaveFailedAsync(rolledBack.Error, incomplete: false).ConfigureAwait(true);
-                FocusEdit(view, planned, rolledBack.Edit);
-                return false;
-            case RowSaveOutcome.Unknown unknown:
-                await view.ShowSaveFailedAsync(unknown.Error, incomplete: true).ConfigureAwait(true);
-                FocusEdit(view, planned, unknown.Edit);
-                return false;
-            default:
-                if (failure is not null)
-                {
-                    await view.ShowSaveFailedAsync(failure, incomplete: false).ConfigureAwait(true);
-                }
-
-                return false;
-        }
-    }
-
-    private static void FocusEdit(IResultEditView view, PlannedEdits planned, int? edit)
-    {
-        if (EditedRows.RowOf(planned, edit) is { } row)
-        {
-            view.FocusRow(row);
-        }
-    }
-
-    private void SetSavingRows(bool saving)
-    {
-        IsSavingRows = saving;
-        _resultView?.ShowSaving(saving);
-        ResultEditsChanged();
-    }
+    void IRowEditHost.EditsChanged() => ResultEditsChanged();
 }

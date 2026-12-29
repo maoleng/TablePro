@@ -9,53 +9,61 @@ struct MCPClientSetupSheet: View {
     @State private var removeCandidate: MCPClientRow?
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            content
-            Divider()
-            footer
+        DialogScaffold(
+            String(localized: "Connect a Client"),
+            lead: String(localized: "Install adds TablePro to a client on this Mac. Select a client to see its settings and set it up by hand.")
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                notices
+                content
+            }
+        } actions: {
+            Button(String(localized: "Done")) { dismiss() }
+                .keyboardShortcut(.defaultAction)
+                .primaryActionStyle()
+                .accessibilityIdentifier("mcp-client-setup-done")
         }
-        .frame(width: 680, height: sheetHeight)
+        .fittedSheet(minWidth: 600, idealWidth: 680, minHeight: 480, idealHeight: sheetHeight)
         .onExitCommand { dismiss() }
         .task { await service.refresh() }
         // The sheet says "<Client> connected" from the client list, which updates only while a view polls it.
         .task { await manager.refreshClientsWhileShown() }
-        .confirmationDialog(
-            removeTitle,
-            isPresented: removeBinding,
-            titleVisibility: .visible,
-            presenting: removeCandidate
-        ) { row in
-            Button(String(localized: "Remove"), role: .destructive) {
+        .messageAlert($removeCandidate) { row in
+            .command(
+                String(format: String(localized: "Remove TablePro from “%@”?"), row.name),
+                message: removeMessage(for: row),
+                verb: String(localized: "Remove")
+            ) {
                 selection = row.id
                 Task { await service.remove(row.id) }
             }
-            Button(String(localized: "Cancel"), role: .cancel) {}
-        } message: { row in
-            Text(verbatim: removeMessage(for: row))
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(String(localized: "Connect a Client"))
-                .font(.title2.weight(.semibold))
-            Text(String(localized: "Install adds TablePro to a client on this Mac. Select a client to see its settings and set it up by hand."))
+    @ViewBuilder
+    private var notices: some View {
+        if service.isAppOnReadOnlyVolume {
+            NoticeLabel(String(localized: "TablePro is running from a disk image or a temporary location. Move it to the Applications folder first, then open it from there."))
                 .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if service.isAppOnReadOnlyVolume {
-                NoticeLabel(String(localized: "TablePro is running from a disk image or a temporary location. Move it to the Applications folder first, then open it from there."))
+        }
+        if let recovery = MCPServerRecovery(state: manager.state) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                NoticeLabel(Self.serverNotice(for: recovery))
                     .font(.callout)
-            }
-            if isServerDown {
-                NoticeLabel(String(localized: "The MCP server is not running, so clients you add cannot connect yet. Turn it on in Settings > MCP."))
-                    .font(.callout)
+                Spacer(minLength: 0)
+                Button(recovery.title) {
+                    recovery.perform()
+                }
+                .accessibilityIdentifier("mcp-client-setup-server-recovery")
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(20)
+    }
+
+    private static func serverNotice(for recovery: MCPServerRecovery) -> String {
+        switch recovery {
+        case .turnOn: String(localized: "The MCP server is off, so clients you add can't connect yet.")
+        case .tryAgain: String(localized: "The MCP server couldn't start, so clients you add can't connect yet.")
+        }
     }
 
     @ViewBuilder
@@ -97,6 +105,7 @@ struct MCPClientSetupSheet: View {
             }
         }
         .listStyle(.inset(alternatesRowBackgrounds: false))
+        .accessibilityLabel(String(localized: "Clients"))
         .onDeleteCommand {
             if let row = selectedRow, row.removeRoute != nil {
                 removeCandidate = row
@@ -117,9 +126,8 @@ struct MCPClientSetupSheet: View {
 
     @ViewBuilder
     private func contextMenu(for row: MCPClientRow) -> some View {
-        if let action = service.presentation(for: row).action, action != .copy {
+        if let action = service.presentation(for: row).action, action != .copy, !service.isAppOnReadOnlyVolume {
             Button(action.title) { perform(action, on: row) }
-                .disabled(service.isAppOnReadOnlyVolume)
         }
         if let snippet = row.snippet {
             Button(String(localized: "Copy Configuration")) { copy(snippet) }
@@ -127,9 +135,8 @@ struct MCPClientSetupSheet: View {
         if let commandLine = row.commandLine {
             Button(String(localized: "Copy Command")) { copy(commandLine) }
         }
-        if row.configPath != nil {
+        if canReveal(row) {
             Button(String(localized: "Show in Finder")) { reveal(row) }
-                .disabled(!canReveal(row))
         }
         if row.removeRoute != nil {
             Divider()
@@ -209,17 +216,7 @@ struct MCPClientSetupSheet: View {
         }
     }
 
-    private var footer: some View {
-        HStack {
-            Spacer()
-            Button(String(localized: "Done")) { dismiss() }
-                .keyboardShortcut(.defaultAction)
-                .accessibilityIdentifier("mcp-client-setup-done")
-        }
-        .padding(16)
-    }
-
-    // A SwiftUI sheet on macOS opens at its minimum size, so the size is fixed here and kept inside a short screen.
+    // The ideal height, kept inside a short screen; the list takes what the window gives it.
     private var sheetHeight: CGFloat {
         let available = (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame.height ?? 760
         return min(760, max(480, available - 80))
@@ -235,13 +232,6 @@ struct MCPClientSetupSheet: View {
 
     private var selectedRow: MCPClientRow? {
         selection.flatMap { service.row(id: $0) }
-    }
-
-    private var isServerDown: Bool {
-        switch manager.state {
-        case .stopped, .failed: true
-        case .starting, .running: false
-        }
     }
 
     private func perform(_ action: MCPClientRowAction, on row: MCPClientRow) {
@@ -278,11 +268,6 @@ struct MCPClientSetupSheet: View {
         }
     }
 
-    private var removeTitle: String {
-        guard let row = removeCandidate else { return "" }
-        return String(format: String(localized: "Remove TablePro from %@?"), row.name)
-    }
-
     private func removeMessage(for row: MCPClientRow) -> String {
         if row.removeRoute == .file, let file = row.configFileName {
             return String(
@@ -293,17 +278,6 @@ struct MCPClientSetupSheet: View {
             )
         }
         return String(format: String(localized: "%@ stops reaching your databases through TablePro."), row.name)
-    }
-
-    private var removeBinding: Binding<Bool> {
-        Binding(
-            get: { removeCandidate != nil },
-            set: { isPresented in
-                if !isPresented {
-                    removeCandidate = nil
-                }
-            }
-        )
     }
 }
 

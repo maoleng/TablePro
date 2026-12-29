@@ -52,6 +52,7 @@ extension AIChatViewModel {
         deleteStoredConversations(conversations.map(\.id))
         conversations.removeAll()
         conversationToRestore = nil
+        cancelMessageEdit()
         messages.removeAll()
         activeConversationID = nil
         clearError()
@@ -59,6 +60,8 @@ extension AIChatViewModel {
 
     func deleteConversation(_ id: UUID) {
         if activeConversationID == id {
+            // A reply still running would leave a card no one can answer, or fill the cleared transcript again.
+            cancelStream()
             AIProviderFactory.resetCopilotConversation(sessionId: sessionId)
         }
         deleteStoredConversations([id])
@@ -68,6 +71,7 @@ extension AIChatViewModel {
         }
         if activeConversationID == id {
             activeConversationID = nil
+            cancelMessageEdit()
             messages.removeAll()
         }
     }
@@ -101,6 +105,7 @@ extension AIChatViewModel {
         transcriptEpoch &+= 1
         transcriptLoad?.cancel()
         transcriptLoad = nil
+        cancelMessageEdit()
         messages = []
         activeConversationID = nil
         conversationToRestore = nil
@@ -128,6 +133,7 @@ extension AIChatViewModel {
             conversationToRestore = nil
         }
         conversation.messages = ChatToolCallRepair.settlingPendingApprovals(messages.map { $0.wireSnapshot })
+        conversation.permission = permission
         conversation.updateTitle()
 
         var summary = conversation

@@ -35,6 +35,10 @@ struct SSHProfileEditorView: View {
     var initialTOTPSecret: String?
     var onSave: ((SSHProfile) -> Void)?
     var onDelete: (() -> Void)?
+    // Settings lists remove a profile themselves, so their sheet offers Cancel and Save only.
+    var allowsDeletion = true
+    // Set in the connection editor, where this is a page of the sheet: Back leaves it, and it never sizes the sheet.
+    var page: ProfileEditorPage?
 
     @State private var draft = SSHProfileDraft()
     @State private var baseline = SSHProfileDraft()
@@ -49,6 +53,7 @@ struct SSHProfileEditorView: View {
     @State private var saveError: String?
     @State private var test = TestState.idle
     @State private var testTask: Task<Void, Never>?
+    @FocusState private var isNameFocused: Bool
 
     private var storage: SSHProfileStorage { .shared }
 
@@ -61,10 +66,11 @@ struct SSHProfileEditorView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        DialogScaffold(isStored ? String(localized: "Edit SSH Profile") : String(localized: "New SSH Profile")) {
             Form {
                 Section(String(localized: "Profile")) {
                     TextField(String(localized: "Name"), text: $draft.name, prompt: Text("My Server"))
+                        .focused($isNameFocused)
                         .accessibilityIdentifier("ssh-profile-name")
                 }
                 if secretReads.values.contains(.unreadable) {
@@ -82,12 +88,30 @@ struct SSHProfileEditorView: View {
                 )
             }
             .formStyle(.grouped)
-
-            Divider()
-            bottomBar
+        } auxiliary: {
+            footerStatus
+        } actions: {
+            DialogButtons(
+                primary: DialogAction(
+                    isStored ? String(localized: "Save") : String(localized: "Add"),
+                    isEnabled: draft.validationIssues.isEmpty,
+                    identifier: "ssh-profile-save",
+                    perform: saveProfile
+                ),
+                cancel: DialogAction(
+                    page == nil ? String(localized: "Cancel") : String(localized: "Back"),
+                    identifier: page == nil ? "ssh-profile-cancel" : "ssh-profile-back",
+                    perform: goBackOrDismiss
+                )
+            )
         }
-        .frame(minWidth: 520, idealWidth: 520, minHeight: 440, idealHeight: 560)
-        .onAppear(perform: load)
+        .profileEditorSize(isPage: page != nil)
+        .onAppear {
+            load()
+            // A sheet puts the keyboard in its first field; a page swapped into one has to ask.
+            if page != nil { isNameFocused = true }
+        }
+        .onChange(of: draft != baseline) { page?.onChangesUpdate($0) }
         .task {
             configEntries = await Task.detached { SSHConfigParser.parse() }.value
         }
@@ -99,30 +123,25 @@ struct SSHProfileEditorView: View {
         }
     }
 
-    private var bottomBar: some View {
-        DialogFooter {
-            if isStored {
-                Button(String(localized: "Delete Profile"), role: .destructive) {
-                    pendingDeletion = PendingProfileDeletion.make(kind: .ssh, id: profileId, name: baseline.trimmedName)
-                }
-                .disabled(usageUnknown)
-                .accessibilityIdentifier("ssh-profile-delete")
-                .profileDeletionAlert($pendingDeletion) { _ in deleteProfile() }
+    // Test and its result lead, as in the connection editor's footer.
+    @ViewBuilder private var footerStatus: some View {
+        Button(String(localized: "Test Connection"), action: testConnection)
+            .secondaryActionStyle()
+            .disabled(test == .running || !draft.server.validationIssues.isEmpty)
+            .fixedSize()
+            .accessibilityIdentifier("ssh-profile-test")
+        if isStored, allowsDeletion {
+            Button(String(localized: "Delete Profile…"), role: .destructive) {
+                pendingDeletion = PendingProfileDeletion.make(kind: .ssh, id: profileId, name: baseline.trimmedName)
             }
-            statusLabel
-        } actions: {
-            Button(String(localized: "Test Connection"), action: testConnection)
-                .disabled(test == .running || !draft.server.validationIssues.isEmpty)
-                .accessibilityIdentifier("ssh-profile-test")
-            Button(String(localized: "Cancel")) { dismiss() }
-                .keyboardShortcut(.cancelAction)
-                .accessibilityIdentifier("ssh-profile-cancel")
-            Button(isStored ? String(localized: "Save") : String(localized: "Create")) { saveProfile() }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!draft.validationIssues.isEmpty)
-                .accessibilityIdentifier("ssh-profile-save")
+            .secondaryActionStyle()
+            .disabled(usageUnknown)
+            .fixedSize()
+            .accessibilityIdentifier("ssh-profile-delete")
+            .profileDeletionAlert($pendingDeletion) { _ in deleteProfile() }
         }
-        .padding()
+        statusLabel
+            .layoutPriority(-1)
     }
 
     @ViewBuilder private var statusLabel: some View {
@@ -146,6 +165,7 @@ struct SSHProfileEditorView: View {
                 NoticeLabel(message, severity: .error)
                     .lineLimit(2)
                     .truncationMode(.tail)
+                    .help(message)
             case .idle:
                 if hasLoaded, draft != baseline, let issue = draft.validationIssues.first {
                     NoticeLabel(issue)
@@ -228,7 +248,7 @@ struct SSHProfileEditorView: View {
         }
         saveError = nil
         onSave?(record)
-        dismiss()
+        finish()
     }
 
     private func testConnection() {
@@ -255,11 +275,25 @@ struct SSHProfileEditorView: View {
         test = .idle
     }
 
+    private func goBackOrDismiss() {
+        if let page {
+            page.goBack()
+        } else {
+            dismiss()
+        }
+    }
+
+    // A page ends when its owner hears of the save or the delete.
+    private func finish() {
+        guard page == nil else { return }
+        dismiss()
+    }
+
     private func deleteProfile() {
         guard let stored = storage.profile(for: profileId) else {
             guard storage.lastLoadFailed else {
                 onDelete?()
-                dismiss()
+                finish()
                 return
             }
             saveError = ConnectionCountCopy.deleteFailedMessage
@@ -270,6 +304,6 @@ struct SSHProfileEditorView: View {
             return
         }
         onDelete?()
-        dismiss()
+        finish()
     }
 }

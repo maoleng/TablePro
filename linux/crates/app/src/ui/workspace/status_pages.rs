@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
@@ -6,6 +8,7 @@ use crate::ui::saved_queries_dialog::{SavedQueriesDialog, SavedQueriesDialogInit
 
 use super::{WorkspaceInput, WorkspaceModel};
 use crate::runtime::DeliverInput;
+use crate::ui::name_prompt::{NameCheck, NamePrompt};
 use crate::ui::plain_toast;
 
 #[derive(Debug)]
@@ -35,7 +38,7 @@ impl WorkspaceModel {
     /// In the window's toasts, which every session of the window shares.
     pub(super) fn add_toast(&self, toast: adw::Toast) {
         if let Some(shell) = self.shell.upgrade() {
-            shell.toast_overlay().add_toast(toast);
+            crate::ui::add_page_toast(&shell.toast_overlay(), toast);
         }
     }
 
@@ -44,7 +47,7 @@ impl WorkspaceModel {
         // GNOME HIG dismiss-only alert: "Close" reads cleaner than "OK"
         // (which implies acknowledgement of an action the user took)
         // and matches GNOME Settings' info-alert convention.
-        dialog.add_response("close", &crate::i18n::gettext("Close"));
+        dialog.add_response("close", &crate::i18n::gettext("_Close"));
         dialog.set_default_response(Some("close"));
         dialog.set_close_response("close");
         dialog.present(self.dialog_parent().as_ref());
@@ -69,6 +72,7 @@ impl WorkspaceModel {
             history: self.history.clone(),
             connections: self.storage.connections().clone(),
             preferred_connection: self.context.active.metadata().map(|metadata| metadata.id),
+            saved: self.saved_connections.clone(),
             revealer: self.file_revealer.clone(),
             tasks: self.tasks.clone(),
         });
@@ -87,11 +91,21 @@ impl WorkspaceModel {
         if self.alert_history_unavailable(&crate::i18n::gettext("Saved Queries Unavailable")) {
             return;
         }
+        let saved = self.history.saved();
+        let input = self.input.clone();
         let dialog = SavedQueriesDialog::new(SavedQueriesDialogInit {
-            store: self.history.store().map(|history| history.saved_queries()),
+            store: saved.as_ref().map(|saved| saved.saved_queries()),
+            folders: saved.as_ref().map(|saved| saved.saved_query_folders()),
             active_connection: self.context.active.metadata().map(|metadata| metadata.id),
+            saved: self.saved_connections.clone(),
             tasks: self.tasks.clone(),
             hold: self.context.hold.clone(),
+            share: Rc::new(move |subject| {
+                input.deliver(WorkspaceInput::Share {
+                    tab: None,
+                    subject: Box::new(subject),
+                });
+            }),
         });
         let input = self.input.clone();
         dialog.connect_query_chosen(move |_, destination, text| {
@@ -164,37 +178,19 @@ impl WorkspaceModel {
             return;
         }
 
-        let dialog = adw::AlertDialog::new(Some(&crate::i18n::gettext("Save Query")), None);
-        let entry = adw::EntryRow::builder()
-            .title(crate::i18n::gettext("Name"))
-            .activates_default(true)
-            .build();
-        entry.set_text(&suggested_query_name(&query));
-        let group = adw::PreferencesGroup::new();
-        group.add(&entry);
-        dialog.set_extra_child(Some(&group));
-        dialog.add_response("cancel", &crate::i18n::gettext("Cancel"));
-        dialog.add_response("save", &crate::i18n::gettext("Save"));
-        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
-        dialog.set_default_response(Some("save"));
-        dialog.set_close_response("cancel");
-        crate::ui::name_entry::require_name(&dialog, "save", &entry);
-
+        let prompt = NamePrompt::new(
+            &crate::i18n::gettext("Save Query"),
+            &crate::i18n::gettext("_Save"),
+            &suggested_query_name(&query),
+            NameCheck::not_blank,
+        );
         let input = self.input.clone();
-        dialog.connect_response(None, move |_, response| {
-            if response != "save" {
-                return;
-            }
-            let name = entry.text().to_string();
-            if name.trim().is_empty() {
-                return;
-            }
+        prompt.present(self.dialog_parent().as_ref(), move |name| {
             input.deliver(WorkspaceInput::SaveQueryNamed {
                 name,
                 query: query.clone(),
             });
         });
-        dialog.present(self.dialog_parent().as_ref());
     }
 
     pub(super) fn on_save_query_named(&self, name: String, query: String) {
@@ -207,7 +203,7 @@ impl WorkspaceModel {
         let new_query = tablepro_storage::saved_queries::NewSavedQuery {
             name,
             query,
-            connection_id: metadata.id,
+            connection_id: Some(metadata.id),
             connection_name: metadata.name,
         };
         self.save_named_query(new_query, false);
@@ -223,8 +219,8 @@ impl WorkspaceModel {
                 "A saved query already uses this name. Replacing it will overwrite its SQL.",
             )),
         );
-        dialog.add_response("cancel", &crate::i18n::gettext("Cancel"));
-        dialog.add_response("replace", &crate::i18n::gettext("Replace"));
+        dialog.add_response("cancel", &crate::i18n::gettext("_Cancel"));
+        dialog.add_response("replace", &crate::i18n::gettext("_Replace"));
         dialog.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
@@ -242,9 +238,9 @@ impl WorkspaceModel {
         // The save lands even when the workspace is gone by then; only
         // its toast is dropped. A database still opening is waited for.
         let input = self.input.clone();
-        let (ready, availability) = (self.history.ready_store(), self.history.availability());
+        let (ready, availability) = (self.history.ready_saved(), self.history.availability());
         crate::runtime::spawn_held(&self.tasks, &*self.context.hold, async move {
-            let Some(store) = ready.await.map(|history| history.saved_queries()) else {
+            let Some(store) = ready.await.map(|saved| saved.saved_queries()) else {
                 let reason = availability.borrow().failure().map(str::to_owned).unwrap_or_default();
                 input.deliver(WorkspaceInput::ShowAlert {
                     title: crate::i18n::gettext("Could Not Save Query"),
@@ -333,7 +329,7 @@ mod tests {
         assert_eq!(test.hold.live(), 1, "the save started without holding the process");
         wait_until(WAIT, || test.hold.live() == 0).expect("the hold to end");
 
-        let store = history.store().expect("the query database").saved_queries();
+        let store = history.saved().expect("the saved queries").saved_queries();
         let listing = test.services.tasks.spawn_task(async move { store.list(None).await });
         let saved = finish_on_main(WAIT, listing)
             .expect("the list to load")
@@ -357,7 +353,7 @@ mod tests {
             wait_until(WAIT, || test.hold.live() == 0).expect("save complete");
         };
         let read = || {
-            let store = test.services.history().store().expect("history").saved_queries();
+            let store = test.services.history().saved().expect("saved queries").saved_queries();
             let reading = test.services.tasks.spawn_task(async move { store.list(None).await });
             finish_on_main(WAIT, reading)
                 .expect("read complete")
@@ -391,14 +387,14 @@ mod tests {
         test.workspace()
             .with_model(|model| model.on_save_query_named("Orders".to_owned(), "SELECT 1".to_owned()));
         wait_until(WAIT, || favorites.names() == ["Orders"]).expect("saved query listed");
-        let store = history.store().expect("history").saved_queries();
+        let store = history.saved().expect("saved queries").saved_queries();
         let work = test.services.tasks.spawn_task(async move {
             let saved = store.list(None).await.expect("list");
             store.rename(saved[0].id, "Renamed").await.expect("rename");
         });
         finish_on_main(WAIT, work).expect("rename finished").expect("task");
         wait_until(WAIT, || favorites.names() == ["Renamed"]).expect("external rename listed");
-        let store = history.store().expect("history").saved_queries();
+        let store = history.saved().expect("saved queries").saved_queries();
         let work = test.services.tasks.spawn_task(async move {
             let saved = store.list(None).await.expect("list");
             store.delete(saved[0].id).await.expect("delete");
@@ -474,11 +470,16 @@ mod tests {
             .with_model(|model| model.on_save_query_named("Orders".to_owned(), "SELECT 1".to_owned()));
         wait_until(WAIT, || favorites.names() == ["Orders"]).expect("the saved query to be listed");
 
+        let owner = test.workspace().connection_id();
         shell.create_folder("Reports".to_owned(), None);
-        wait_until(WAIT, || favorites.folder_destinations().len() == 1).expect("the folder to be listed");
-        let folder = favorites.folder_destinations()[0].0;
-        let store = test.services.history().store().expect("history").saved_query_folders();
-        let owner = test.workspace().connection_id().expect("connection");
+        wait_until(WAIT, || favorites.folder_destinations(owner).len() == 1).expect("the folder to be listed");
+        let folder = favorites.folder_destinations(owner)[0].0;
+        let store = test
+            .services
+            .history()
+            .saved()
+            .expect("saved queries")
+            .saved_query_folders();
         let work = test
             .services
             .tasks
@@ -487,17 +488,17 @@ mod tests {
             .expect("created")
             .expect("task")
             .expect("folder");
-        wait_until(WAIT, || favorites.folder_destinations().len() == 2).expect("external folder listed");
+        wait_until(WAIT, || favorites.folder_destinations(owner).len() == 2).expect("external folder listed");
         assert!(
             favorites
-                .folder_destinations()
+                .folder_destinations(owner)
                 .contains(&(child, "/Reports/Monthly".to_owned()))
         );
         shell.move_favorite(favorites.ids()[0], Some(child));
         wait_until(WAIT, || favorites.folder_of_first_query() == Some(child)).expect("the query filed in it");
 
         shell.delete_folder(folder);
-        wait_until(WAIT, || favorites.folder_destinations().is_empty()).expect("the folder to go");
+        wait_until(WAIT, || favorites.folder_destinations(owner).is_empty()).expect("the folder to go");
         assert_eq!(favorites.names(), ["Orders"], "the query went with its folder");
         assert_eq!(favorites.folder_of_first_query(), None);
     }

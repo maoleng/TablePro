@@ -31,4 +31,28 @@ pub enum DraftProblem {
     EmptyForeignKeyName,
     #[error("foreign key {0} pairs a different number of columns on each side")]
     ForeignKeyColumnMismatch(String),
+    /// Longer than the server takes, on an engine that commits each
+    /// statement and would refuse the name after it made the rest.
+    #[error("the name {0} is longer than the server takes")]
+    NameTooLong(String),
+}
+
+impl DraftProblem {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::EmptyTableName => "draft.empty_table_name",
+            Self::NoColumns => "draft.no_columns",
+            Self::EmptyColumnName => "draft.empty_column_name",
+            Self::DuplicateColumnName(_) => "draft.duplicate_column_name",
+            Self::EmptyColumnType(_) => "draft.empty_column_type",
+            Self::NullablePrimaryKey(_) => "draft.nullable_primary_key",
+            Self::NoPrimaryKey => "draft.no_primary_key",
+            Self::ColumnInUse { .. } => "draft.column_in_use",
+            Self::EmptyIndexName => "draft.empty_index_name",
+            Self::IndexWithoutKeys(_) => "draft.index_without_keys",
+            Self::EmptyForeignKeyName => "draft.empty_foreign_key_name",
+            Self::ForeignKeyColumnMismatch(_) => "draft.foreign_key_column_mismatch",
+            Self::NameTooLong(_) => "draft.name_too_long",
+        }
+    }
 }

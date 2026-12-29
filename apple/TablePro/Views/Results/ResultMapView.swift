@@ -35,6 +35,7 @@ struct ResultMapView: View {
     let dataRevision: Int
     let displayRevision: Int
     let onSelectRow: (RowID?) -> Void
+    var onShowData: (@MainActor () -> Void)?
 
     @State private var state = ResultPaneProjectionState<ResultMapProjection, ResultMapProjectionKey>()
     @State private var fitToken = 0
@@ -79,41 +80,27 @@ struct ResultMapView: View {
 
     @ViewBuilder
     private var content: some View {
-        if tableRows.rows.isEmpty {
-            UnavailableStateView(
-                String(localized: "No Data"),
-                systemImage: "map",
-                description: Text(String(localized: "Execute a query to map its loaded rows."))
-            )
-        } else if resolved == nil {
-            UnavailableStateView(
-                String(localized: "No Spatial Column"),
-                systemImage: "map",
-                description: Text(String(localized: "A map needs a geometry or geography column. This result has none."))
-            )
+        if let unavailable = ResultViewState.map(
+            hasRows: !tableRows.rows.isEmpty,
+            hasSpatialColumn: resolved != nil,
+            emptyReason: shownProjection.flatMap { $0.isEmpty ? $0.diagnostics.emptyReason : nil }
+        ) {
+            StatePane(unavailable.paneState(showData: onShowData.map(ResultViewState.showData)))
         } else if let projection = shownProjection {
-            if projection.isEmpty {
-                UnavailableStateView {
-                    Label(String(localized: "Nothing to Draw"), systemImage: "map")
-                } description: {
-                    Text(projection.diagnostics.emptyReason)
+            // Old shapes stay up during a rebuild; their row ids index the old rows, so they take no click or selection meanwhile.
+            let isCurrent = state.isCurrent(for: projectionKey)
+            ResultMapCanvas(
+                projection: projection,
+                projectionToken: state.key.hashValue,
+                selectedRowIDs: isCurrent ? selectedRowIDs : [],
+                fitToken: fitToken,
+                onSelect: { rowID in
+                    guard isCurrent else { return }
+                    onSelectRow(rowID)
                 }
-            } else {
-                // Old shapes stay up during a rebuild; their row ids index the old rows, so they take no click or selection meanwhile.
-                let isCurrent = state.isCurrent(for: projectionKey)
-                ResultMapCanvas(
-                    projection: projection,
-                    projectionToken: state.key.hashValue,
-                    selectedRowIDs: isCurrent ? selectedRowIDs : [],
-                    fitToken: fitToken,
-                    onSelect: { rowID in
-                        guard isCurrent else { return }
-                        onSelectRow(rowID)
-                    }
-                )
-                .accessibilityIdentifier("result-map")
-                .accessibilityLabel(accessibilityLabel(for: projection))
-            }
+            )
+            .accessibilityIdentifier("result-map")
+            .accessibilityLabel(accessibilityLabel(for: projection))
         } else {
             ProgressView()
                 .controlSize(.small)
@@ -124,15 +111,12 @@ struct ResultMapView: View {
     // MKMapView reports as an image with no overlay children (measured), so the map is one element and the grid stays the rows.
     private func accessibilityLabel(for projection: ResultMapProjection) -> String {
         let base = String(
-            format: String(localized: "Map of %1$d shapes from %2$d rows."),
-            projection.diagnostics.drawnShapes,
-            projection.diagnostics.drawnRows
+            format: String(localized: "Map of %1$@ from %2$@."),
+            ItemCountPhrase.shapes(projection.diagnostics.drawnShapes),
+            ItemCountPhrase.rows(projection.diagnostics.drawnRows)
         )
         guard !selectedRowIDs.isEmpty else { return base }
-        return base + " " + String(
-            format: String(localized: "%d rows selected."),
-            selectedRowIDs.count
-        )
+        return base + " " + ItemCountPhrase.selectedRows(selectedRowIDs.count)
     }
 
     // MARK: - Projection

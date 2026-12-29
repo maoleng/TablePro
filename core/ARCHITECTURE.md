@@ -1,6 +1,10 @@
 # Architecture
 
-The shared core is the Rust workspace's UI-free crates under `core/crates`: the domain types and the driver contract, one crate per database engine, the network and SSH transports, sessions, storage, the MCP server, the AI client, and the library other languages load. Each platform's app builds on them with a native UI: the GTK app in `linux/` directly, the Windows app in `windows/` through `ffi`, and the Swift app through `ffi` one slice at a time ([ADR 0001](docs/decisions/0001-shared-core.md), [ADR 0010](docs/decisions/0010-macos-on-the-core.md)). `linux/ARCHITECTURE.md` covers the Linux app.
+The shared core is the part of TablePro without a UI: the database drivers, connections, storage, sync, the MCP server and the AI client. It's a set of Rust crates in `core/crates`.
+
+Each app builds its own native UI on top. The Linux app uses the crates directly. The Windows and Android apps load them as one library, through the `ffi` crate. The Apple apps load `ffi` too, and move to the core one part at a time ([0001](docs/decisions/0001-shared-core.md), [0010](docs/decisions/0010-macos-on-the-core.md)).
+
+[`linux/ARCHITECTURE.md`](../linux/ARCHITECTURE.md) covers the Linux app. Numbers such as 0001 are decisions in `docs/decisions/`, which say why something is the way it is.
 
 ## Crate layout
 
@@ -10,28 +14,43 @@ Cargo.toml, Cargo.lock             the workspace, at the top of the repository, 
 core/crates/
 ├── core/                          domain types and the driver contract, no GUI deps
 ├── net/                           direct TCP transport and rustls client configs
+├── process/                       the login shell's environment, tool lookup, pseudo-terminals and the one place a
+│                                  process starts
 ├── ssh/                           system OpenSSH transport and askpass helper (Unix); in-process transport on russh
 ├── session/                       connect, sessions, health monitor, operation runner
 ├── storage/                       saved connections, history, drafts, credentials, file persistence
+├── records/                       synced records: kinds, ids, wire schemas, field classes, the merge, the CloudKit projection
 ├── foreign-import/                connections and saved queries read from other apps' files, and their review
 ├── ai/                            the AI assistant's providers, prompts and replies
-├── account/                       the TablePro account: sign-in, device, entitlement and the feature gate
+├── account/                       the TablePro account: sign-in, device, entitlement, the feature gate and the policy gate
+├── cloud-api/                     tablepro-cloud's /v2 client, generated from the vendored document
+├── keys/                          end-to-end keys for TablePro Sync: suite tp1, key objects, wraps, envelopes
+├── sync/                          the sync engine for TablePro Sync and iCloud, its state file and the key flows
+│   └── testing/                   dev-only fakes: the /v2 server, CloudKit, the device store, the state file, the key flows
+├── sync-host/                     one app's running sync over its stores: the engines, routing, moves, secrets, Team Library
 ├── mcp/                           the MCP server: transport, token and tools
 ├── cli/                           the tablepro command line: parsing, the MCP client and the output formats
-├── ffi/                           the library C# and Swift load: one UniFFI API and the grid's C ABI
-├── bindgen/                       uniffi-bindgen-swift, which writes the Swift bindings from a built ffi
+├── terminal/                      the terminal engine: VT state, sessions, frames and a connection's own client
+├── ghostty-vt-sys/                libghostty-vt built with Zig from sha256-locked sources, and its bindings
+├── sqlite-dialect/                SQLite's dialect, DDL, dump and catalog reads, for files and for libSQL servers
+├── sqlcipher-sys/                 SQLCipher compiled on aws-lc: the SQLite of Linux and Windows, empty on Apple targets
+├── ffi/                           the library C#, Swift and Kotlin load: one UniFFI API, the grid's and the terminal's C ABI
+├── bindgen/                       uniffi's generators, which write the Swift and Kotlin bindings from a built ffi
 ├── test-fixtures/                 dev-only container fixtures with a generated PKI
 ├── test-support/                  dev-only fakes and the conformance suites
 └── drivers/
     ├── postgres/                  tokio-postgres
     ├── mysql/                     sqlx-mysql, MySQL and MariaDB
     ├── sqlite/                    sqlx-sqlite
+    ├── libsql/                    libSQL servers and Turso, Hrana over hyper
     ├── duckdb/                    duckdb, with DuckDB compiled in
     ├── mssql/                     tiberius
+    ├── oracle/                    oracledb, Oracle's own thin client
     ├── clickhouse/                clickhouse over hyper
     ├── cassandra/                 scylla, Cassandra and ScyllaDB
     ├── redis/                     redis-rs
-    └── mongodb/                   the mongodb crate
+    ├── mongodb/                   the mongodb crate
+    └── hana/                      SAP HANA, through a helper program
 ```
 
 ## Dependency graph
@@ -39,120 +58,163 @@ core/crates/
 | Crate | Depends on |
 |---|---|
 | `core` | no workspace crate |
-| `net`, `storage` | `core` |
-| `ssh` | `core`, and `net` with its `in-process` feature |
+| `net` | `core` |
+| `storage` | `core`; `sqlcipher-sys` on Linux, Windows and Android |
+| `process` | no workspace crate |
+| `ssh` | `core`, `process`, and `net` with its `in-process` feature |
 | `foreign-import` | `core`, `storage` |
-| `drivers/postgres`, `drivers/mysql`, `drivers/mssql`, `drivers/clickhouse`, `drivers/cassandra`, `drivers/redis`, `drivers/mongodb` | `core`, `net` |
-| `drivers/sqlite`, `drivers/duckdb` | `core` |
-| `session` | `core`, `net`, `ssh`, `storage` |
+| `records` | `core`, `storage` |
+| `drivers/postgres`, `drivers/mysql`, `drivers/mssql`, `drivers/oracle`, `drivers/clickhouse`, `drivers/cassandra`, `drivers/redis`, `drivers/mongodb` | `core`, `net` |
+| `sqlite-dialect` | `core` |
+| `drivers/libsql` | `core`, `net`, `sqlite-dialect` |
+| `drivers/sqlite` | `core`, `sqlite-dialect`; `sqlcipher-sys` on Linux, Windows and Android |
+| `drivers/duckdb` | `core` |
+| `drivers/hana` | `core`, `process` |
+| `session` | `core`, `net`, `process`, `ssh`, `storage` |
 | `mcp` | `core`, `session`, `storage`; `net` on Windows |
 | `cli` | no workspace crate |
+| `ghostty-vt-sys`, `sqlcipher-sys` | no workspace crate |
+| `terminal` | `core`, `process`; `ghostty-vt-sys` on macOS, Linux and Windows |
 | `ai` | `core`, `net` |
-| `account` | `core`, `storage` |
-| `ffi` | `account`, `ai`, `cli`, `core`, `mcp`, `net`, `session`, `ssh`, `storage`, and every driver behind its default `engines` feature |
+| `cloud-api` | no workspace crate |
+| `account` | `cloud-api`, `core`, `storage` |
+| `keys` | no workspace crate |
+| `sync` | `account`, `cloud-api`, `core`, `keys`, `records`, `storage` |
+| `sync/testing` (`tablepro-sync-testing`) | `keys`, `records`, `sync` |
+| `sync-host` | `account`, `core`, `keys`, `records`, `session`, `ssh`, `storage`, `sync` |
+| `ffi` | `account`, `ai`, `cli`, `core`, `foreign-import`, `keys`, `mcp`, `net`, `process`, `records`, `session`, `ssh`, `storage`, `sync`, `sync-host`, every driver behind its default `engines` feature, and `terminal` behind its `terminal` feature |
 | An app, such as `linux/crates/app` | every crate above, and its platform crate |
 
-Rules, enforced by review:
+The rules behind the table:
 
-- `core` depends on **no other workspace crate**. It holds the domain types and the driver contract, and no I/O beyond the traits and the file identity the file engines share.
-- `net` and `storage` depend on `core` only, and `ssh` on `core` and, for the in-process transport's first dial, `net`.
-- `foreign-import` depends on `core` and `storage`. It reads other apps' files and never a platform service: a keychain, Credential Manager, the Secret Service, DPAPI or an installed-app lookup comes in through `ForeignHost`.
-- Each `drivers/<engine>` crate depends on `core`, and on `net` when it speaks TLS or dials TCP. **Drivers never depend on each other, on `session` or on `ssh`.**
-- `session` depends on `core`, `net`, `ssh` and `storage`, and on no driver outside its tests: it reaches drivers through `DriverRegistry`, and SSH through the `SshTunnels` the app passes in. Its Docker tests take `tablepro-driver-postgres`, `tablepro-driver-redis` and `tablepro-driver-mongodb` as dev-dependencies.
-- `mcp` depends on `core`, `session` and `storage`, on `net` on Windows for a peer's user, and on no driver outside its tests. It reaches the windows and the user through the `McpHost` trait the app implements.
-- `cli` depends on no workspace crate: it speaks to the app's MCP server over HTTP and reaches the port, the token and the app's state through the `Host` trait the app implements ([0018](docs/decisions/0018-command-line.md)).
-- `ai` depends on `core` and `net`. It speaks the providers' protocols and builds the prompts from what the app hands it; the app decides what a prompt may carry.
-- `account` depends on `core` and `storage`. It reaches the browser, the keyring and the machine ID through what the app passes in ([0016](docs/decisions/0016-tablepro-accounts.md)).
-- `ffi` stands in for an app outside Rust: it names every driver and passes the host's services in. No other core crate depends on it.
-- No core crate depends on a GUI toolkit or on a platform crate. An app, or `ffi` for one outside Rust, is the only crate that names every driver.
-- `test-support` and `test-fixtures` are dev-dependencies, with one exception: `session` takes `test-support` as an optional dependency behind its `fakes` feature, which only an app's dev-dependencies turn on.
+- **`core` depends on no other crate.** It has the domain types and the driver contract, and does no I/O beyond the traits and the file identity that file engines share.
+- **A driver depends on `core`**, on `net` when it uses TLS or TCP, and on `process` when it starts a program. Drivers never depend on each other, on `session` or on `ssh`.
+- **`session` names no driver.** It finds them through `DriverRegistry`, and gets SSH through the `SshTunnels` the app passes in. Only an app, or `ffi` for an app outside Rust, names every driver.
+- **`process` is the only place that starts a program.** It looks tools up on the PATH of the person's login shell. Clippy refuses a `Command` made anywhere else ([0131](docs/decisions/0131-tools-are-found-through-the-login-shell-environment.md)).
+- **`keys` does no I/O**, so the encryption can be tested on its own ([0056](docs/decisions/0056-end-to-end-keys-per-account-and-device.md)).
+- **No core crate depends on a GUI toolkit or a platform crate.** What a platform does its own way comes in through a trait ([Platforms](#platforms)).
+- **`test-support`, `test-fixtures` and `sync/testing` are for tests only.** The one exception is `session`, which takes `test-support` behind its `fakes` feature.
 
-Consequences:
-
-- Adding a driver does not touch `core`, `session`, `storage` or any other driver, unless it is the first engine of its data model ([Linux ADR 0021](../linux/docs/decisions/0021-engines-without-sql.md)).
-- Drivers are tested against `core` traits without pulling a GUI.
+So a new driver leaves `core`, `session`, `storage` and the other drivers alone, unless it's the first engine with its kind of data ([Linux 0021](../linux/docs/decisions/0021-engines-without-sql.md)).
 
 ## Platforms
 
-Every core crate builds for Linux, Windows (x64 and Arm64) and macOS; `.github/workflows/core.yml` checks them and runs `tablepro-core`'s tests on Windows and macOS. What a platform does its own way reaches the core in one of two forms.
+Every crate builds for Linux, macOS and Windows on x64 and Arm64. `.github/workflows/core.yml` checks that, and that `ffi` builds for Android with the engines Android starts with.
 
-A value or a trait the app passes in:
+An app passes in what only it can do:
 
-| Seam | Linux app | An app through `ffi` |
-|---|---|---|
-| `StoragePaths` | `tablepro_linux_platform::storage_paths`, GLib's XDG directories | `HostConfig.storage_dir`, one folder for every root |
-| `SecretVault` and `SecretItems`, labelled through `SecretLabeler` and `SecretItemLabeler` | `tablepro_linux_platform::SecretStore`, the Secret Service through oo7 | `Core::with_system_secrets`, the platform's store the core reaches itself (below); `HostSecrets`, a callback interface, for a host with a store of its own |
-| `SshTunnels` | `tablepro_ssh::SshServices`, the system OpenSSH client | `tablepro_ssh::InProcessSsh`, behind `tablepro-session`'s `in-process-ssh` feature ([ADR 0009](docs/decisions/0009-in-process-ssh-on-windows.md)) |
-| `ProcessHold` | `gio::Application::hold` | none |
-| `RefreshTokenVault`, `BrowserLauncher`, `MachineId` and `AppClient` (`tablepro-account`) | the keyring through `SecretStore`, `gtk::UriLauncher`, `MachineId::derive` of what `tablepro_linux_platform::read_machine_id` reads, `AppClient::LINUX` | the Core's secret store, the `HostBrowser` callback, `MachineId::derive_machine_guid` of the registry's MachineGuid, `AppClient::WINDOWS` ([ADR 0026](docs/decisions/0026-the-windows-app-signs-in-through-the-ffi.md)) |
-| `Host` (`tablepro-cli`) | `LinuxHost` in the app crate: the port and switch from GSettings, the token read from the keyring, `NameHasOwner` for a running app, each connection's peer checked by `Host::verify_peer` through `tablepro_net::loopback_peer_is_ours` | `WindowsHost` in `ffi`'s `command_line`, for the `tablepro-cli` program: the port and switch from the app's `settings.json`, the token read from Credential Manager, the app's process id from the `runtime\app.lock` it holds, each peer checked to be that process through `tablepro_net::loopback_peer_process` ([0036](docs/decisions/0036-mcp-and-the-command-line-through-the-ffi.md)) |
-| `McpHost` (`tablepro-mcp`) | `GtkMcpHost` in the app crate: sessions from the session registry, the write question in the connection's window | `ffi`'s own: sessions `connect_saved` opened, and the `McpAppHost` callback to open a connection and ask about a write ([0036](docs/decisions/0036-mcp-and-the-command-line-through-the-ffi.md)) |
-| `ForeignAppDirs` and `ForeignHost` (`tablepro-foreign-import`) | `tablepro_linux_platform::foreign_app_dirs`, the host's XDG directories inside a Flatpak, and `PlainHost`: no other app's store | `ForeignAppDirsArg` from the app; on Windows `ffi`'s own host with the user's DPAPI and Credential Manager's generic credentials ([0033](docs/decisions/0033-foreign-import-and-result-editing-through-the-ffi.md), [0039](docs/decisions/0039-dbx-passwords-from-its-key.md)), elsewhere `PlainHost` |
+| Trait or value | What the app provides |
+|---|---|
+| `StoragePaths` | The folders for data, settings, state and cache |
+| `SecretVault`, `SecretItems` | A place for passwords, such as the Secret Service on Linux. On Windows the core uses Credential Manager itself |
+| `SshTunnels` | How SSH runs: the system's OpenSSH on Linux, in process on Windows ([0009](docs/decisions/0009-in-process-ssh-on-windows.md)) |
+| `ProcessHold` | A way to keep the app running until a save or a close is done |
+| `BrowserLauncher`, `WebAuthenticator`, `RefreshTokenVaults`, `MachineId`, `ServerSettings` | What signing in needs ([0016](docs/decisions/0016-tablepro-accounts.md)) |
+| `McpHost` | Opening a connection for an AI client and asking about a write ([0036](docs/decisions/0036-mcp-and-the-command-line-through-the-ffi.md)) |
+| `Host` in `cli` | The port, the token and whether the app is running, for the `tablepro` command |
+| `CloudKitTransport` | iCloud, from the Apple apps ([0054](docs/decisions/0054-one-sync-engine-in-the-core-for-tablepro-sync-and-icloud.md)) |
+| `HostDeviceStore`, `HostSettings`, `DeviceSecrets` | The device's keys, settings and secrets for sync |
+| `ForeignAppDirs`, `ForeignHost` | Where other apps keep their files and passwords, for import ([0033](docs/decisions/0033-foreign-import-and-result-editing-through-the-ffi.md)) |
 
-A `cfg` split inside a crate:
+The rest is a `cfg` split inside a crate:
 
 | What | Linux | macOS | Windows |
 |---|---|---|---|
 | `FileIdentity` and the descriptors that hold a file (`tablepro-core`) | device and inode, `/proc/self/fd` | device and inode, `/dev/fd` read with fstat | volume and file index; a claim alone holds the file |
 | The private safe write (`tablepro-storage`) | temporary 0600 file, fsync, rename, directory fsync | the same | temporary file, fsync, rename |
 | `TCP_USER_TIMEOUT` (`tablepro-net`) | set | not set | not set |
-| SQLite | the distribution's | bundled | bundled |
+| SQLite | SQLCipher, compiled in ([0150](docs/decisions/0150-linux-and-windows-link-sqlcipher.md)) | the system's | the same as Linux |
 | DuckDB's file lock while a file is replaced | fcntl | fcntl | LockFileEx |
 | SQL Server integrated login | MIT Kerberos, behind the `kerberos` feature | the system's GSS framework, behind the `kerberos` feature | SSPI, NTLM only (winauth) |
-| `ffi`'s system secret store | none | none | Credential Manager, generic credentials named `TablePro/connection/<id>/<kind>`, `TablePro/<item>`, `TablePro/account/<sign-in key>/refresh-token` and the MCP token per data folder, `TablePro/mcp-token/<folder digest>`; a secret over a credential's 2,560 bytes goes on in `<name>/1`, `<name>/2`, each part carrying a `TablePro_Parts` attribute with its write, part count and length (`credential_parts`) |
+| `ffi`'s system secret store | none | none | Credential Manager, under names that start with `TablePro/`; a secret too big for one entry goes on in the next ([0088](docs/decisions/0088-windows-keeps-profile-secrets-in-credential-manager.md)) |
 | The account's machine ID (`ffi`) | not read | not read | `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`, from the 64-bit view |
+| The OS user an install ID names (`tablepro-account`, ADR 0097) | the uid, `getuid` | the same | the SID of the process token |
 | OpenSSH transport, askpass helper | yes | yes | not built |
 | The in-process SSH transport's agent | `SSH_AUTH_SOCK` | `SSH_AUTH_SOCK` | `SSH_AUTH_SOCK`, else `\\.\pipe\openssh-ssh-agent`, then Pageant |
 | A server's own Unix-domain socket (`tablepro_net::LocalSocketTransport`, `NetworkOption::LocalSocket`) | yes | yes | not built: no engine offers one |
 | MySQL's and MongoDB's relay for an in-process route (`tablepro_net::PrivateListener`) | a Unix socket in a 0700 directory | the same | a loopback port that serves this process, from `GetExtendedTcpTable` |
 | Cassandra's loopback relay | serves this user, from `/proc/net/tcp` | serves no one | serves this process, from `GetExtendedTcpTable` |
+| A terminal client's relay through the session's SSH (`tablepro_net::ClientRelay`, [0143](docs/decisions/0143-a-windows-client-through-an-ssh-tunnel-dials-a-relay-of-its-own.md)) | not used by the FFI | not used: the app holds its own relays | serves the client's ConPTY job, from `GetExtendedTcpTable` and `IsProcessInJob` |
 | The MCP server's peer (`tablepro-mcp`) | this user's, from `/proc/net/tcp` and `/proc/net/tcp6` | any | this user's, the owning process's token user from `GetExtendedTcpTable` |
+| A shell on the tunnel's SSH host (`tablepro-ssh`, [0144](docs/decisions/0144-a-terminal-opens-a-shell-on-the-ssh-host-of-a-session-s-tunnel.md)) | `ssh -tt` as a client of the session's master | the same, not used: the app opens the channel on its own SSH session and hands it to `TerminalAppShell`; iOS has none | a channel of the in-process session |
+| A pseudo-terminal (`tablepro-process`) | pty-process; the child's descriptors from 3 up marked close-on-exec | pty-process; iOS has none | ConPTY: `conpty.dll` by absolute path beside `OpenConsole.exe`, else kernel32's, in a kill-on-close job |
+| libghostty-vt (`ghostty-vt-sys`) | static, glibc 2.43 floor, plus `libm` | static, macOS 13.0 floor; not built for iOS | `ghostty-vt-static.lib` plus `ntdll`, built with MSVC |
+| A client's credential files (`tablepro-terminal`) | 0600 files in a per-session folder under a 0700 root the user owns | the same | the same layout, each folder and file made with a protected DACL that allows this account alone |
+| The tool environment (`tablepro-process`) | the login shell's from the user database, read once through a fixed probe; a Flatpak without the `org.freedesktop.Flatpak` talk-name reads none and searches the sandbox's PATH | the same; iOS has none | the process's own |
 
-Each boundary error has a stable `code()`, such as `driver.timeout` or `ssh.host_key_changed`, so a UI outside Rust can word it from the code and the variant's fields. The core holds no translation; `linux/docs/error-handling.md` has the error types and how the Linux app words them.
+Android follows the Linux column for `FileIdentity`, `TCP_USER_TIMEOUT` and SQLite, and iOS for processes and pseudo-terminals: it has none. It offers no Unix-domain socket of a server. It differs from every other platform in five places, all in `ffi`'s `android.rs` or beside a `cfg` for it:
+
+- The app calls `CoreLibrary.start` with its `Context` first. The DNS lookup behind `mongodb+srv` needs it, and the core's threads stay attached to the Java VM.
+- The app hands over the phone's certificate authorities ([0156](docs/decisions/0156-android-checks-certificates-against-authorities-the-app-hands-over.md)).
+- The SSH hosts the user trusts are in `ssh/known_hosts` in the storage folder. There is no agent and no default key.
+- The app sets `TMPDIR` to its cache folder before it loads the library on Android 9 to 12, where the default can't be written.
+- A dial asks Android 17 whether the local network permission blocks it, and fails at once with `transport.local_network_blocked` instead of a timeout ([Transports](#transports)).
+
+The core has no translations. Every error has a stable `code()`, such as `driver.timeout`, and the app writes the message ([docs/error-handling.md](docs/error-handling.md)).
 
 ## Bindings
 
-`ffi` is the library an app outside Rust loads: the Windows app as a DLL, the Apple apps as a static library in an XCFramework, built without the `engines` feature by `apple/scripts/build-core.sh`. Core ADRs 0002, on the bindings, 0003, on result windows, and 0009, on the macOS slices, hold the reasons.
+`ffi` is the library the Windows, Android and Apple apps load. Most of it is one UniFFI API for C#, Kotlin and Swift ([0002](docs/decisions/0002-uniffi-bindings.md)). The data grid, the editor's highlighting and the terminal read through a small C ABI, in `window_abi.rs` and `terminal_abi.rs`, because they're called for every frame ([0003](docs/decisions/0003-result-windows-for-native-grids.md)). The Apple build leaves out the `engines` feature, since those apps have their own drivers.
 
-- One UniFFI API. `Core` lists the engines with the family each is listed under, opens a file, connects a saved connection or tests one from a form, and parses a connection URL with `tablepro_core::connection_url`, refusing one that needs a setting its record has no field for. Its `ConnectionLibrary` reads and changes the saved connections, groups, favourites and tags in `connections.json` and stores their secrets, and gives the Apple apps the library's CloudKit records and merges a pull into it (`tablepro_storage::cloudkit`). A `DatabaseSession` reads the catalog one level at a time, writes a table's sorted page at an offset and counts the table, writes a query re-run with a sort (`docs/decisions/0007-sorting-a-result.md`), picks the statement at a caret with the session's grammar (`statement_at`), says what completes at a caret for an editor in one of the server's databases as a `CompletionList` that ranks again for each word typed, read from the catalog the other views share (`complete`, over `tablepro_core::sql_syntax::completion` and `tablepro_session::completion`), says what Safe Mode lets an editor run do at the session's level and takes a level saved while it is open (`gate_run`, over `SafeModeLevel::gate`, and `set_safe_mode`), reports and waits on the session's health, opens a `QueryEditor`, and opens a `TableEditor`, which plans a table tab's typed edits into a `RowSave` and runs it (`docs/decisions/0019-row-edits-through-the-ffi.md`). `QueryEditor::run` returns a `QueryRun` at once; the app drains its events after a `RunListener` call, which comes only when no earlier one is waiting to be drained, and the last says which transaction the editor is left in. Each result set is a `ResultSet`, whose `sorted` gives the rows it holds in a column's order.
-- `Core::open_account` opens the TablePro account as an `AccountService`, whose `AccountListener` only signals that `status()` changed. It also shares links: `create_share` builds a result's snapshot from a `ResultSet` in Rust, and a table page's `view_sql` is the query its view stands for ([ADR 0027](docs/decisions/0027-share-links.md)). `create_share` takes the share sheet's Keep, Mask or Remove for each column, and `ResultSet::share_masking`, `share_preview` and `share_summary` start the sheet's columns from the detectors and show and count what a share sends ([ADR 0028](docs/decisions/0028-data-masking.md)). `scan_sql_for_secrets`, `scan_columns_for_secrets`, `scan_sql_for_personal_data` and `share_token_from_link` are functions of their own. So are `format_sql` and `format_sql_selection`, which reformat a script or a selection through `tablepro_core::sql_syntax::format` and keep a statement as typed where the formatter would change its tokens.
-- `Core::ai_assistant` gives an `AiAssistant` over the core's one AI client and its secret store: it says whether a provider's key is kept and keeps or removes one (the key never crosses back), lists the provider's models, reads a session's catalog into the system prompt of a conversation (`start_conversation`), and streams a reply as an `AiReply`, drained after an `AiReplyListener` call as a run is. Both refuse a saved connection whose AI policy is Never with `ai.blocked`; asking under Ask is the app's ([ADR 0032](docs/decisions/0032-ai-through-the-ffi.md)).
-- `Core::mcp_server` gives an `McpService` that runs the MCP server on the sessions `connect_saved` opened, keeps its token in the Core's secret store, and asks the app to open a connection or approve a write through `McpAppHost`; `McpListener` only signals that `status()` or `seen_clients()` changed. The package also builds `tablepro-cli`, the Windows package's command ([0036](docs/decisions/0036-mcp-and-the-command-line-through-the-ffi.md)).
-- The grid reads a `ResultSet` through the C ABI in `src/window_abi.rs`: `tablepro_cursor_fetch` packs the display text of one visible range, and `tablepro_cursor_free` ends the cursor. The editor reads SQL there from its own UTF-16 text: `tablepro_syntax_tokens` gives the highlight tokens, and `tablepro_script_statements` every statement as `ScriptPlan` splits the text for `statement_at` and the drivers.
-- The library owns one tokio runtime. Each async export runs on it and is aborted when the foreign side drops the call; a `CancelToken` stops it sooner, since UniFFI cannot cancel.
-- A result set takes rows as the driver reads them. Each column keeps a kind byte, a raw `i64` and the exact text `tablepro_core::export::value_text` writes, or a binary value's bytes, in chunks of 65,536 rows. A window only cuts and copies.
-- A `CoreError` carries the `code()` of each error from the outermost in; the innermost decides.
-- A secret crosses as the `SecretString` custom type, a `String` to the app, so Rust holds it in `secrecy` from the lift and wipes it on drop. Still plain: the serialized buffer UniFFI frees for a record, enum, option or callback answer that carries one; for a secret going to the app (`HostSecrets::store` and `store_item`, `ParsedConnectionUrl.password`), the `String` lowered and its buffer; every string the app holds, which the generated C# records also print in full. The blob Credential Manager hands back is wiped before `CredFree`.
+What to keep in mind when you add to it:
 
-How the bindings are generated, and where they live: `windows/AGENTS.md`, Bindings, for C#, and `apple/AGENTS.md`, Repository map, for Swift.
+- **Start from `Core`.** It opens connections, the library, the account, sync, the AI assistant and the MCP server. Each comes back as an object of its own.
+- **A listener only says that something changed.** The app then reads the new state or drains the events. Call a listener from a runtime thread, and never while you hold a lock.
+- **Async work runs on the library's own tokio runtime.** UniFFI can't cancel a call, so pass a `CancelToken` where a person may want to stop it.
+- **Return codes and numbers, not sentences.** The app writes the text ([0122](docs/decisions/0122-a-screen-s-states-counts-and-codes-live-in-the-core-and-each-app-words-them.md)).
+- **Pass a secret as `SecretString`.** Rust wipes its copy when it's done. These copies aren't wiped: the buffer UniFFI uses for a record, enum, option or callback answer, a secret on its way to the app, the device and account keys that `HostDeviceStore` loads and stores, and every string the app holds. The generated C# records also print their secrets in full, so never log one.
+- **Only text that's safe to share is public in the log.** An event's place in the code and its `code`, `kind`, `reason` and `count` fields are public. Its message and every other field are private.
+
+A result set keeps its rows as typed columns and turns them into text only for the rows on screen, a copy or an export ([0096](docs/decisions/0096-results-travel-and-are-kept-as-typed-columns-and-the-byte-limit-charges-what-the-store-keeps.md)).
+
+The Mac app signs `connections.json`. When the core writes that file on its own, for example after a sync, it keeps a report until the app has signed the new version ([docs/storage.md](docs/storage.md)).
+
+To generate the bindings: [`windows/CONTRIBUTING.md`](../windows/CONTRIBUTING.md) for C#, `apple/scripts/build-core.sh` for Swift, and nothing for Kotlin, which the Android build writes each time ([Android 0003](../android/docs/decisions/0003-interop.md)).
+
+## Sync
+
+One engine, in `sync`, runs both TablePro Sync and iCloud ([0054](docs/decisions/0054-one-sync-engine-in-the-core-for-tablepro-sync-and-icloud.md)). `sync-host` runs it over one app's stores.
+
+- **What goes up** is decided by comparing each store with what was last synced. A store also reports its writes, but only to start a sync sooner ([0060](docs/decisions/0060-the-change-journal-names-the-records-each-write-changed-and-a-store-is-one-file.md)).
+- **Each kind of record has an adapter** over the store that holds it, such as `connections.json` or `saved_queries.db`.
+- **The state file** is one SQLite file per provider and account, and one process holds it at a time. Every commit is sealed and its latest seal is kept in the device's own store, so an old copy put back is noticed ([0074](docs/decisions/0074-the-state-file-refills-the-device-store-and-the-key-readings-are-settled.md)).
+- **A batch is saved before it's sent.** After a lost answer the same request goes again with the same key, so the server applies it once ([0066](docs/decisions/0066-the-state-file-keeps-refused-changes-and-per-kind-refills-and-the-engine-rulings-are-settled.md)).
+- **Some changes wait for the person.** A pulled value that could run something, lower a protection or send data somewhere else is held for approval ([0044](docs/decisions/0044-sync-through-one-service-run-by-us-or-on-premises.md)), and a conflict in Team Library waits for Keep Mine or Keep Theirs ([0082](docs/decisions/0082-a-team-conflict-decides-the-members-it-contests.md)).
+- **Team Library never carries startup commands** or a tunnel's command line, and shared passwords open only for the server the team's copy names ([0079](docs/decisions/0079-team-connection-secrets-go-up-sealed-with-a-publish-and-open-at-use.md), [0126](docs/decisions/0126-a-team-connection-carries-its-kubectl-or-aws-ssm-tunnel-preset-each-member-approved.md)).
+- **A policy change waits for commits in flight.** Work that depends on a company policy holds `PolicyGate` from its check until it lands ([0073](docs/decisions/0073-moves-the-account-choice-and-the-policy-gate-are-settled.md)).
 
 ## Driver layer
 
-How an app reaches a database: the contract in `tablepro-core`, a transport that carries the bytes, TLS each driver builds from the connection's trust settings, and a session that watches the link.
-
 ### The contract
 
-`DatabaseDriver` describes an engine before any connection exists, through `DriverCapabilities`, and opens a `Connection`. The `Connection` serves the workspace from a pool; every call takes `CallOptions` (a deadline and a cancel token) and runs on a task the connection owns (`OwnedCalls`), so a stop reaches the server instead of leaving the statement running. Saves report what they left in the database through a `WriteLedger`. Each editor tab gets an `EditorSession` of its own that streams results into a `ResultSink`, and the `Session` that opens it puts a `ByteLimitSink` in front of that sink, so a run stops keeping rows once they pass `RunOptions::byte_limit` bytes across its results, the row that crosses it kept whole ([ADR 0020](docs/decisions/0020-a-run-keeps-a-byte-limit-of-rows.md)). A file engine's catalog read holds at most `ByteLimit::CATALOG_DEFAULT` bytes of names and definitions through `CatalogBudget`, and fails `DriverError::CatalogTooLarge` past it ([ADR 0029](docs/decisions/0029-a-catalog-read-keeps-a-byte-budget.md)). [docs/adding-drivers.md](../linux/docs/adding-drivers.md) is the full contract, [ADR 0016](../linux/docs/decisions/0016-driver-contract-v2.md) the reasons for it, and the engine pages say how each driver meets it: [PostgreSQL](../linux/docs/drivers/postgresql.md), [MySQL and MariaDB](../linux/docs/drivers/mysql.md), [SQLite](../linux/docs/drivers/sqlite.md), [DuckDB](../linux/docs/drivers/duckdb.md), [SQL Server](../linux/docs/drivers/sql-server.md), [ClickHouse](../linux/docs/drivers/clickhouse.md), [Cassandra and ScyllaDB](../linux/docs/drivers/cassandra.md), [Redis](../linux/docs/drivers/redis.md), [MongoDB](../linux/docs/drivers/mongodb.md). An engine without SQL says so through `DriverCapabilities::data_model`: the workspace lists a key-value engine's keys and opens them in key tabs ([ADR 0021](../linux/docs/decisions/0021-engines-without-sql.md)), and opens a document engine's collections in table tabs whose statements are the engine's shell calls ([ADR 0026](../linux/docs/decisions/0026-documents-in-the-table-tab.md)).
+A driver has three main parts:
+
+- `DatabaseDriver` says what the engine can do, before anything connects, and opens a connection.
+- `Connection` serves the sidebar, the grid and saves, usually from a pool. Every call has a deadline and a cancel token, and stopping a call also stops the statement on the server.
+- `EditorSession` is the connection of one editor tab. It streams results to the app, and it stops keeping rows once a run reaches its row or byte limit ([0020](docs/decisions/0020-a-run-keeps-a-byte-limit-of-rows.md)).
+
+A save records each step, so after a lost connection the app can say what reached the database.
+
+[docs/adding-drivers.md](docs/adding-drivers.md) has the whole contract. `docs/drivers/` has a page for each engine.
 
 ### SQL scripts
 
-`tablepro_core::sql_syntax::script` reads a script the way the engine's own client does. `ScriptPlan::build(text, grammar, settings)` lexes the text once and returns its tokens, its statements, its batches, and a `ScriptDiagnostic` for a string, quoted name, comment or dollar quote left open. Ranges are in bytes; `text_offsets` maps them to the characters GTK counts.
-
-A driver names its grammar through `SqlDialect::grammar`. The rules for each `SqlGrammar` are one table in core (`crates/core/src/sql_syntax/script/script_rules.rs`), so the editor's runs, completion and formatting, the drivers' own splitting and read-only guards, and the history's credential check all read a script the same way. `LexicalSettings` holds what a session can change: whether a backslash escapes in a plain string.
+`ScriptPlan` splits a script the way the engine's own command-line client does. The editor, completion, the formatter, the drivers, the read-only check and the history all use it, so they agree on where a statement ends. The rules for each engine are in `crates/core/src/sql_syntax/script/script_rules.rs`.
 
 | Grammar | Splits at | Kept whole across `;` | Beyond standard quotes and comments |
 |---|---|---|---|
 | PostgreSQL | `;` | dollar-quoted bodies, the `BEGIN ... END` body of a `CREATE FUNCTION` or `PROCEDURE`, parentheses | `E'...'` escapes, nested block comments, backslash escapes only with `standard_conforming_strings` off |
 | MySQL, MariaDB | `;`, or the delimiter a `DELIMITER` line sets | nothing | backtick names, `"` strings, `#` comments, `--` only before whitespace, a control character or the end of the text, backslash escapes |
-| SQLite | `;` | a `CREATE TRIGGER` body, as `sqlite3_complete` reads it | `[name]` and backtick names |
+| SQLite, libSQL | `;` | a `CREATE TRIGGER` body, as `sqlite3_complete` reads it | `[name]` and backtick names |
 | DuckDB | `;` | `$tag$ ... $tag$` strings | `E'...'` escapes, nested block comments |
 | SQL Server | a `GO` line, with an optional count | the whole batch, whatever `;` it holds | `[name]` with `]]` inside, nested block comments |
+| Oracle | `;`, and a line that holds only `/`, as SQL*Plus reads one | a PL/SQL block or unit, up to its last `;`, which is sent with it | `q'[...]'` strings, a number that ends at its `f` or `d` |
 | ClickHouse | `;` | heredocs, `$tag$ ... $tag$` | backslash escapes in every quote, `//`, `# ` and `#!` comments, nested block comments |
 | CQL | `;` | `BEGIN ... APPLY BATCH`, as cqlsh keeps it, and `$$ ... $$` function bodies | `''` inside a string and no backslash escapes, `//` comments, a line comment that also ends at a carriage return |
 
-A failed statement stops the rest of a script, except on SQL Server, where each `GO` batch runs on its own as in sqlcmd (`BatchErrorPolicy::ContinueNextBatch`). The editor sends one statement, or one `GO` batch, per run; [docs/state-management.md](../linux/docs/state-management.md#the-sql-editor) has the run.
+The editor sends one statement at a time. A failed one stops the rest, except on SQL Server, where each `GO` batch runs on its own, as in sqlcmd.
 
-**MySQL stored programs need `DELIMITER`.** The mysql client splits at every `;` outside a quote or a comment, `BEGIN ... END` included, and the plan does the same: `CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END` is three statements, and the server refuses the first. A trigger, procedure, function or event whose body holds a `;` goes between `DELIMITER` lines, as in the mysql client:
+In MySQL, a trigger or procedure with a `;` in its body goes between `DELIMITER` lines, as in the mysql client:
 
 ```sql
 DELIMITER //
@@ -160,28 +222,20 @@ CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END//
 DELIMITER ;
 ```
 
-A `DELIMITER` or `\d` line that starts a line outside a statement is a directive and is never sent. The MySQL driver honours the same lines when a whole script reaches it, and sends text without them as one multi-statement batch, which the server parses itself.
-
 ### Connecting
 
-`DriverConnector` in `tablepro-session` turns a saved connection into a connected one:
+`DriverConnector` in `session` turns a saved connection into an open one:
 
-1. It checks the request against the driver's capabilities: the auth mode, the TLS settings for the route, a required database name.
-2. It builds the transport: the app's `SshTunnels` opens a session and forwards through it for an SSH connection, or a `DirectTcpTransport`.
-3. It calls `DatabaseDriver::connect` with `ConnectOptions`: the `NetworkTarget` (transport, credentials, database, TLS settings) or the `FileEndpoint`, the `WorkspaceSettings`, the `LivenessPolicy` and the app's version.
-4. It reads the first catalogue, the schemas and the default schema's objects, under the metadata deadline.
+1. It checks the sign-in method, TLS settings and database name against what the driver supports.
+2. It opens the route: SSH, or a direct TCP connection.
+3. It calls `DatabaseDriver::connect`.
+4. It reads the schemas and the default schema's tables.
 
-The cancel token is checked between stages, and a stage that finishes after a cancel closes what it built, because a driver blocked in a login cannot always be interrupted.
+A cancel is checked between the steps. A step that finishes after a cancel closes what it opened.
 
 ### Transports
 
-`Transport` (`crates/core/src/transport.rs`) is how a driver reaches a server without knowing whether the route is direct or through SSH:
-
-- `service_endpoint()`: the host and port the user typed, which TLS verifies and Kerberos names.
-- `kind()` and `route()`: `DirectTcp` with a TCP endpoint, or `SshForward` with the Unix socket an OpenSSH forward listens on, or `InProcess` for an in-process channel, which has no address.
-- `open()`: a new byte stream to the server.
-- `reroute(endpoint)`: the same kind of route to another endpoint, for SQL Server's login routing.
-- `explain_closed_stream()`: why a stream closed, when the transport knows better than "connection lost", as when the SSH master exited.
+A driver asks its `Transport` for a stream and doesn't need to know whether it goes through SSH. TLS and Kerberos always check the server name the person typed (`service_endpoint`), never the address of a tunnel.
 
 | | `DirectTcpTransport` (`tablepro-net`) | `SshForwardTransport` (`tablepro-ssh`) | `InProcessForward` (`tablepro-ssh`, `in-process`) |
 |---|---|---|---|
@@ -190,48 +244,53 @@ The cancel token is checked between stages, and a stage that finishes after a ca
 | `reroute` | A new direct transport | A new forward on the same master | A forward on the same session |
 | `explain_closed_stream` | Nothing to add | The master's exit, or the "open failed" line ssh printed | Why the session ended |
 
-PostgreSQL, SQL Server and ClickHouse open every stream through `open()`. sqlx dials its own sockets, so the MySQL driver passes it the route instead: host and port, or the forward's socket path; an in-process route has neither, so the driver relays it through a `tablepro_net::PrivateListener` of its own. scylla dials only a TCP address, so each Cassandra session dials a relay on `127.0.0.1` that serves only this user, or on Windows this process, and carries every connection it accepts over `open()` ([ADR 0023](../linux/docs/decisions/0023-loopback-relay-for-cql.md)). The mongodb crate dials its own sockets as well, and gets the host and port on a direct route; it does no TLS over a Unix socket, so through SSH the MongoDB driver listens on a `PrivateListener` of its own and relays each connection the crate opens there to a stream from `open()`, with its own TLS around it. The socket options above apply only to streams `open()` makes, so a direct MySQL or MongoDB connection has no keepalive and finds a dead peer through the probe and its deadlines.
+Some libraries open their own sockets, so they can't take a stream from `open()`:
 
-The Windows app runs SSH in process on russh ([ADR 0009](docs/decisions/0009-in-process-ssh-on-windows.md)): one session per connection, its jump hosts each carried over the one before, with known_hosts, the agent and every prompt handled in the core. The Linux app runs the system OpenSSH client ([ADR 0013](../linux/docs/decisions/0013-openssh-client-transport.md)): one ControlMaster (`ssh -M -N -T`) per connection, with the user's `~/.ssh/config` applied, and one `ssh -O forward` Unix socket per server it reaches. The sockets live under `$XDG_RUNTIME_DIR/app/<app id>/ssh/` in directories only the user can open, with mode 0600. Only Flatpak creates `app/<app id>`, so a host install makes the missing levels with mode 0700, each opened without following a symlink and checked to be the user's; with `XDG_RUNTIME_DIR` unset, GLib puts the same layout under the cache directory. Every prompt (host key, password, passphrase, keyboard-interactive) reaches the app through the `tablepro-askpass` helper, and the 20 s handshake timeout pauses while a prompt is open. Under Flatpak, `ssh` comes from the GNOME runtime, and a `ProxyCommand` or `Match exec` that runs a host program, the host's `/etc/ssh` and FIDO keys kept in files do not work.
+- **MySQL** gets the host and port, or the path of the SSH socket.
+- **Cassandra** connects to a relay on `127.0.0.1` ([Linux 0023](../linux/docs/decisions/0023-loopback-relay-for-cql.md)).
+- **Oracle** connects to a relay on `127.0.0.1`, which also does the TLS ([oracle.md](docs/drivers/oracle.md#the-relay)).
+- **MongoDB** gets the host and port, or a private relay when it goes through SSH.
+- **SAP HANA** connects from a helper program, and needs a TCP address.
+
+A direct MySQL or MongoDB connection therefore has none of the socket options above. The regular check finds a dead server instead.
+
+Android 17 drops an app's packets to the local network until the person allows them, so a dial there only times out. The system keeps the reason on the socket, and `local_network.rs` in `tablepro-net` reads it as the connect starts and every 250 ms after. MySQL and MongoDB keep their sockets to themselves. If their dial has not finished after a second, `Transport::held_back` opens sockets of its own to the same servers and reads the reason there. It ends the dial only when one of them is blocked and no other can answer. A `.local` name fails to resolve instead, which looks like any other unknown name.
+
+On Linux, SSH is the system's OpenSSH client with the person's own `~/.ssh/config`. There's one master process per connection, and its sockets are in a folder only that person can open ([Linux 0013](../linux/docs/decisions/0013-openssh-client-transport.md)). On Windows it runs inside the app ([0009](docs/decisions/0009-in-process-ssh-on-windows.md)). Time spent on a password or host key question doesn't count toward the timeout.
 
 ### Trust
 
-A connection's `TlsConfig` holds the `TlsMode`, an optional CA file, an optional client certificate and key, and an optional server name:
+| Mode | What it does |
+|---|---|
+| `Disable` | No TLS |
+| `Prefer` | TLS if the server offers it. The certificate isn't checked. PostgreSQL, MySQL and SAP HANA only |
+| `Require` | Always TLS. The certificate isn't checked |
+| `VerifyFull` | TLS, and the certificate must be trusted and match the server name |
+| `Strict` | As `VerifyFull`, with TLS from the first byte. SQL Server only |
 
-- `Disable`: no TLS.
-- `Prefer`: TLS when the server offers it, otherwise plain, and the certificate is not checked, as libpq's `prefer` and the mysql client's `PREFERRED` do. Only PostgreSQL and MySQL offer it, since only their protocols ask for TLS before going on without it.
-- `Require`: encrypted, and the certificate is not checked.
-- `VerifyFull`: the certificate must chain to a trusted root and carry the server name.
-- `Strict`: TLS before the first protocol byte, checked as `VerifyFull`. Only SQL Server offers it (TDS 8.0); Microsoft's drivers refuse to combine strict encryption with an unchecked certificate, so there is no unchecked variant.
+A new connection starts on the mode the engine's own client uses ([0014](docs/decisions/0014-tls-mode-of-a-new-connection.md)).
 
-A new connection starts on the mode the engine's own client starts on, which `DriverCapabilities::new_connection_tls` gives from the driver's `TlsCapabilities::default_mode` and `tls_ports`, the port and the network options ([ADR 0014](docs/decisions/0014-tls-mode-of-a-new-connection.md) has the table). An app keeps a new connection's mode on that default until the user picks one; a saved connection keeps its own.
-
-A CA file goes only with the modes that check the certificate, `VerifyFull` and `Strict`. libpq and the mysql client verify against a CA file given with their require mode, so taking one with `Require` and ignoring it would leave a user who expects a check with none. `validate` refuses the pair, so a saved or imported connection that holds it fails to connect instead of connecting unchecked, and the connect dialog shows the CA row only for the modes that check.
-
-The name checked is `NetworkTarget::tls_server_name()`: the override when one is set, otherwise the host the user typed, never the address of a local SSH forward. `TlsConfig::validate` refuses a mode, file or override the driver cannot use on that route, and the connect dialog reads the chosen files up front, so a file with no certificate is named before anything connects. A CA, certificate or key file is read only when it is a regular file of at most 1 MiB, and drivers read it on the blocking pool, so a device or a pipe named in an imported connection can neither fill memory nor hold a connect.
-
-Each engine's TLS stack takes trust in its own form, so the driver builds it:
+A CA file works only with `VerifyFull` and `Strict`. With `Require` the connection is refused, because the file would be ignored while the person believes the certificate is checked. A certificate or key file must be a regular file of at most 1 MiB.
 
 | Engine | `VerifyFull` trusts | Client certificate | A failure is classified from |
 |---|---|---|---|
 | PostgreSQL | The system store (rustls-platform-verifier), plus the CA file | Yes | The rustls error |
 | ClickHouse | The system store (rustls-platform-verifier), plus the CA file | Yes, as the login, with no password sent | The rustls error |
+| libSQL | The system store (rustls-platform-verifier), plus the CA file | Yes, beside the token | The rustls error |
 | MySQL, MariaDB | The system store and the CA file as one PEM bundle (`tablepro_net::tls::ca_bundle_pem`), plus the Mozilla roots compiled into sqlx | Yes | The rustls error |
 | Redis | The system store (rustls-platform-verifier), plus the CA file | Yes | The rustls error |
 | MongoDB, direct | The system store and the CA file as one PEM bundle (`ca_bundle_pem`), written to a private file the mongodb crate reads once as its only roots | Yes | The rustls error |
 | MongoDB, through SSH | The system store (rustls-platform-verifier), plus the CA file | Yes | The rustls error |
 | SQL Server | The system store (loaded by tiberius), plus the CA file | No | rustls's message text, because tiberius keeps nothing else |
+| Oracle | The system store (rustls-platform-verifier), plus the CA file, checked against the server name and not the relay's address | Yes, beside the password | The rustls error |
 | Cassandra, ScyllaDB | The system store (rustls-platform-verifier), plus the CA file, checked against the server name and not the relay's address (`FixedNameVerifier`) | Yes, with the password login | The rustls error |
+| SAP HANA | In its helper program (`apple/Native/HanaBridge/internal/hana/tls.go`): the system store, or only the CA file if there is one | Yes | The helper's answer |
 | SQLite | No TLS | | |
 | DuckDB | No TLS | | |
 
-PostgreSQL, ClickHouse, Redis and MongoDB through SSH get their rustls `ClientConfig` from `tablepro_net::tls::build_client_config`, and Cassandra from `build_client_config_checking`, which checks a name it is given in place of the one the client dials. Every engine uses the aws-lc-rs provider ([ADR 0009](../linux/docs/decisions/0009-crypto-provider-and-sources.md)). A CA file is added to the engine's roots, never in place of them. `docs/error-handling.md` lists [what each TLS failure means and what the app offers](../linux/docs/error-handling.md#tlsfailure-and-its-remedies).
-
-Where each platform's system store comes from: `linux/ARCHITECTURE.md`, Trust.
+Except on SAP HANA, a CA file adds to the trusted roots and doesn't replace them, and TLS is rustls with aws-lc-rs ([Linux 0009](../linux/docs/decisions/0009-crypto-provider-and-sources.md)). What each TLS failure means: [docs/error-handling.md](docs/error-handling.md#tlsfailure-and-its-remedies).
 
 ### Liveness and deadlines
-
-`LivenessPolicy::DESKTOP` bounds every phase of a connection:
 
 | Bound | Value |
 |---|---|
@@ -247,12 +306,16 @@ Where each platform's system store comes from: `linux/ARCHITECTURE.md`, Trust.
 | SSH keepalive | every 15 s, 3 missed |
 | Close | 10 s |
 
-`DefaultDeadlines` in `tablepro-session` sets each operation's deadline: metadata 15 s, a page or a count 60 s, row changes 120 s, schema changes none. A call returns within its deadline plus the cancel grace.
+On top of these, `DefaultDeadlines` gives reading metadata 15 s, a page or a count 60 s and row changes 120 s. Schema changes have no deadline. A call returns within its deadline plus the cancel grace.
 
 ### Sessions and health
 
-A window holds one `Session`. Every use of its connection goes through the `OperationRunner`, which adds no timer of its own: the deadline travels in `CallOptions` so the driver stops the statement on the server. The session's monitor probes every 30 s, retries an unanswered probe after 10 s, and calls the connection lost after three unanswered probes in a row, when a probe finds the link gone, or as soon as `Connection::lost()` fires, which a driver resolves only when the link is gone, never for one dead backend in its pool. It then reconnects on a backoff from 5 s to 60 s. A failure that a retry cannot fix (authentication, TLS, configuration, a host key to review) parks the session until the user acts. A read that failed because its connection was lost runs once more on the replacement link, as does one stopped when the reconnect closed the connection it ran on; a save never does.
+A `Session` is one open connection. It checks the server every 30 seconds, except one whose service suspends an idle database (`host_suspends_when_idle`): a check would keep it running and billed, so it is checked when it is used. After three checks in a row without an answer, or as soon as the driver says the link is gone, it reconnects, waiting 5 seconds at first and up to 60.
 
-The app tells each session what its connection cannot see. When the network changes, and when a window adopts a session, it asks whether that session's server, or its first SSH hop, is reachable; a file, a socket and a loopback server are never asked about. A session that loses a server the network cannot reach waits offline, checking every 60 s, and reconnects as soon as the server is reachable again. After a suspend each server is checked again, and a session that slept more than 30 s probes its connection. A session parked on an SSH host key keeps the error that parked it, with the fingerprint for the app to show. Trusting it retries with ssh's question about that one key answered yes, so ssh still checks the key and writes known_hosts; a changed key is first removed with `ssh-keygen -R`, since ssh never accepts one.
+- **Some failures wait for the person**: a wrong password, a TLS problem, wrong settings or an SSH host key to review.
+- **A read that lost its connection runs once more** after the reconnect. A save never does, since it may have reached the server.
+- **The app reports network changes and sleep.** A session whose server can't be reached waits, and reconnects when it can. Through the FFI that is `DatabaseSession::reachability`, which speaks for the device's network rather than one server, so a MongoDB seed list and a replica set wait too.
+- **An app that comes back asks for a check, not a reconnect.** `check_connection` leaves a connection that answers alone, with its open transaction, and dials again only one that is gone. `reconnect` always dials.
+- **A changed SSH host key is never accepted without asking.** After the person agrees, ssh itself checks and saves the key.
 
-The session's `SchemaCatalog` holds what the window knows about the database: the schemas, each scope's objects and each table's columns. Callers that ask for the same thing at once share one fetch, a fetch runs as its own task so a view that closes does not stop it, and a failed refresh keeps the list it had. A reconnect commits the catalog the new connection read and marks the rest stale; `invalidate_table` does the same for one table after a schema change.
+`SchemaCatalog` holds the schemas, tables and columns the window has read. Views that ask for the same thing share one read, and a failed refresh keeps the old list.

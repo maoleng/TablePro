@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using TablePro.DataGrid.Model;
 using TablePro.Interop;
 
 namespace TablePro.App.Model;
@@ -13,6 +14,18 @@ public enum TabKind
 
     // A key-value engine's key, named in Table.
     Key,
+
+    // The table designer on a new table in Schema, which is never written to the session file.
+    NewTable,
+
+    // A shell or a connection's own client, which ends with the app and is never written or reopened.
+    Terminal,
+
+    // The server's sessions, never written to the session file.
+    Processes,
+
+    // The ER diagram of Schema, which is never written to the session file.
+    Diagram,
 }
 
 public sealed record SessionTab
@@ -78,6 +91,18 @@ public sealed record SessionTab
     // The tab's own connection held a transaction, which the server rolled back as the app ended.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool HeldTransaction { get; set; }
+
+    // A terminal tab whose program goes on across a reconnect: a shell, which never used the connection.
+    [JsonIgnore]
+    public bool KeepsRunning { get; set; }
+
+    // A copied table tab's order, which its page counts from; a session never keeps one.
+    [JsonIgnore]
+    public GridSort? Sort { get; set; }
+
+    // Where the user put a diagram's tables, which Reopen closed tab brings back; a diagram tab is never written.
+    [JsonIgnore]
+    public IReadOnlyDictionary<string, DiagramPoint>? DiagramPlaces { get; set; }
 
     // What the app ended holding without a close, which a launch brings back even with Reopen at startup off.
     [JsonIgnore]
@@ -193,6 +218,9 @@ public sealed record SessionConnection
 
     public string? FilePath { get; set; }
 
+    // A Team Library copy, which this computer never saves and reads from the team at each connect.
+    public SessionTeamRow? TeamRow { get; set; }
+
     public string Name { get; set; } = string.Empty;
 
     public string EngineId { get; set; } = string.Empty;
@@ -207,7 +235,15 @@ public sealed record SessionConnection
 
     public int SelectedTab { get; set; }
 
-    public bool IsRestorable => ConnectionId is not null || !string.IsNullOrEmpty(FilePath);
+    public bool IsRestorable => ConnectionId is not null || !string.IsNullOrEmpty(FilePath) || TeamRow is not null;
+}
+
+// A team's copy by the team's scope name and the id the team stores for it.
+public sealed record SessionTeamRow
+{
+    public string Team { get; set; } = string.Empty;
+
+    public string Item { get; set; } = string.Empty;
 }
 
 // GetWindowPlacement's restored bounds, in physical pixels; Windows moves a window off a display that is gone.
@@ -338,6 +374,8 @@ public static class ObjectPane
     public const double DefaultWidth = 280;
     public const double MinWidth = 180;
     public const double MaxWidth = 640;
+
+    public const double CompactMaxWidth = 320;
 
     public static double Clamp(double width) =>
         double.IsFinite(width) ? Math.Clamp(width, MinWidth, MaxWidth) : DefaultWidth;

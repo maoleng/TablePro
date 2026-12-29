@@ -18,8 +18,12 @@ internal sealed class OpenConnection : IConnectionView<DatabaseSession>
         _workbench = workbench;
         View = new WorkspaceView(workbench, this);
         _life = new ConnectionLife<DatabaseSession>(
-            origin, this, new CoreConnector(workbench.Core, View.CredentialPrompter));
+            origin, this, new CoreConnector(workbench.Core, View.CredentialPrompter), workbench.TeamRows);
         _life.Cancelled += (_, _) => Cancelled?.Invoke(this, EventArgs.Empty);
+        if (origin.TeamRow is not null)
+        {
+            AiPolicy = AiPolicy.Never;
+        }
         var title = TitleOf(origin);
         RailItem = new NavigationViewItem
         {
@@ -63,6 +67,10 @@ internal sealed class OpenConnection : IConnectionView<DatabaseSession>
 
     public bool Matches(Guid? connectionId, string? filePath) => _life.Matches(connectionId, filePath);
 
+    public bool Matches(SessionTeamRow row) => _life.Matches(row);
+
+    public SessionTeamRow? TeamRow => Origin.TeamRow;
+
     public bool IsSame(SessionConnection origin) => _life.IsSame(origin);
 
     public string? Color { get; private set; }
@@ -72,7 +80,8 @@ internal sealed class OpenConnection : IConnectionView<DatabaseSession>
 
     public void SetTags(IReadOnlyList<ConnectionTag> tags) => Tags = tags;
 
-    // What the assistant may send from it, read from the library; a file opened without saving is asked about.
+    // What the assistant may send from it, read from the library; a file opened without saving is asked about, and a
+    // team's copy sends nothing until its own level is read.
     public AiPolicy AiPolicy { get; private set; } = AiPolicy.Ask;
 
     public void SetAiPolicy(AiPolicy policy)
@@ -109,7 +118,21 @@ internal sealed class OpenConnection : IConnectionView<DatabaseSession>
         View.Rename(Title);
     }
 
-    public Task ConnectAsync() => _life.ConnectAsync();
+    public void Become(SavedConnection saved)
+    {
+        if (saved.Id is { } id)
+        {
+            _life.Become(id, saved.Name);
+            Rename(saved.Name);
+        }
+    }
+
+    public Task ConnectAsync(bool byPerson = false) => _life.ConnectAsync(byPerson);
+
+    // Opened from the list: the connect it starts once shown is the person's.
+    public void ConnectWhenShownByPerson() => _life.ConnectWhenShownByPerson();
+
+    public void ConnectNextWith(ConnectionSecrets typed) => _life.ConnectNextWith(typed);
 
     public Task RestartConnectAsync() => _life.RestartConnectAsync();
 
@@ -126,8 +149,14 @@ internal sealed class OpenConnection : IConnectionView<DatabaseSession>
         var adopted = new OpenConnection(_workbench, Origin with { Tabs = [], SelectedTab = 0 });
         adopted.Mark(Origin.EngineId, Color);
         adopted.SetTags(Tags);
-        adopted.SetAiPolicy(AiPolicy);
+        // The property alone: telling the view would reach its tabs, which a tab press has not bound yet.
+        adopted.AiPolicy = AiPolicy;
         adopted._life.Adopt(_life);
+        if (View.ShowsChangesOnConnect)
+        {
+            adopted.View.ShowChangesOnConnect(asksBeforeWrites: false);
+        }
+
         return adopted;
     }
 
@@ -156,15 +185,29 @@ internal sealed class OpenConnection : IConnectionView<DatabaseSession>
         StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    void IConnectionView<DatabaseSession>.ShowConnecting() => View.ShowConnecting();
+    void IConnectionView<DatabaseSession>.ShowConnecting()
+    {
+        // A file opened without saving names its engine only once it is open.
+        if (Origin.EngineId.Length > 0)
+        {
+            _workbench.UsageData?.ConnectionAttempted(Origin.EngineId);
+        }
+
+        View.ShowConnecting();
+    }
 
     // A session that names another engine than the one saved marks the rail with it.
     void IConnectionView<DatabaseSession>.ShowConnected(
         SessionShare<DatabaseSession> share, SessionConnection? restore, bool adopted)
     {
-        if (!adopted && Origin.EngineId != share.Session.EngineId)
+        if (!adopted)
         {
-            Mark(share.Session.EngineId, Color);
+            _workbench.UsageData?.ConnectionAttempted(share.Session.EngineId);
+            _workbench.UsageData?.ConnectionSucceeded(share.Session.EngineId);
+            if (Origin.EngineId != share.Session.EngineId)
+            {
+                Mark(share.Session.EngineId, Color);
+            }
         }
 
         View.ShowConnected(share, restore, adopted);
@@ -186,6 +229,10 @@ internal sealed class OpenConnection : IConnectionView<DatabaseSession>
     Task<SecretAnswer?> IConnectionView<DatabaseSession>.AskSecretAsync(
         SecretKind kind, CancellationToken cancellationToken) => View.AskSecretAsync(kind, cancellationToken);
 
+    Task<SecretAnswer?> IConnectionView<DatabaseSession>.AskFileKeyAsync(
+        PromptPurpose.FileKey question, CancellationToken cancellationToken) =>
+        View.AskFileKeyAsync(question, cancellationToken);
+
     async Task<bool> IConnectionView<DatabaseSession>.RecoverHostKeyAsync(
         Guid id, HostKeyFailure failure, CancellationToken cancellationToken)
     {
@@ -194,6 +241,14 @@ internal sealed class OpenConnection : IConnectionView<DatabaseSession>
         return saved is not null && await View.CredentialPrompter.RecoverHostKeyAsync(
             _workbench.Core, saved, failure, cancellationToken).ConfigureAwait(true);
     }
+
+    Task<bool> IConnectionView<DatabaseSession>.RecoverHostKeyAsync(
+        SavedConnection copy, HostKeyFailure failure, CancellationToken cancellationToken) =>
+        View.CredentialPrompter.RecoverHostKeyAsync(_workbench.Core, copy, failure, cancellationToken);
+
+    Task<LocalUseAnswer> IConnectionView<DatabaseSession>.AskLocalUseAsync(
+        LocalUseQuestion question, CancellationToken cancellationToken) =>
+        TeamConnectionDialogs.AskLocalUseAsync(View, _workbench, question, cancellationToken);
 
     void IConnectionView<DatabaseSession>.CancelRecovery() => View.CancelRecovery();
 

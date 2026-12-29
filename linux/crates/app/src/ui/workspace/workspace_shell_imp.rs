@@ -57,6 +57,8 @@ pub struct WorkspaceShell {
     #[template_child]
     pub refresh_tables_button: TemplateChild<gtk::Button>,
     #[template_child]
+    pub support_button: TemplateChild<gtk::Button>,
+    #[template_child]
     pub sidebar_bar: TemplateChild<gtk::ActionBar>,
     #[template_child]
     pub sidebar_add_button: TemplateChild<gtk::MenuButton>,
@@ -91,8 +93,6 @@ pub struct WorkspaceShell {
     #[template_child]
     pub connection_icon: TemplateChild<gtk::Image>,
     #[template_child]
-    pub save_changes_button: TemplateChild<gtk::Button>,
-    #[template_child]
     pub refresh_page_button: TemplateChild<gtk::Button>,
     #[template_child]
     pub assistant_toggle: TemplateChild<gtk::ToggleButton>,
@@ -110,6 +110,8 @@ pub struct WorkspaceShell {
     pub tab_bar: TemplateChild<adw::TabBar>,
     #[template_child]
     pub session_banners: TemplateChild<gtk::Stack>,
+    #[template_child]
+    pub pending_bars: TemplateChild<gtk::Box>,
     #[template_child]
     pub tab_stack: TemplateChild<gtk::Stack>,
     #[template_child]
@@ -143,6 +145,7 @@ pub struct WorkspaceShell {
     pub(super) favorites_connection: Cell<Option<uuid::Uuid>>,
     pub(super) favorites_watch: RefCell<Option<tablepro_session::runtime::WatchForwarder>>,
     pub(super) favorites_availability: RefCell<Option<tablepro_session::runtime::WatchForwarder>>,
+    pub(super) support_prompt: RefCell<Option<tablepro_session::runtime::WatchForwarder>>,
     /// The window the shell added its actions to.
     pub(super) window: glib::WeakRef<adw::ApplicationWindow>,
     pub(super) sender: OnceCell<InputSender<SessionWindowInput>>,
@@ -160,9 +163,6 @@ pub struct WorkspaceShell {
     pub(super) history_gate: RefCell<Option<glib::JoinHandle<()>>>,
     /// What follows the session in front, let go of at shutdown.
     pub(super) watches: RefCell<Vec<gtk::ExpressionWatch>>,
-    pub(super) save_changes_binding: RefCell<Option<glib::Binding>>,
-    pub(super) save_changes_view:
-        RefCell<Option<(glib::WeakRef<crate::ui::browse_tab::BrowseTab>, glib::SignalHandlerId)>>,
     /// The overview's new tab, connected to the front's tab factory.
     pub(super) create_tab: RefCell<Option<glib::SignalHandlerId>>,
     /// The tab of this window a drag has out of the view.

@@ -101,7 +101,8 @@ struct DataFileControllerTests {
     }
 
     private func column(_ controller: DataFileController, _ index: Int) -> [String] {
-        controller.tableRows.rows.map { row in
+        (0..<controller.tableRows.count).map { position in
+            let row = controller.tableRows.materializedRow(at: position)!
             guard case .text(let text) = row.values[index] else { return "" }
             return text
         }
@@ -135,12 +136,12 @@ struct DataFileControllerTests {
         #expect(column(controller, 1) == ["Rome"])
     }
 
-    @Test("A raw row or a column the file lacks refuses the apply instead of showing every row as filtered")
+    @Test("A column the file lacks refuses the apply instead of showing every row as filtered")
     func unrunnableRowRefusesApply() async throws {
         let (controller, _) = try await loaded("name,city\nA,Paris\nB,London\n")
         controller.filterState.filters = [
             TableFilter(columnName: "city", value: "London"),
-            TableFilter.rawCondition("id > 5"),
+            TableFilter(columnName: "country", value: "VN"),
         ]
 
         controller.applyCheckedFilters()
@@ -149,10 +150,20 @@ struct DataFileControllerTests {
         #expect(controller.filterState.applied == nil)
         #expect(controller.statusMessage == String(localized: "This file cannot filter rows with these conditions."))
         #expect(column(controller, 0) == ["A", "B"])
+    }
 
-        controller.filterState.filters = [TableFilter(columnName: "country", value: "VN")]
+    @Test("A clause is not one of the file's conditions: the checked conditions run without it")
+    func clauseStaysOutOfTheConditions() async throws {
+        let (controller, _) = try await loaded("name,city\nA,Paris\nB,London\n")
+        let london = TableFilter(columnName: "city", value: "London")
+        controller.filterState.filters = [london, TableFilter.rawCondition("id > 5")]
+
         controller.applyCheckedFilters()
-        #expect(controller.filterState.applied == nil)
+        await controller.waitForPendingWork()
+
+        let ran = controller.filterState.applied?.filters.map(\.id)
+        #expect(ran == [london.id])
+        #expect(column(controller, 0) == ["B"])
     }
 
     // Compared as text, "9" sorts after "50" and would be kept too.
@@ -164,6 +175,22 @@ struct DataFileControllerTests {
         await controller.waitForPendingWork()
 
         #expect(column(controller, 0) == ["100"])
+    }
+
+    // A cell filter skipped the commit, so Escape went back past it and the bar dropped a condition still running.
+    @Test("Escape after a cell filter keeps the condition it added")
+    func cellFilterMovesTheRevertPoint() async throws {
+        let (controller, _) = try await loaded("amount,name\n9,nine\n50,fifty\n100,hundred\n")
+        var applied = controller.filterState
+        applied.filters = [TableFilter(columnName: "amount", filterOperator: .greaterThan, value: "9")]
+        controller.commitFilterState(applied.applyingCheckedRows())
+        await controller.waitForPendingWork()
+
+        controller.addFilter(TableFilter(columnName: "amount", filterOperator: .lessThan, value: "100"))
+        await controller.waitForPendingWork()
+
+        #expect(controller.filterState.revertingEdit() == nil)
+        #expect(column(controller, 0) == ["50"])
     }
 
     @Test("Picking a value from the column statistics filters the file to its rows")
@@ -314,7 +341,7 @@ struct DataFileControllerTests {
         controller.pageSize = 10
         controller.goToPage(offsetBy: 2)
         #expect(controller.pageOffset == 20)
-        controller.searchText = "row1"
+        controller.setQuickSearch("row1")
         controller.runQuery()
         await controller.waitForPendingWork()
         #expect(controller.pageOffset == 0)
@@ -633,7 +660,7 @@ struct DataFileControllerTests {
     func opensJSONLines() async throws {
         let (controller, _) = try await loaded("{\"id\":1,\"name\":null}\n{\"id\":2,\"city\":\"Hue\"}\n", fileExtension: "jsonl")
         #expect(controller.columnNames.displayNames == ["id", "name", "city"])
-        #expect(controller.tableRows.rows[0].values[1] == .null)
+        #expect(controller.tableRows.value(at: 0, column: 1) == .null)
         #expect(controller.tableRows.columnNullable["name"] == true)
         #expect(controller.isEditable)
     }
@@ -796,8 +823,8 @@ struct DataFileControllerTests {
         #expect(column(controller, 0) == ["B"])
     }
 
-    @Test("Filters on columns a header toggle renamed stop counting as applied")
-    func headerToggleDropsUnresolvableFilters() async throws {
+    @Test("Filters follow their column through a header toggle")
+    func headerToggleCarriesFilters() async throws {
         let (controller, _) = try await loaded("name,city\nA,Paris\nB,London\n")
         controller.filterState.filters = [TableFilter(columnName: "city", value: "London")]
         controller.applyCheckedFilters()
@@ -806,8 +833,90 @@ struct DataFileControllerTests {
         controller.setUsesFirstRowAsHeader(false)
         await controller.waitForPendingWork()
 
+        #expect(controller.filterState.filters.map(\.columnName) == ["Column 2"])
+        #expect(controller.filterState.applied?.filters.map(\.columnName) == ["Column 2"])
+        #expect(column(controller, 0) == ["B"])
+    }
+
+    @Test("Deleting a column keeps filters, hidden columns and Display As on their own columns")
+    func deleteKeepsColumnStateOnItsColumn() async throws {
+        let (controller, _) = try await loaded("name,name,city\nA,x,Paris\nB,y,London\n")
+        #expect(controller.columnNames.displayNames == ["name", "name (2)", "city"])
+        controller.filterState.filters = [TableFilter(columnName: "name (2)", value: "y")]
+        controller.applyCheckedFilters()
+        await controller.waitForPendingWork()
+        controller.columnLayout.hiddenColumns = ["name (2)"]
+        controller.gridModel.store.displayFormats = [nil, nil, .json]
+
+        controller.deleteColumns([controller.columnNames.ids[0]])
+        await controller.waitForPendingWork()
+
+        #expect(controller.columnNames.displayNames == ["name", "city"])
+        #expect(controller.filterState.filters.map(\.columnName) == ["name"])
+        #expect(controller.filterState.applied?.filters.map(\.columnName) == ["name"])
+        #expect(controller.columnLayout.hiddenColumns == ["name"])
+        #expect(controller.gridModel.store.displayFormats == [nil, .json])
+        #expect(column(controller, 1) == ["London"])
+
+        controller.undoManager?.undo()
+        await controller.waitForPendingWork()
+
+        #expect(controller.filterState.applied?.filters.map(\.columnName) == ["name (2)"])
+        #expect(controller.columnLayout.hiddenColumns == ["name (2)"])
+        #expect(controller.gridModel.store.displayFormats == [nil, nil, .json])
+    }
+
+    @Test("Undoing a cell edit keeps the Display As and hidden columns chosen after it")
+    func undoKeepsLaterColumnChoices() async throws {
+        let (controller, _) = try await loaded("name,payload\nA,{}\nB,[]\n")
+        controller.setCell(pageRow: 0, column: 0, text: "Z")
+        controller.gridModel.store.displayFormats = [nil, .json]
+        controller.columnLayout.hiddenColumns = ["name"]
+
+        controller.undoManager?.undo()
+        await controller.waitForPendingWork()
+
+        #expect(column(controller, 0) == ["A", "B"])
+        #expect(controller.gridModel.store.displayFormats == [nil, .json])
+        #expect(controller.columnLayout.hiddenColumns == ["name"])
+    }
+
+    @Test("Inserting a column with a taken name leaves a filter on the column it was set on")
+    func insertKeepsFilterOnItsColumn() async throws {
+        let (controller, _) = try await loaded("name,name\nA,x\nB,y\n")
+        controller.filterState.filters = [TableFilter(columnName: "name", value: "A")]
+        controller.applyCheckedFilters()
+        await controller.waitForPendingWork()
+
+        controller.insertColumn(named: "name", at: 0)
+        controller.applyCheckedFilters()
+        await controller.waitForPendingWork()
+
+        #expect(controller.columnNames.displayNames == ["name", "name (2)", "name (3)"])
+        #expect(controller.filterState.applied?.filters.map(\.columnName) == ["name (2)"])
+        #expect(column(controller, 1) == ["A"])
+    }
+
+    @Test("Splitting a filtered column drops its filter, reruns, and undo brings the filter back")
+    func splitDropsFilterAndUndoRestoresIt() async throws {
+        let (controller, _) = try await loaded("name,city\nA,Paris Nord\nB,London\n")
+        controller.filterState.filters = [TableFilter(columnName: "city", filterOperator: .contains, value: "Paris")]
+        controller.applyCheckedFilters()
+        await controller.waitForPendingWork()
+        #expect(controller.visibleRowCount == 1)
+
+        controller.splitColumn(controller.columnNames.ids[1], separator: .literal(" "))
+        await controller.waitForPendingWork()
+
+        #expect(controller.filterState.filters.isEmpty)
         #expect(controller.filterState.applied == nil)
-        #expect(controller.visibleRowCount == 3)
+        #expect(controller.visibleRowCount == 2)
+
+        controller.undoManager?.undo()
+        await controller.waitForPendingWork()
+
+        #expect(controller.filterState.applied?.filters.map(\.columnName) == ["city"])
+        #expect(controller.visibleRowCount == 1)
     }
 
     @Test("Undoing a column delete brings back its filter and sort")

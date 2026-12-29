@@ -12,13 +12,22 @@ import TableProSSHConfig
 import TableProSSHTransport
 
 /// Manages SSH tunnels for database connections using libssh2
-actor SSHTunnelManager: TunnelManaging {
+actor SSHTunnelManager: TunnelForwardOpening {
     static let shared = SSHTunnelManager()
     private static let logger = Logger(subsystem: "com.TablePro", category: "SSHTunnelManager")
 
     private var tunnels: [UUID: LibSSH2Tunnel] = [:]
     private var creations = TunnelCreationGenerations()
+    // One SSH session per route, shared by every connection on it.
+    private let sessions = SSHSessions()
     private let localPortCandidates: @Sendable () -> [Int]
+    // One open per tunnel and target, so drivers redirected together share the forward it opens.
+    private var forwardOpens: [AddedForwardKey: Task<Int, any Error>] = [:]
+
+    private struct AddedForwardKey: Hashable {
+        let tunnel: UUID
+        let target: TunnelForwardTarget
+    }
 
     /// Static registry for synchronous termination during app shutdown
     private static let tunnelRegistry = OSAllocatedUnfairLock(initialState: [UUID: LibSSH2Tunnel]())
@@ -27,72 +36,37 @@ actor SSHTunnelManager: TunnelManaging {
         self.localPortCandidates = localPortCandidates
     }
 
+    // Dials `chain` as it was resolved, so what signs in is what the caller read.
     func createTunnel(
         connectionId: UUID,
-        sshHost: String,
-        sshPort: Int? = nil,
-        sshUsername: String,
-        authMethod: SSHAuthMethod,
-        privateKeyPath: String? = nil,
-        keyPassphrase: String? = nil,
-        sshPassword: String? = nil,
-        agentSocketPath: String? = nil,
+        chain: ResolvedSSHChain,
+        credentials: SSHTunnelCredentials,
         destination: SSHForwardDestination,
-        jumpHosts: [SSHJumpHost] = [],
-        totpMode: TOTPMode = .none,
-        totpSecret: String? = nil,
-        totpAlgorithm: TOTPAlgorithm = .sha1,
-        totpDigits: Int = 6,
-        totpPeriod: Int = 30,
         deadline: ConnectionDeadline = ConnectionDeadline(configuredSeconds: nil)
     ) async throws -> Int {
         let generation = creations.begin(connectionId)
         defer { creations.finish(generation, for: connectionId) }
-        let timeoutEndpoint = ConnectionTimeoutEndpoint.tunnel("\(sshHost):\(sshPort ?? 22)")
+        let timeoutEndpoint = ConnectionTimeoutEndpoint.tunnel("\(chain.config.host):\(chain.config.port ?? 22)")
         try deadline.check(endpoint: timeoutEndpoint)
         if tunnels[connectionId] != nil {
             try await discardTunnel(connectionId: connectionId)
         }
 
-        let config = SSHConfiguration(
-            enabled: true,
-            host: sshHost,
-            port: sshPort,
-            username: sshUsername,
-            authMethod: authMethod,
-            privateKeyPath: privateKeyPath ?? "",
-            agentSocketPath: agentSocketPath ?? "",
-            jumpHosts: jumpHosts,
-            totpMode: totpMode,
-            totpAlgorithm: totpAlgorithm,
-            totpDigits: totpDigits,
-            totpPeriod: totpPeriod
-        )
-
-        let credentials = SSHTunnelCredentials(
-            sshPassword: sshPassword,
-            keyPassphrase: keyPassphrase,
-            totpSecret: totpSecret,
-            keyboardInteractivePromptProvider: nil
-        )
-
         try deadline.check(endpoint: timeoutEndpoint)
-        let listener = try LibSSH2TunnelFactory.bindLocalListener(candidates: localPortCandidates())
-        let creationTask = Task.detached {
-            try await LibSSH2TunnelFactory.createTunnel(
-                connectionId: connectionId,
-                config: config,
-                credentials: credentials,
-                destination: destination,
-                listener: listener,
-                deadline: deadline
-            )
-        }
-        let tunnel = try await withTaskCancellationHandler {
-            try await creationTask.value
-        } onCancel: {
-            creationTask.cancel()
-        }
+        let tunnel = try await SSHTunnelOpener.open(
+            connectionId: connectionId,
+            chain: chain,
+            credentials: credentials,
+            destination: destination,
+            sessions: sessions,
+            localPortCandidates: localPortCandidates,
+            deadline: deadline,
+            onDeath: { [weak self] tunnel in
+                Task { [weak self] in
+                    await self?.handleTunnelDeath(tunnel)
+                }
+            }
+        )
 
         do {
             try deadline.check(endpoint: timeoutEndpoint)
@@ -106,20 +80,58 @@ actor SSHTunnelManager: TunnelManaging {
             throw CancellationError()
         }
 
-        tunnel.onDeath = { [weak self] id in
-            Task { [weak self] in
-                await self?.handleTunnelDeath(connectionId: id)
-            }
-        }
-
         tunnels[connectionId] = tunnel
         Self.tunnelRegistry.withLock { $0[connectionId] = tunnel }
-
         tunnel.startForwarding(destination: destination)
-        tunnel.startKeepAlive()
+        // The shared session can die between the destination check and adoption, before this tunnel was listed.
+        guard tunnel.isRunning else {
+            tunnels.removeValue(forKey: connectionId)
+            Self.tunnelRegistry.withLock { $0[connectionId] = nil }
+            tunnel.close()
+            throw SSHTunnelError.tunnelCreationFailed("The SSH connection closed")
+        }
 
-        Self.logger.info("Tunnel created for \(connectionId) on local port \(listener.port)")
-        return listener.port
+        Self.logger.info("Tunnel created for \(connectionId) on local port \(tunnel.localPort)")
+        return tunnel.localPort
+    }
+
+    func forwardingTunnel(connectionId: UUID) -> UUID? {
+        guard let tunnel = tunnels[connectionId], tunnel.isRunning else { return nil }
+        return tunnel.id
+    }
+
+    // On the tunnel the driver was created on, so the forward rides the session its chain signed in to, and closes
+    // with it. A tunnel rebuilt since then refuses: its chain is not the one the driver's server was reached through.
+    func openForward(
+        connectionId: UUID,
+        tunnel tunnelId: UUID,
+        to target: TunnelForwardTarget,
+        deadline: ConnectionDeadline
+    ) async throws -> Int {
+        guard let tunnel = tunnels[connectionId], tunnel.id == tunnelId, tunnel.isRunning else {
+            throw TunnelForwardError.tunnelClosed
+        }
+        let destination = SSHForwardDestination.tcp(host: target.host, port: target.port)
+        if let port = tunnel.forwardPort(to: destination) { return port }
+        let key = AddedForwardKey(tunnel: tunnelId, target: target)
+        if let pending = forwardOpens[key] { return try await pending.value }
+        let opening = forwardOpens.keys.filter { $0.tunnel == tunnelId }
+            .map { SSHForwardDestination.tcp(host: $0.target.host, port: $0.target.port) }
+        guard tunnel.addedDestinations.union(opening).count < TunnelForwardTarget.limitPerTunnel else {
+            throw TunnelForwardError.tooManyForwards
+        }
+        let candidates = localPortCandidates()
+        let open = Task {
+            try await SSHTunnelOpener.addForward(
+                on: tunnel,
+                destination: destination,
+                localPortCandidates: candidates,
+                deadline: deadline
+            )
+        }
+        forwardOpens[key] = open
+        defer { forwardOpens[key] = nil }
+        return try await open.value
     }
 
     // Also ends a creation still dialing, so nothing it builds is adopted after the close returned.
@@ -131,7 +143,14 @@ actor SSHTunnelManager: TunnelManaging {
     private func discardTunnel(connectionId: UUID) async throws {
         guard let tunnel = tunnels.removeValue(forKey: connectionId) else { return }
         Self.tunnelRegistry.withLock { $0[connectionId] = nil }
+        cancelForwardOpens(on: tunnel)
         tunnel.close()
+    }
+
+    private func cancelForwardOpens(on tunnel: LibSSH2Tunnel) {
+        for (key, open) in forwardOpens where key.tunnel == tunnel.id {
+            open.cancel()
+        }
     }
 
     func closeAllTunnels() async {
@@ -141,8 +160,10 @@ actor SSHTunnelManager: TunnelManaging {
         Self.tunnelRegistry.withLock { $0.removeAll(); return }
 
         for (_, tunnel) in currentTunnels {
+            cancelForwardOpens(on: tunnel)
             tunnel.close()
         }
+        await sessions.closeAll()
     }
 
     /// Synchronously terminate all SSH tunnel processes.
@@ -156,6 +177,7 @@ actor SSHTunnelManager: TunnelManaging {
         for tunnel in tunnelsToClose {
             tunnel.closeSync()
         }
+        LibSSH2SharedSession.closeAllSync()
     }
 
     /// Test SSH connectivity without creating a tunnel.
@@ -189,6 +211,37 @@ actor SSHTunnelManager: TunnelManaging {
         tunnels[connectionId]?.dialedRoute
     }
 
+    // user@host of the server the connection's tunnel ends at, nil when none is up. No I/O and no hop to the actor, so
+    // a menu can ask.
+    nonisolated static func shellDestination(connectionId: UUID) -> String? {
+        guard let tunnel = tunnelRegistry.withLock({ $0[connectionId] }), tunnel.isRunning else { return nil }
+        return tunnel.shellDestination
+    }
+
+    // On the session the tunnel signed in with: nothing signs in again and no host key is asked about.
+    func makeShell(connectionId: UUID) throws -> LibSSH2Shell {
+        guard let shell = tunnels[connectionId]?.makeShell() else { throw SSHShellError.noTunnel }
+        return shell
+    }
+
+    // For a connection whose database is down: signs in as its tunnel would, or takes the session it still has.
+    func openShell(
+        connectionId: UUID,
+        chain: ResolvedSSHChain,
+        credentials: SSHTunnelCredentials,
+        destination: SSHForwardDestination,
+        deadline: ConnectionDeadline
+    ) async throws -> LibSSH2Shell {
+        try await SSHTunnelOpener.openShell(
+            connectionId: connectionId,
+            chain: chain,
+            credentials: credentials,
+            destination: destination,
+            sessions: sessions,
+            deadline: deadline
+        )
+    }
+
     func getLocalPort(connectionId: UUID) -> Int? {
         guard let tunnel = tunnels[connectionId], tunnel.isRunning else {
             return nil
@@ -205,9 +258,13 @@ actor SSHTunnelManager: TunnelManaging {
 
     // MARK: - Private
 
-    private func handleTunnelDeath(connectionId: UUID) async {
-        guard tunnels.removeValue(forKey: connectionId) != nil else { return }
+    // Only the tunnel listed for its connection: one already replaced or closed has nothing to recover.
+    private func handleTunnelDeath(_ tunnel: LibSSH2Tunnel) async {
+        let connectionId = tunnel.connectionId
+        guard tunnels[connectionId] === tunnel else { return }
+        tunnels.removeValue(forKey: connectionId)
         Self.tunnelRegistry.withLock { $0[connectionId] = nil }
+        cancelForwardOpens(on: tunnel)
         Self.logger.warning("Tunnel died for connection \(connectionId)")
         await DatabaseManager.shared.handleSSHTunnelDied(connectionId: connectionId)
     }

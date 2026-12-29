@@ -34,7 +34,7 @@ enum ExportError: LocalizedError {
         case .encodingFailed:
             return String(localized: "Failed to encode content as UTF-8")
         case .formatNotFound(let formatId):
-            return String(format: String(localized: "Export format '%@' not found"), formatId)
+            return String(format: String(localized: "Export format “%@” not found"), formatId)
         }
     }
 }
@@ -55,13 +55,10 @@ struct ExportState {
     // False for an export that writes no rows, which then reports its progress in objects.
     var readsRows = true
 
-    // Set when the row total came from statistics, or when some tables could not be counted.
+    // Set when the row total came from the catalog's statistics.
     var rowTotalIsEstimate = false
-    var estimateNote: String?
 
-    /// What the export wrote, as opposed to what went wrong with it. Kept apart from `warnings`
-    /// because the success alert reads a non-empty `warnings` as a problem: it retitles itself,
-    /// takes the caution icon, and drops its "Do not show this again" checkbox.
+    // Kept apart from `warnings`: the success alert reads a non-empty `warnings` as a problem and drops its checkbox.
     var notes: [String] = []
 }
 
@@ -94,11 +91,7 @@ final class ExportService: ObservableObject {
         self.exportPlugin = exportPlugin
     }
 
-    /// Rows already in memory still need the engine that produced them: a SQL export has to quote
-    /// identifiers and escape literals the way that engine reads them back. The driver is asked for
-    /// nothing but those two pure functions here, so an installed handle is enough and no lease is
-    /// taken. It is optional only because a connection can be gone by the time the sheet runs, and
-    /// the formats that carry no SQL still export fine without one.
+    // The driver only quotes and escapes for rows already held, so no lease is taken; nil once the connection is gone.
     init(queryResultsDriver driver: DatabaseDriver?, databaseType: DatabaseType) {
         self.driver = driver
         self.databaseType = databaseType
@@ -130,7 +123,7 @@ final class ExportService: ObservableObject {
         PluginManager.shared.exportPlugin(forFormat: formatId)
     }
 
-    /// The one table a query export writes. `QueryExportOptions` says why it carries no structure.
+    // `QueryExportOptions` says why a query export carries no structure.
     private static func queryResultExportTable(
         named name: String,
         plugin: any ExportFormatPlugin
@@ -166,10 +159,7 @@ final class ExportService: ObservableObject {
         }
     }
 
-    /// The status line a plugin writes with `PluginExportProgress.setStatus`. Nothing observed it,
-    /// so "Compressing..." never reached a user in any export. The empty guard sits outside the hop
-    /// deliberately: the channel is seeded empty and `fetchTotalRowCount` may already have put its
-    /// own message in `statusMessage`.
+    // Outside the hop: the channel is seeded empty, and the row count may already have set `statusMessage`.
     private func observeStatus(on nsProgress: Progress) -> NSKeyValueObservation {
         nsProgress.observe(\.localizedAdditionalDescription) { [weak self] observed, _ in
             let status = observed.localizedAdditionalDescription ?? ""
@@ -218,19 +208,18 @@ final class ExportService: ObservableObject {
         try throwIfStopped()
 
         let safeModeIsReadOnly = ExecutionGateProvider.runsAtReadOnly(driver.connection.id)
+        let masking = maskingPolicy(for: driver)
         let dataSource = ExportDataSourceAdapter(
             driver: driver,
             databaseType: databaseType,
-            safeModeIsReadOnly: safeModeIsReadOnly
+            safeModeIsReadOnly: safeModeIsReadOnly,
+            maskingPolicy: masking
         )
 
         state.readsRows = !rowObjects.isEmpty
-        state.totalRows = await fetchTotalRowCount(
+        state.totalRows = await estimateTotalRows(
             for: rowObjects.filter { $0.kind.carriesRows },
-            driver: driver,
-            databaseType: databaseType,
-            dataSource: dataSource,
-            context: driver.readOnlyRunContext(safeModeIsReadOnly: safeModeIsReadOnly)
+            dataSource: dataSource
         )
         try throwIfStopped()
 
@@ -281,7 +270,7 @@ final class ExportService: ObservableObject {
         do {
             result = try await plugin.export(
                 tables: pluginTables,
-                dataSource: MaskingExportDataSource.wrapping(dataSource, policy: maskingPolicy(for: driver)),
+                dataSource: MaskingExportDataSource.wrapping(dataSource, policy: masking),
                 destination: url,
                 progress: progress
             )
@@ -294,7 +283,7 @@ final class ExportService: ObservableObject {
 
         state.processedRows = progress.processedRows
 
-        state.warnings = result.warnings + dataSource.cappedTableWarnings
+        state.warnings = result.warnings + dataSource.cappedTableWarnings + dataSource.unreadableTextWarnings
         state.notes = result.notes
     }
 
@@ -341,6 +330,7 @@ final class ExportService: ObservableObject {
             fillUnloaded: fillUnloaded
         )
         try await export(dataSource: dataSource, config: config, to: url)
+        state.warnings += dataSource.unreadableTextWarnings
     }
 
     func export(
@@ -450,11 +440,13 @@ final class ExportService: ObservableObject {
         )
         try throwIfStopped()
 
+        let masking = maskingPolicy(for: driver)
         let dataSource = StreamingQueryExportDataSource(
             query: LeadingRowsStatement.resolve(query, rowCap: nil, databaseType: databaseType).sql,
             driver: driver,
             databaseType: databaseType,
-            safeModeIsReadOnly: ExecutionGateProvider.runsAtReadOnly(driver.connection.id)
+            safeModeIsReadOnly: ExecutionGateProvider.runsAtReadOnly(driver.connection.id),
+            maskingPolicy: masking
         )
 
         let nsProgress = Progress(totalUnitCount: Int64(max(estimatedRows, 1)))
@@ -479,9 +471,7 @@ final class ExportService: ObservableObject {
         do {
             result = try await plugin.export(
                 tables: [exportTable],
-                dataSource: MaskingExportDataSource.wrapping(
-                    dataSource, policy: maskingPolicy(for: driver), streamsTables: false
-                ),
+                dataSource: MaskingExportDataSource.wrapping(dataSource, policy: masking, streamsTables: false),
                 destination: url,
                 progress: progress
             )
@@ -499,7 +489,7 @@ final class ExportService: ObservableObject {
             pagination: PaginationCapability.of(databaseType),
             driverCut: dataSource.driverRowCut
         )
-        state.warnings = result.warnings + [capWarning].compactMap { $0 }
+        state.warnings = result.warnings + [capWarning].compactMap { $0 } + dataSource.unreadableTextWarnings
         state.notes = result.notes
     }
 
@@ -511,124 +501,75 @@ final class ExportService: ObservableObject {
     ) -> String? {
         let engineCut = pagination.maximumRows.flatMap { exportedRows >= $0 ? $0 : nil }
         guard let maximum = engineCut ?? driverCut else { return nil }
-        return String(
-            format: String(localized: "Only the first %lld rows were exported, the most this database returns from one query."),
+        return String.localizedStringWithFormat(
+            String(localized: "Only the first %lld rows were exported, the most this database returns from one query."),
             maximum
         )
     }
 
-    // MARK: - Row Count Fetching
+    // MARK: - Row Total
 
-    private func qualifiedTableRef(
-        for table: ExportObjectItem,
-        driver: DatabaseDriver,
-        databaseType: DatabaseType
-    ) -> String {
-        SchemaQualifiedName.render(
-            name: table.name,
-            schema: table.databaseName,
-            databaseType: databaseType,
-            quote: driver.quoteIdentifier
-        )
-    }
-
-    // The non-SQL count asks the data source: the driver answers for whichever database it is leased to.
-    private func fetchTotalRowCount(
+    // The total only sizes the progress bar, so it comes from the catalog's estimate. An exact COUNT(*) is a full
+    // scan on PostgreSQL and InnoDB, and the export would read every table twice before its first row.
+    private func estimateTotalRows(
         for tables: [ExportObjectItem],
-        driver: DatabaseDriver,
-        databaseType: DatabaseType,
-        dataSource: ExportDataSourceAdapter,
-        context: PluginStatementContext?
+        dataSource: ExportDataSourceAdapter
     ) async -> Int {
         guard !tables.isEmpty else { return 0 }
-        // At Read-Only a count runs read-only too: a view's COUNT(*) runs the view.
-        let runCount: (String) async throws -> QueryResult = { query in
-            guard let context else { return try await driver.execute(query: query) }
-            return try await driver.execute(query: query, context: context)
-        }
+        // A filter can keep any share of the rows, so no estimate bounds it, and a partial sum would park the bar.
+        guard !tables.contains(where: { ExportRowTotal.isUnknowable($0.rowScope) }) else { return 0 }
 
-        var total = 0
-        var failedCount = 0
-
-        if PluginManager.shared.editorLanguage(for: databaseType) != .sql {
-            state.rowTotalIsEstimate = true
-            for table in tables {
-                guard !isStopRequested else { return total }
+        var estimates: [Int: Int] = [:]
+        let groups = Dictionary(grouping: tables.indices) { tables[$0].databaseName }
+        for (databaseName, indices) in groups.sorted(by: { $0.key < $1.key }) {
+            guard !isStopRequested else { return 0 }
+            if indices.count > 1, let bulk = await bulkEstimates(databaseName: databaseName, dataSource: dataSource) {
+                for index in indices {
+                    if let estimate = bulk[tables[index].name] { estimates[index] = estimate }
+                }
+                continue
+            }
+            for index in indices {
+                guard !isStopRequested else { return 0 }
+                let table = tables[index]
                 do {
-                    let count = try await dataSource.fetchApproximateRowCount(
+                    if let estimate = try await dataSource.fetchApproximateRowCount(
                         table: table.name, databaseName: table.databaseName
-                    )
-                    if let count {
-                        total = Self.saturatingSum(total, count)
+                    ) {
+                        estimates[index] = estimate
                     }
                 } catch {
-                    failedCount += 1
-                    Self.logger.warning("Failed to get approximate row count for \(table.qualifiedName): \(error.localizedDescription)")
-                }
-            }
-            if failedCount > 0 {
-                Self.logger.warning("\(failedCount) tables failed row count, the progress indicator may be inaccurate")
-                state.estimateNote = Self.estimatedProgressMessage(uncountedTables: failedCount)
-            }
-            return total
-        }
-
-        let chunkSize = 50
-
-        for chunkStart in stride(from: 0, to: tables.count, by: chunkSize) {
-            guard !isStopRequested else { return total }
-            let end = min(chunkStart + chunkSize, tables.count)
-            let batch = tables[chunkStart ..< end]
-
-            let unionParts = batch.map { table -> String in
-                let tableRef = qualifiedTableRef(for: table, driver: driver, databaseType: databaseType)
-                return "SELECT COUNT(*) AS c FROM \(tableRef)"
-            }
-            let batchQuery = unionParts.joined(separator: " UNION ALL ")
-
-            do {
-                let result = try await runCount(batchQuery)
-                for row in result.rows {
-                    if let cell = row.first, let count = Int(cell.asText ?? "0") {
-                        total = Self.saturatingSum(total, count)
-                    }
-                }
-            } catch {
-                for table in batch {
-                    guard !isStopRequested else { return total }
-                    do {
-                        let tableRef = qualifiedTableRef(for: table, driver: driver, databaseType: databaseType)
-                        let result = try await runCount("SELECT COUNT(*) FROM \(tableRef)")
-                        if let cell = result.rows.first?.first, let count = Int(cell.asText ?? "0") {
-                            total = Self.saturatingSum(total, count)
-                        }
-                    } catch {
-                        failedCount += 1
-                        Self.logger.warning("Failed to get row count for \(table.qualifiedName): \(error.localizedDescription)")
-                    }
+                    Self.logger.warning(
+                        "Failed to read the row estimate for \(table.qualifiedName): \(error.localizedDescription)"
+                    )
                 }
             }
         }
 
-        if failedCount > 0 {
-            Self.logger.warning("\(failedCount) tables failed row count, the progress indicator may be inaccurate")
-            state.rowTotalIsEstimate = true
-            state.estimateNote = Self.estimatedProgressMessage(uncountedTables: failedCount)
+        // A table with no estimate still reports its rows, so leaving it out would park the bar at its ceiling.
+        var total = 0
+        for index in tables.indices {
+            guard let rows = ExportRowTotal.rows(estimate: estimates[index], scope: tables[index].rowScope) else {
+                return 0
+            }
+            total = Self.saturatingSum(total, rows)
         }
+        state.rowTotalIsEstimate = total > 0
         return total
+    }
+
+    // One catalog statement for the whole schema. A failed read falls back to one estimate per table.
+    private func bulkEstimates(databaseName: String, dataSource: ExportDataSourceAdapter) async -> [String: Int]? {
+        do {
+            return try await dataSource.fetchBulkApproximateRowCounts(databaseName: databaseName)
+        } catch {
+            Self.logger.warning("Failed to read the schema's row estimates: \(error.localizedDescription)")
+            return nil
+        }
     }
 
     private static func saturatingSum(_ total: Int, _ count: Int) -> Int {
         let (sum, overflow) = total.addingReportingOverflow(count)
         return overflow ? (count < 0 ? .min : .max) : sum
-    }
-
-    /// Counts pick between an explicit singular and plural key. Automatic grammar agreement is a
-    /// SwiftUI `Text` facility: `String(localized:)` returns the markup verbatim.
-    private static func estimatedProgressMessage(uncountedTables: Int) -> String {
-        let template = uncountedTables == 1
-            ? String(localized: "Progress estimated (%lld table could not be counted)")
-            : String(localized: "Progress estimated (%lld tables could not be counted)")
-        return String(format: template, Int64(uncountedTables))
     }
 }

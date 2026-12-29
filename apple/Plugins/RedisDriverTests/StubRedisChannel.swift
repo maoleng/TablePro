@@ -37,11 +37,14 @@ final class StubRedisChannel: RedisClusterNodeConnection, @unchecked Sendable {
     }
 
     var isConnected: Bool { true }
+    var holdsOpenBlock: Bool { footprint.hasOpenBlock }
 
     func connect(reportingStage report: @escaping ConnectionStageReporter) async throws {}
     func disconnect() {}
     func cancelCurrentQuery() {}
-    func serverVersion() -> String? { "8.10.1" }
+    func serverRelease() -> RedisServerRelease? {
+        RedisServerRelease(product: "Redis", version: "8.10.1", redisVersion: "8.10.1")
+    }
     func currentDatabase() -> Int { sessionDatabase.current }
     func databaseForNextCommand() -> Int { footprint.pendingDatabase ?? sessionDatabase.current }
     func homeDatabase() -> Int { sessionDatabase.home }

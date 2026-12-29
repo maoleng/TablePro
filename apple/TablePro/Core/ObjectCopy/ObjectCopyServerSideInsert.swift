@@ -62,15 +62,18 @@ internal enum ObjectCopyServerSideInsert {
         )
         let targetList = input.targetColumns.map { driver.quoteIdentifier($0) }.joined(separator: ", ")
         let sourceList = input.sourceColumns.map { driver.quoteIdentifier($0) }.joined(separator: ", ")
+        // The INSERT names its columns by position, so an alias on a repeated source column changes nothing it writes.
         let select = SQLRowLimitClause.select(
             columns: sourceList,
             from: from,
             where: input.scope?.sanitizedFilter.nilIfEmpty,
             limit: input.scope?.rowLimit,
             driver: driver,
-            databaseType: input.target.databaseType
+            databaseType: input.target.databaseType,
+            windowedColumns: SQLRowLimitClause.distinctlyNamedList(input.sourceColumns, quote: driver.quoteIdentifier)
         )
-        return "INSERT INTO \(into) (\(targetList)) \(select)"
+        let overriding = input.overridesSystemValue ? "OVERRIDING SYSTEM VALUE " : ""
+        return "INSERT INTO \(into) (\(targetList)) \(overriding)\(select)"
     }
 
     internal struct Input: Sendable {
@@ -83,6 +86,7 @@ internal enum ObjectCopyServerSideInsert {
         internal let sourceColumns: [String]
         internal let targetColumns: [String]
         internal let scope: PluginExportRowScope?
+        internal var overridesSystemValue = false
     }
 
     // MARK: - Naming the other side

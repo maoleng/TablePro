@@ -154,14 +154,19 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
     }
 
     var serverVersion: String? {
-        // Fetched lazily and cached
-        stateLock.lock()
-        let cached = _cachedVersion
-        stateLock.unlock()
-        return cached
+        stateLock.withLock { _cachedVersion }
     }
 
     nonisolated(unsafe) private var _cachedVersion: String?
+    nonisolated(unsafe) private var _serverRelease: CassandraServerRelease?
+
+    var serverIdentity: PluginServerIdentity? {
+        stateLock.withLock {
+            _serverRelease.map {
+                PluginServerIdentity(product: $0.product, version: $0.version, report: $0.report)
+            }
+        }
+    }
 
     var supportsSchemas: Bool { false }
     var supportsTransactions: Bool { false }
@@ -184,6 +189,15 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
     // MARK: - Connection
 
     func connect() async throws {
+        if config.ssl.verifiesHostname, let name = CassandraContactPoints.firstHostName(in: config.host) {
+            throw CassandraPluginError.connectionFailed(String(
+                format: String(localized: """
+                    The Cassandra driver checks Verify Identity against the server's IP address, and %@ is a host \
+                    name. Enter the server's IP address, or set SSL Mode to Verify CA.
+                    """),
+                name
+            ))
+        }
         let connectDeadline = CassandraConnectDeadline(
             timeout: CassandraConnectTimeout(additionalFields: config.additionalFields)
         )
@@ -276,12 +290,24 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
                 serverVersion ?? "<unknown>"
             ))
         }
+
+        let scyllaVersion = await readScyllaVersion(within: connectDeadline)
+        stateLock.withLock {
+            _serverRelease = CassandraServerRelease(releaseVersion: _cachedVersion, scyllaVersion: scyllaVersion)
+        }
+    }
+
+    // Only names the server, so a failed or timed-out read leaves the Cassandra release and the connect goes on.
+    private func readScyllaVersion(within deadline: CassandraConnectDeadline) async -> String? {
+        guard let milliseconds = deadline.remainingMilliseconds() else { return nil }
+        return try? await connectionActor.scyllaVersion(requestTimeoutMilliseconds: milliseconds)
     }
 
     private func clearConnectedState() {
         stateLock.withLock {
             _currentKeyspace = nil
             _cachedVersion = nil
+            _serverRelease = nil
             _sessionConsistency = nil
         }
     }
@@ -318,14 +344,18 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
         try await runStatement(query, consistency: nil)
     }
 
-    private func runStatement(_ query: String, consistency: CassandraConsistency?) async throws -> PluginQueryResult {
+    private func runStatement(
+        _ query: String,
+        consistency: CassandraConsistency?,
+        byteLimit: Int? = nil
+    ) async throws -> PluginQueryResult {
         if let browse = CassandraBrowseStatement.parse(query) {
-            return try await runBrowse(browse, consistency: consistency)
+            return try await runBrowse(browse, consistency: consistency, byteLimit: byteLimit)
         }
         let cancellation = activeBrowse.begin()
         defer { activeBrowse.end(cancellation) }
         let rawResult = try await connectionActor.executeQuery(
-            query, consistency: consistency, cancellation: cancellation
+            query, consistency: consistency, byteLimit: byteLimit, cancellation: cancellation
         )
         if let refusal = CassandraRowWriter.unappliedWriteRefusal(
             statement: query, columns: rawResult.columns, rows: rawResult.rows
@@ -338,6 +368,7 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
             rows: rawResult.rows,
             rowsAffected: rawResult.rowsAffected,
             executionTime: rawResult.executionTime,
+            isTruncated: rawResult.isTruncated,
             statusMessage: consistency?.statusMessage(columns: rawResult.columns)
         )
     }
@@ -371,8 +402,20 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
         if let browse = CassandraBrowseStatement.parse(query) {
             return try await runBrowse(browse, consistency: consistency)
         }
+        return try await runPrepared(query, parameters: parameters, consistency: consistency)
+    }
+
+    private func runPrepared(
+        _ query: String,
+        parameters: [PluginCellValue],
+        consistency: CassandraConsistency?,
+        byteLimit: Int? = nil
+    ) async throws -> PluginQueryResult {
+        // Begun before the wait for the connection, so a Stop during that wait reaches the statement.
+        let cancellation = activeBrowse.begin()
+        defer { activeBrowse.end(cancellation) }
         let rawResult = try await connectionActor.executePrepared(
-            query, parameters: parameters, consistency: consistency
+            query, parameters: parameters, consistency: consistency, byteLimit: byteLimit, cancellation: cancellation
         )
         if let refusal = CassandraRowWriter.unappliedWriteRefusal(
             statement: query, columns: rawResult.columns, rows: rawResult.rows
@@ -385,6 +428,7 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
             rows: rawResult.rows,
             rowsAffected: rawResult.rowsAffected,
             executionTime: rawResult.executionTime,
+            isTruncated: rawResult.isTruncated,
             statusMessage: consistency?.statusMessage(columns: rawResult.columns)
         )
     }
@@ -411,33 +455,66 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
         return bounded
     }
 
+    func executeUserQuery(
+        query: String,
+        rowCap: Int?,
+        parameters: [PluginCellValue]?,
+        context: PluginStatementContext
+    ) async throws -> PluginQueryResult {
+        if let byteLimit = context.resultByteLimit {
+            let cap = rowCap.flatMap { $0 > 0 ? $0 : nil } ?? PluginRowLimits.emergencyMax
+            return try await boundedRead(query, parameters: parameters, rowCap: cap, byteLimit: byteLimit)
+        }
+        return try await PluginParameterBinder.withHostContext(context) {
+            try await executeUserQuery(query: query, rowCap: rowCap, parameters: parameters)
+        }
+    }
+
     // MARK: - Streaming
 
     func executeBoundedQuery(query: String, rowCap: Int) async throws -> PluginQueryResult? {
+        try await boundedRead(query, rowCap: rowCap, byteLimit: nil)
+    }
+
+    private func boundedRead(
+        _ query: String,
+        parameters: [PluginCellValue]? = nil,
+        rowCap: Int,
+        byteLimit: Int?
+    ) async throws -> PluginQueryResult {
         if let command = try CassandraShellCommand.parse(query) {
             return try run(command)
         }
         let consistency = sessionConsistency
         if let browse = CassandraBrowseStatement.parse(query) {
-            return try await runBrowse(browse.cappedAt(rowCap: rowCap), consistency: consistency, rowCap: rowCap)
+            return try await runBrowse(
+                browse.cappedAt(rowCap: rowCap), consistency: consistency, rowCap: rowCap, byteLimit: byteLimit
+            )
         }
+        let values = parameters.flatMap { $0.isEmpty ? nil : $0 }
         let bounded: PluginQueryResult
         do {
             bounded = try await PluginBoundedStream.collect(
-                streamRows(query: query, consistency: consistency),
-                rowCap: rowCap,
+                streamRows(query: query, parameters: values, consistency: consistency),
+                rowCap: max(rowCap, 1),
+                byteLimit: byteLimit,
                 startedAt: Date()
             )
         } catch let error as CassandraPluginError where error.refusesPaging {
-            let whole = try await runStatement(query, consistency: consistency)
-            let isTruncated = whole.rows.count > rowCap
+            let whole: PluginQueryResult
+            if let values {
+                whole = try await runPrepared(query, parameters: values, consistency: consistency, byteLimit: byteLimit)
+            } else {
+                whole = try await runStatement(query, consistency: consistency, byteLimit: byteLimit)
+            }
+            let exceedsCap = whole.rows.count > rowCap
             return PluginQueryResult(
                 columns: whole.columns,
                 columnTypeNames: whole.columnTypeNames,
-                rows: isTruncated ? Array(whole.rows.prefix(rowCap)) : whole.rows,
+                rows: exceedsCap ? Array(whole.rows.prefix(rowCap)) : whole.rows,
                 rowsAffected: min(whole.rows.count, rowCap),
                 executionTime: whole.executionTime,
-                isTruncated: isTruncated,
+                isTruncated: exceedsCap || whole.isTruncated,
                 statusMessage: whole.statusMessage
             )
         }
@@ -477,6 +554,7 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
 
     private func streamRows(
         query: String,
+        parameters: [PluginCellValue]? = nil,
         consistency: CassandraConsistency?
     ) -> AsyncThrowingStream<PluginStreamElement, Error> {
         if let browse = CassandraBrowseStatement.parse(query) {
@@ -484,11 +562,22 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
         }
         let cql = stripTrailingSemicolon(query)
         return PluginRowStream.makeBounded { continuation, abort in
+            // Begun before the wait for the connection, as `runPrepared` begins it, so a Stop during that wait reaches
+            // the statement.
+            let cancellation = parameters.map { _ in self.activeBrowse.begin(consumerLeft: { abort.isAborted }) }
             let streamTask = Task {
+                defer { if let cancellation { self.activeBrowse.end(cancellation) } }
                 do {
-                    try await self.connectionActor.streamQuery(
-                        cql, consistency: consistency, abort: abort, continuation: continuation
-                    )
+                    if let parameters, let cancellation {
+                        try await self.connectionActor.streamPrepared(
+                            cql, parameters: parameters, consistency: consistency, abort: abort,
+                            cancellation: cancellation, continuation: continuation
+                        )
+                    } else {
+                        try await self.connectionActor.streamQuery(
+                            cql, consistency: consistency, abort: abort, continuation: continuation
+                        )
+                    }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -504,13 +593,13 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
         let ks = resolveKeyspace(schema)
 
         let tablesQuery = """
-            SELECT table_name FROM system_schema.tables WHERE keyspace_name = \(SQLQuoting.stringLiteral(ks))
+            SELECT table_name, comment FROM system_schema.tables WHERE keyspace_name = \(SQLQuoting.stringLiteral(ks))
         """
         let tablesResult = try await executeCatalogQuery(tablesQuery)
 
         let tables = tablesResult.rows.compactMap { row -> PluginTableInfo? in
             guard let name = row[safe: 0]?.asText else { return nil }
-            return PluginTableInfo(name: name, type: "TABLE")
+            return PluginTableInfo(name: name, type: "TABLE", comment: row[safe: 1]?.asText?.nilIfEmpty)
         }
 
         return tables.sorted { $0.name < $1.name }
@@ -736,7 +825,7 @@ internal final class CassandraPluginDriver: PluginDatabaseDriver, @unchecked Sen
         let query = CassandraObjectQueries.tableComment(keyspace: resolveKeyspace(schema), table: table)
         let result = try await executeCatalogQuery(query)
         let comment = result.rows.first?[safe: 0]?.asText
-        return PluginTableMetadata(tableName: table, comment: comment?.isEmpty == false ? comment : nil, engine: "Cassandra")
+        return PluginTableMetadata(tableName: table, comment: comment?.isEmpty == false ? comment : nil)
     }
 
     func objectCommentStatement(name: String, objectType: String, schema: String?, comment: String?) -> String? {

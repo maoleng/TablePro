@@ -34,6 +34,7 @@ struct ConnectionSession: Identifiable {
     var pendingTruncates: Set<DatabaseTreeTableRef> = []
     var pendingDeletes: Set<DatabaseTreeTableRef> = []
     var tableOperationOptions: [DatabaseTreeTableRef: TableOperationOptions] = [:]
+    var pendingObjectOperations: [StagedObjectEntry] = []
     // What the sidebar lists and where a new tab opens, never where an open tab queries: a tab carries its own.
     var browseSchema: String?
     var browseDatabase: String?
@@ -47,6 +48,8 @@ struct ConnectionSession: Identifiable {
 
     // Never persisted.
     var cachedPassword: String?
+    // A link carried it, so it stays with this session and its server.
+    var cachesLinkPassword = false
 
     var resolvedBrowseDatabase: String {
         browseDatabase ?? connection.database
@@ -118,6 +121,7 @@ struct ConnectionSession: Identifiable {
         pendingTruncates = []
         pendingDeletes = []
         tableOperationOptions = [:]
+        pendingObjectOperations = []
     }
 
     mutating func clearAllState() {
@@ -132,10 +136,11 @@ struct ConnectionSession: Identifiable {
             && status == other.status
             && liveness == other.liveness
             && recovery == other.recovery
-            && connection == other.connection
+            && connection.isSameRecord(as: other.connection)
             && pendingTruncates == other.pendingTruncates
             && pendingDeletes == other.pendingDeletes
             && tableOperationOptions == other.tableOperationOptions
+            && pendingObjectOperations == other.pendingObjectOperations
             && browseSchema == other.browseSchema
             && browseDatabase == other.browseDatabase
             && connectionWarning == other.connectionWarning

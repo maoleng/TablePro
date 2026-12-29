@@ -11,9 +11,18 @@ enum ERDiagramEditError: LocalizedError, Equatable {
     case foreignKeyNotFound(table: String, name: String)
     case saveInProgress
     case referencedByStagedKey(table: String, column: String)
+    case missingUnderStagedKey(table: String, column: String)
 
     var errorDescription: String? {
         switch self {
+        case .missingUnderStagedKey(let table, let column):
+            String(
+                format: String(
+                    localized: "A foreign key staged in this diagram uses “%1$@.%2$@”, which that table no longer has. Change the key or undo the change to the column."
+                ),
+                table,
+                column
+            )
         case .referencedByStagedKey(let table, let column):
             String(
                 format: String(localized: "A foreign key staged in this diagram uses “%1$@.%2$@”. Save or undo that key before renaming the column."),
@@ -30,7 +39,7 @@ enum ERDiagramEditError: LocalizedError, Equatable {
     }
 }
 
-// Each edited table stages on a Structure tab session of its own, so Preview SQL and Save run the
+// Each edited table stages on a Structure tab session of its own, so Review Changes and Save run the
 // Structure tab's statement generator, Safe Mode check, confirmation and SQLite rebuild review.
 @MainActor
 final class ERDiagramSchemaEdits {
@@ -48,6 +57,10 @@ final class ERDiagramSchemaEdits {
     private var redoTables: [CatalogName] = []
     private var loading: [CatalogName: Task<StructureEditingSession, any Error>] = [:]
     private var appliedSubscriptions: [CatalogName: AnyCancellable] = [:]
+    private var editSubscriptions: [CatalogName: AnyCancellable] = [:]
+    private var changeSubscriptions: [CatalogName: AnyCancellable] = [:]
+    // Set while a command here stages, which records its own edit once the change has landed.
+    private var isStagingCommand = false
     private var isApplyingQueue = false
     private var generation = 0
 
@@ -73,6 +86,16 @@ final class ERDiagramSchemaEdits {
 
     var hasChanges: Bool {
         sessions.values.contains { $0.changeManager.hasChanges }
+    }
+
+    // The diagram's staged edits counted the way the Structure view counts one table's.
+    var changeSummary: PendingChangeSummary {
+        sessions.values.reduce(into: PendingChangeSummary()) { summary, session in
+            let table = session.changeManager.changeSummary
+            summary.added += table.added
+            summary.edited += table.edited
+            summary.deleted += table.deleted
+        }
     }
 
     var isSaving: Bool {
@@ -205,6 +228,18 @@ final class ERDiagramSchemaEdits {
     private func adopt(_ session: StructureEditingSession, for table: CatalogName) {
         guard sessions[table] == nil else { return }
         sessions[table] = session
+        // Every undo step, from the menu or typed in the inspector, puts its table in the save and undo order.
+        editSubscriptions[table] = session.changeManager.$undoStepCount
+            .dropFirst()
+            .sink { [weak self] _ in
+                guard let self, !isStagingCommand else { return }
+                recordEdit(on: table.text)
+            }
+        // A keystroke in the inspector changes the staged row the canvas draws, inside one undo step.
+        changeSubscriptions[table] = session.changeManager.$pendingChanges
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.onChange?() }
         appliedSubscriptions[table] = session.$appliedVersion
             .dropFirst()
             .sink { [weak self] _ in
@@ -222,6 +257,8 @@ final class ERDiagramSchemaEdits {
     private func forget(_ table: CatalogName) {
         sessions.removeValue(forKey: table)?.releaseViewWiring()
         appliedSubscriptions.removeValue(forKey: table)
+        editSubscriptions.removeValue(forKey: table)
+        changeSubscriptions.removeValue(forKey: table)
         tableOrder.removeAll { $0 == table }
         undoTables.removeAll { $0 == table }
         redoTables.removeAll { $0 == table }
@@ -232,6 +269,14 @@ final class ERDiagramSchemaEdits {
         for (table, session) in sessions where !session.changeManager.hasChanges && !session.isApplying {
             forget(table)
         }
+    }
+
+    // A command's change, recorded after it landed so the bar and the canvas count it at once.
+    private func stage(on table: String, _ change: () throws -> Void) rethrows {
+        isStagingCommand = true
+        defer { isStagingCommand = false }
+        try change()
+        recordEdit(on: table)
     }
 
     private func recordEdit(on tableName: String) {
@@ -260,26 +305,46 @@ final class ERDiagramSchemaEdits {
 
     func addForeignKey(_ foreignKey: EditableForeignKeyDefinition, to table: String) async throws {
         guard let manager = try await stagingManager(for: table) else { return }
-        manager.addForeignKey(foreignKey)
-        recordEdit(on: table)
+        stage(on: table) { manager.addForeignKey(foreignKey) }
     }
 
-    func dropForeignKey(named name: String, column: String, referencing referencedTable: String, on table: String) async throws {
+    // A key name is unique per table on every engine but DuckDB, which can give one name to keys into
+    // two tables, so the referenced table is matched too. The columns are matched against the baseline
+    // the first edit reads afresh, so a key replaced elsewhere since the diagram loaded is never dropped
+    // in its place. The working copy keeps the driver's spelling, which SQLite takes from the REFERENCES
+    // clause, and its columns' names from before a staged rename; the edge has the catalog's and the new.
+    func dropForeignKey(
+        named name: String,
+        columns: [String],
+        referencing referencedTable: String,
+        on table: String,
+        tables: [String]
+    ) async throws {
         guard let manager = try await stagingManager(for: table) else { return }
-        let previousName = manager.pendingChanges.values.lazy.compactMap { change -> String? in
-            guard case .modifyColumn(let old, let new) = change, new.name == column else { return nil }
-            return old.name
-        }.first
+        var renamed: [String: String] = [:]
+        for case .modifyColumn(let old, let new) in manager.pendingChanges.values where old.name != new.name {
+            renamed[old.name] = new.name
+        }
+        let tableSpellings = ForeignKeyCatalogNames.Lookup(tables)
+        let columnSpellings = ForeignKeyCatalogNames.Lookup(manager.workingColumns.map(\.name) + renamed.keys)
+        // A key staged here already names its columns as they will be.
+        func drawn(_ column: String, isAdded: Bool) -> String {
+            let spelled = columnSpellings.canonical(column) ?? column
+            return isAdded ? spelled : renamed[spelled] ?? spelled
+        }
         // A key already staged for dropping keeps its row, and its replacement may share its name.
         guard let foreignKey = manager.workingForeignKeys.first(where: { key in
-            if case .deleteForeignKey = manager.pendingChanges[.foreignKey(key.id)] { return false }
-            return key.name == name && key.referencedTable == referencedTable
-                && (key.columns.contains(column) || previousName.map { key.columns.contains($0) } == true)
+            let change = manager.pendingChanges[.foreignKey(key.id)]
+            if case .deleteForeignKey = change { return false }
+            let isAdded = if case .addForeignKey = change { true } else { false }
+            return key.name == name
+                && CatalogName.same(tableSpellings.canonical(key.referencedTable) ?? key.referencedTable, referencedTable)
+                && key.columns.count == columns.count
+                && zip(key.columns, columns).allSatisfy { CatalogName.same(drawn($0, isAdded: isAdded), $1) }
         }) else {
             throw ERDiagramEditError.foreignKeyNotFound(table: table, name: name)
         }
-        manager.deleteForeignKey(id: foreignKey.id)
-        recordEdit(on: table)
+        stage(on: table) { manager.deleteForeignKey(id: foreignKey.id) }
     }
 
     private func isReferencedByStagedKey(table: String, column: String) -> Bool {
@@ -298,8 +363,7 @@ final class ERDiagramSchemaEdits {
 
     func addColumn(_ column: EditableColumnDefinition, to table: String) async throws {
         guard let manager = try await stagingManager(for: table) else { return }
-        manager.addColumn(column)
-        recordEdit(on: table)
+        stage(on: table) { manager.addColumn(column) }
     }
 
     func renameColumn(_ name: String, to newName: String, on table: String) async throws {
@@ -313,8 +377,7 @@ final class ERDiagramSchemaEdits {
             throw ERDiagramEditError.columnNotFound(table: table, column: name)
         }
         column.name = newName
-        manager.updateColumn(id: column.id, with: column)
-        recordEdit(on: table)
+        stage(on: table) { manager.updateColumn(id: column.id, with: column) }
     }
 
     func dropColumn(_ name: String, on table: String) async throws {
@@ -323,8 +386,69 @@ final class ERDiagramSchemaEdits {
             throw ERDiagramEditError.columnNotFound(table: table, column: name)
         }
         if case .deleteColumn = manager.pendingChanges[.column(column.id)] { return }
-        manager.deleteColumn(id: column.id)
-        recordEdit(on: table)
+        stage(on: table) { manager.deleteColumn(id: column.id) }
+    }
+
+    // Each column a staged key names must still be in its table as staged: a rename or drop made in the inspector,
+    // of a loaded or a new column, reaches the manager without the diagram's own check.
+    func columnMissingUnderStagedKey() -> ERDiagramEditError? {
+        for (owner, session) in sessions.sorted(by: { $0.key < $1.key }) {
+            for change in session.changeManager.pendingChanges.values {
+                let key: EditableForeignKeyDefinition
+                switch change {
+                case .addForeignKey(let staged), .modifyForeignKey(_, let staged): key = staged
+                default: continue
+                }
+                if let missing = missingColumn(of: key, owner: owner) { return missing }
+            }
+        }
+        return nil
+    }
+
+    private func missingColumn(of key: EditableForeignKeyDefinition, owner: CatalogName) -> ERDiagramEditError? {
+        let uses = key.columns.map { (owner, $0) }
+            + key.referencedColumns.map { (CatalogName(key.referencedTable), $0) }
+        for (table, column) in uses where !column.isEmpty && !table.text.isEmpty {
+            guard let columns = sessions[table]?.changeManager.workingColumns else { continue }
+            if !columns.contains(where: { $0.name == column }) {
+                return .missingUnderStagedKey(table: table.text, column: column)
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Inspector
+
+    // SC-15: a new column is a staged row of its table's Structure editor, selected there so the inspector edits it.
+    func stageNewColumn(in table: String) async throws -> StructureEditingSession? {
+        guard let manager = try await stagingManager(for: table), let session = sessions[CatalogName(table)] else { return nil }
+        stage(on: table) { manager.addNewColumn() }
+        guard let id = manager.workingColumns.last?.id else { return session }
+        session.editor.definitionsDidChange()
+        session.editor.reveal(section: .columns, entity: id)
+        return session
+    }
+
+    func stageNewForeignKey(_ foreignKey: EditableForeignKeyDefinition, in table: String) async throws -> StructureEditingSession? {
+        guard let manager = try await stagingManager(for: table), let session = sessions[CatalogName(table)] else { return nil }
+        stage(on: table) { manager.addForeignKey(foreignKey) }
+        session.editor.definitionsDidChange()
+        session.editor.reveal(section: .foreignKeys, entity: foreignKey.id)
+        return session
+    }
+
+    // Selects a column as it stands with this diagram's edits, so its name and type edit in the inspector.
+    func revealColumn(_ name: String, in table: String) async throws -> StructureEditingSession? {
+        guard try await stagingManager(for: table) != nil, let session = sessions[CatalogName(table)] else { return nil }
+        guard let column = session.changeManager.workingColumns.first(where: { $0.name == name }) else {
+            throw ERDiagramEditError.columnNotFound(table: table, column: name)
+        }
+        session.editor.reveal(section: .columns, entity: column.id)
+        return session
+    }
+
+    func session(named table: String) -> StructureEditingSession? {
+        sessions[CatalogName(table)]
     }
 
     // MARK: - Undo
@@ -355,20 +479,31 @@ final class ERDiagramSchemaEdits {
         onChange?()
     }
 
-    // MARK: - Preview and Save
+    // MARK: - Review and Save
 
-    func previewStatements() async -> [String] {
+    struct Review: Equatable {
         var statements: [String] = []
+        // One line per table whose statements couldn't be built, by its name.
+        var failure: String?
+    }
+
+    func reviewStatements() async -> Review {
+        var statements: [String] = []
+        var failures: [String] = []
         for table in orderedForSave {
             guard let session = sessions[table] else { continue }
             do {
                 let plan = try await session.stagedSavePlan(for: session.changeManager.getChangesArray())
                 statements += plan.displayStatements
             } catch {
-                statements.append("-- Error generating SQL: \(error.localizedDescription)")
+                failures.append(String(
+                    format: String(localized: "“%1$@”: %2$@", comment: "A table and why its statements couldn't be built"),
+                    table.text,
+                    error.localizedDescription
+                ))
             }
         }
-        return statements
+        return Review(statements: statements, failure: failures.isEmpty ? nil : failures.joined(separator: "\n"))
     }
 
     struct SaveResult: Equatable {
@@ -380,6 +515,10 @@ final class ERDiagramSchemaEdits {
     // so what is still staged is exactly what did not reach the database.
     func apply(coordinator: MainContentCoordinator?) async -> SaveResult {
         guard !isApplyingQueue else { return SaveResult(outcome: .refused, appliedTables: []) }
+        if let conflict = columnMissingUnderStagedKey() {
+            AlertHelper.showError(conflict, title: String(localized: "Couldn't Apply Changes"), window: coordinator?.contentWindow)
+            return SaveResult(outcome: .refused, appliedTables: [])
+        }
         isApplyingQueue = true
         defer {
             isApplyingQueue = false

@@ -1,34 +1,20 @@
 import SwiftUI
+import TableProUIModels
 
 struct MetricsBarView: View {
     let metrics: [DashboardMetric]
-    let error: String?
+    let state: ToolPanelState
+    let retry: @MainActor () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Label(String(localized: "Server Metrics"), systemImage: "speedometer")
-                    .font(.headline)
-                Spacer()
-                if let error {
-                    Label {
-                        RevealedTextView(error)
-                            .foregroundStyle(.secondary)
-                    } icon: {
-                        Image(systemName: NoticeSeverity.error.symbolName)
-                            .foregroundStyle(NoticeSeverity.error.tint)
-                            .accessibilityHidden(true)
-                    }
-                    .font(.caption)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-
-            if metrics.isEmpty && error == nil {
-                ProgressView()
-                    .frame(maxWidth: .infinity, minHeight: 60)
-            } else {
+            ToolPanelHeader(
+                title: String(localized: "Server Metrics"),
+                systemImage: "speedometer",
+                state: state,
+                retry: retry
+            )
+            if case .loaded = state {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 16) {
                         ForEach(metrics) { metric in
@@ -38,6 +24,13 @@ struct MetricsBarView: View {
                     .padding(.horizontal, 12)
                     .padding(.bottom, 8)
                 }
+            } else {
+                ToolPanelInlineState(
+                    state: state,
+                    loading: String(localized: "Loading metrics"),
+                    empty: String(localized: "No metrics"),
+                    retry: retry
+                )
             }
         }
     }
@@ -48,6 +41,7 @@ struct MetricsBarView: View {
                 Image(systemName: metric.icon)
                     .foregroundStyle(.secondary)
                     .frame(width: 16)
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(metric.label)
@@ -61,7 +55,7 @@ struct MetricsBarView: View {
                         if !metric.unit.isEmpty {
                             Text(metric.unit)
                                 .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }

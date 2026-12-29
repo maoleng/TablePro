@@ -70,6 +70,44 @@ struct ExecutionGateTests {
         )
     }
 
+    private actor LevelSequence {
+        private var levels: [SafeModeLevel]
+
+        init(_ levels: [SafeModeLevel]) {
+            self.levels = levels
+        }
+
+        func next() -> SafeModeLevel {
+            levels.count > 1 ? levels.removeFirst() : levels[0]
+        }
+    }
+
+    @Test("A write approved in a prompt is refused when the level became Read-Only while it waited", arguments: [
+        SafeModeLevel.alert, .safeMode
+    ])
+    func levelRaisedDuringAPromptRefusesTheWrite(level: SafeModeLevel) async {
+        let levels = LevelSequence([level, .readOnly])
+        let gate = DefaultExecutionGate(
+            confirming: StubConfirming(answer: true),
+            authenticating: StubAuthenticating(answer: true),
+            safeModeLevelResolver: { _ in await levels.next() },
+            forcesWriteResolver: { _ in false }
+        )
+        let decision = await gate.authorize(OperationRequest(
+            connectionId: UUID(),
+            databaseType: .postgresql,
+            sql: nil,
+            kind: .writeQuery,
+            caller: .userInterface,
+            capabilities: .interactiveUser,
+            operationDescription: "Test"
+        ))
+        guard case .denied(_, .readOnly) = decision else {
+            Issue.record("Expected a Read-Only refusal, got \(decision)")
+            return
+        }
+    }
+
     private func makeRequest(
         sql: String?,
         kind: OperationKind,
@@ -231,6 +269,7 @@ struct ExecutionGateTests {
         }
     }
 
+    // Read-Only has its own cause so the query editor can offer the level picker; both still throw as refusals.
     @Test("Read-Only and a declined Touch ID are refusals, not a Cancel")
     func refusalsCarryThePolicyCause() async {
         let readOnly = await makeGate(
@@ -240,12 +279,12 @@ struct ExecutionGateTests {
             level: .safeMode, confirm: StubConfirming(answer: true), auth: StubAuthenticating(answer: false)
         ).authorize(makeRequest(sql: "DELETE FROM t WHERE id = 1", kind: .writeQuery))
 
-        for decision in [readOnly, declined] {
+        for (decision, expected) in [(readOnly, OperationDenialCause.readOnly), (declined, .policy)] {
             guard case .denied(_, let cause) = decision else {
                 Issue.record("Expected a denial")
                 continue
             }
-            #expect(cause == .policy)
+            #expect(cause == expected)
             guard case .denied = decision.denialError else {
                 Issue.record("A refusal must throw as a refusal, got \(String(describing: decision.denialError))")
                 continue
@@ -890,8 +929,8 @@ struct ExecutionGateTests {
             Issue.record("Read-Only must refuse a call it cannot tell from a write")
             return
         }
-        #expect(reason.contains("Alert"))
-        #expect(cause == .policy)
+        #expect(reason.contains(SafeModeLevel.alert.displayName))
+        #expect(cause == .readOnly)
         #expect(confirm.callCount == 0)
     }
 
@@ -928,8 +967,8 @@ struct ExecutionGateTests {
             return
         }
         #expect(reason.contains("held at Read-Only"))
-        #expect(!reason.contains("Alert"))
-        #expect(cause == .policy)
+        #expect(!reason.contains(SafeModeLevel.alert.displayName))
+        #expect(cause == .readOnly)
         #expect(confirm.callCount == 0)
     }
 
@@ -1018,7 +1057,7 @@ struct ExecutionGateTests {
             makeRequest(sql: "SELECT purge_orders()", kind: .readQuery, capabilities: [.cannotPrompt])
         )
 
-        #expect(decision.deniedReason?.contains("Alert") == true)
+        #expect(decision.deniedReason?.contains(SafeModeLevel.alert.displayName) == true)
         #expect(confirm.callCount == 0)
     }
 
@@ -1250,6 +1289,18 @@ struct ReadOnlyFunctionPolicyTests {
         #expect(older.levelThatRunsIt == .alert)
         #expect(!enforcing.functionsCanWrite)
         #expect(ExecutionGateProvider.runsAtReadOnly(connection.id))
+    }
+
+    @Test("An unsaved connection whose database stopped answering keeps its session's level")
+    func unreachableSessionKeepsItsLevel() {
+        let connection = DatabaseConnection(name: "Shop", database: "shop", type: .mysql, safeModeLevel: .readOnly)
+        defer { DatabaseManager.shared.removeSession(for: connection.id) }
+        var session = ConnectionSession(connection: connection)
+        for liveness in [ConnectionLiveness.recovering, .unreachable(nil)] {
+            session.liveness = liveness
+            DatabaseManager.shared.injectSession(session, for: connection.id)
+            #expect(ExecutionGateProvider.runsAtReadOnly(connection.id))
+        }
     }
 
     // The read-only mode would end what a session holds, so the read runs outside it and its calls are checked.

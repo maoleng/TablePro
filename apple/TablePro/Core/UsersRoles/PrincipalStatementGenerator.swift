@@ -9,6 +9,21 @@ struct PrincipalStatementGenerator {
         let hidesPasswords: Bool
     }
 
+    struct Review {
+        static let empty = Review(steps: [], statements: [], editorScript: .empty, baseline: .empty)
+
+        // What runs, in order. The only member that holds a typed password.
+        var steps: [Step]
+        let statements: [SchemaStatement]
+        let editorScript: EditorScript
+        let baseline: PrincipalBaseline
+    }
+
+    struct Step {
+        let change: PrincipalChange
+        let statements: [SchemaStatement]
+    }
+
     static let passwordPlaceholder = "<password>"
 
     private let driver: any PluginPrincipalManagement
@@ -18,14 +33,29 @@ struct PrincipalStatementGenerator {
     }
 
     func generate(changes: [PrincipalChange]) throws -> [SchemaStatement] {
-        try changes
-            .sorted { $0.executionRank < $1.executionRank }
-            .flatMap { try statements(for: $0) }
+        try steps(changes: changes).flatMap(\.statements)
+    }
+
+    func steps(changes: [PrincipalChange]) throws -> [Step] {
+        try Self.inExecutionOrder(changes).map { Step(change: $0, statements: try statements(for: $0)) }
+    }
+
+    func maskedStatements(changes: [PrincipalChange]) throws -> [SchemaStatement] {
+        try generate(changes: changes.map { $0.maskingPassword(with: Self.passwordPlaceholder) })
+    }
+
+    func review(changes: [PrincipalChange], baseline: PrincipalBaseline) throws -> Review {
+        Review(
+            steps: try steps(changes: changes),
+            statements: try maskedStatements(changes: changes),
+            editorScript: try editorScript(changes: changes),
+            // Read beside the statements, so the save finds out when what they were generated from moved.
+            baseline: baseline.keepingRevokeBases(from: driver)
+        )
     }
 
     func editorScript(changes: [PrincipalChange]) throws -> EditorScript {
-        let masked = try generate(changes: changes.map { $0.maskingPassword(with: Self.passwordPlaceholder) })
-            .map(\.sql)
+        let masked = try maskedStatements(changes: changes).map(\.sql)
         let actual = try generate(changes: changes).map(\.sql)
         return EditorScript(
             text: masked
@@ -33,6 +63,10 @@ struct PrincipalStatementGenerator {
                 .joined(separator: "\n\n"),
             hidesPasswords: masked != actual
         )
+    }
+
+    private static func inExecutionOrder(_ changes: [PrincipalChange]) -> [PrincipalChange] {
+        changes.sorted { $0.executionRank < $1.executionRank }
     }
 
     private func statements(for change: PrincipalChange) throws -> [SchemaStatement] {
@@ -89,8 +123,12 @@ struct PrincipalStatementGenerator {
         var statements: [SchemaStatement] = []
 
         if !changeSet.grantsToRemove.isEmpty {
+            let revokes = driver.generateRevokeSQL(changeSet: changeSet)
+            if revokes == nil, let reason = driver.revokeRefusal(changeSet: changeSet) {
+                throw DatabaseError.queryFailed(reason)
+            }
             statements += try wrap(
-                driver.generateRevokeSQL(changeSet: changeSet),
+                revokes,
                 description: String(
                     format: String(localized: "Revoke privileges from %@"),
                     changeSet.principal.displayName
@@ -99,8 +137,12 @@ struct PrincipalStatementGenerator {
             )
         }
         if !changeSet.grantsToAdd.isEmpty {
+            let grants = driver.generateGrantSQL(changeSet: changeSet)
+            if grants == nil, let reason = driver.grantRefusal(changeSet: changeSet) {
+                throw DatabaseError.queryFailed(reason)
+            }
             statements += try wrap(
-                driver.generateGrantSQL(changeSet: changeSet),
+                grants,
                 description: String(
                     format: String(localized: "Grant privileges to %@"),
                     changeSet.principal.displayName

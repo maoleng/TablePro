@@ -57,6 +57,7 @@ extension AIChatViewModel {
         if !answersOnDevice, resolved == nil {
             clearPendingWalkthrough()
             errorMessage = String(localized: "No AI provider configured. Go to Settings > AI to add one.")
+            errorFix = .openSettings
             return
         }
 
@@ -64,6 +65,7 @@ extension AIChatViewModel {
             if policy == .never {
                 clearPendingWalkthrough()
                 errorMessage = String(localized: "AI is disabled for this connection.")
+                errorFix = .editConnectionPolicy
                 if let last = messages.last, last.role == .user {
                     messages.removeLast()
                 }
@@ -93,6 +95,7 @@ extension AIChatViewModel {
         let settings = services.appSettings.ai
         if connection != nil, resolveConnectionPolicy(settings: settings) == .never {
             errorMessage = String(localized: "AI is disabled for this connection.")
+            errorFix = .editConnectionPolicy
             return
         }
         let resolved = AIProviderFactory.resolve(
@@ -102,14 +105,32 @@ extension AIChatViewModel {
         )
         guard let resolved else {
             errorMessage = String(localized: "No AI provider configured. Go to Settings > AI to add one.")
+            errorFix = .openSettings
+            return
+        }
+        guard !questionNeedsAnotherModel(before: messages.endIndex) else {
+            errorMessage = Self.imagesNotReadable
+            errorFix = nil
             return
         }
 
+        clearError()
         beginStreamingTurn(
             resolved: resolved,
             settings: settings,
             includeWalkthroughDirective: pendingWalkthroughBeforeSQL != nil
         )
+    }
+
+    // The question being answered keeps its picture: a provider that refuses it says so, while a missing one goes
+    // unnoticed.
+    nonisolated static func withholdingEarlierImages(_ turns: [ChatTurnWire]) -> [ChatTurnWire] {
+        let question = turns.lastIndex { turn in
+            turn.role == .user && !turn.blocks.contains { if case .toolResult = $0.kind { true } else { false } }
+        }
+        return turns.enumerated().map { index, turn in
+            index == question ? turn : turn.withoutImages
+        }
     }
 
     private func beginStreamingTurn(
@@ -129,6 +150,7 @@ extension AIChatViewModel {
         streamingState = .streaming(assistantID: assistantID)
 
         let question = Self.schemaQuestion(in: messages, override: schemaQuestionOverride)
+        let takesImages = Self.acceptsImages(config: resolved.config, model: resolved.model, catalog: .shared)
         prepTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             if settings.includeSchema {
@@ -143,11 +165,16 @@ extension AIChatViewModel {
                 if Task.isCancelled { return }
                 chatMessages.append(await self.resolveTurnForWire(turn))
             }
+            if !takesImages {
+                chatMessages = Self.withholdingEarlierImages(chatMessages)
+            }
             if Task.isCancelled { return }
             let promptContext: PromptContext? = await MainActor.run {
                 self.capturePromptContext(settings: settings)
             }
             await MainActor.run {
+                // A cancel landing after the last check still reaches here first: both run on the main actor.
+                guard !Task.isCancelled else { return }
                 self.runStream(
                     chatMessages: chatMessages,
                     promptContext: promptContext,
@@ -170,7 +197,7 @@ extension AIChatViewModel {
         includeWalkthroughDirective: Bool = false,
         registry: ChatToolRegistry? = nil
     ) {
-        let chatMode = settings.chatMode
+        let chatMode = permission
         let scope = ChatToolScope(sessionId: sessionId, connectionId: connection?.id, mode: chatMode)
         let roundtripLimit = min(
             settings.effectiveMaxToolRoundtrips ?? Self.hardToolRoundtripCeiling,
@@ -287,7 +314,7 @@ extension AIChatViewModel {
                 guard !Task.isCancelled else { return }
                 let finalAssistantID = currentAssistantID
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, !Task.isCancelled else { return }
                     self.finalizeStreamingMessage(id: finalAssistantID)
                     self.resolveWalkthroughIfNeeded(id: finalAssistantID)
                     self.streamingState = .idle
@@ -308,11 +335,11 @@ extension AIChatViewModel {
                            self.messages[idx].blocks.isEmpty {
                             self.messages.remove(at: idx)
                         }
+                        self.streamingTask = nil
                     } else {
+                        // The cancel already settled the state, and a turn started since owns it now.
                         self.finalizeStreamingMessage(id: failedAssistantID)
-                        self.streamingState = .idle
                     }
-                    self.streamingTask = nil
                 }
             }
         }
@@ -590,7 +617,7 @@ extension AIChatViewModel {
 
     private func pauseAtToolLimit(assistantID: UUID, count: Int) async {
         await MainActor.run { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             self.finalizeStreamingMessage(id: assistantID)
             if let idx = self.messages.firstIndex(where: { $0.id == assistantID }),
                self.messages[idx].blocks.isEmpty {

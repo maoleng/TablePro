@@ -13,13 +13,13 @@ public sealed partial class ShellTests
     public void ADuplicateOpensTheFormOnTheCopyAndExportAsksWhereToSave(string theme)
     {
         using var app = AppSession.Launch(theme);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.Find("HomeItem").AsListBoxItem().Select();
         var tree = app.Find("ConnectionTree");
 
         app.Front();
         app.RightClick(
-            app.FindByNamePrefix("Chinook (Sample),", tree),
+            () => app.FindByNamePrefix("Chinook (Sample),", tree),
             () => app.TryFindMenuItem("Duplicate") is not null);
         app.FindMenuItem("Duplicate").Patterns.Invoke.Pattern.Invoke();
         var form = app.WaitForWindow("Edit connection");

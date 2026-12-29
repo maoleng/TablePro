@@ -5,6 +5,25 @@ public enum IdentityKind: String, Codable, Sendable, CaseIterable {
     case byDefault = "BY DEFAULT"
 }
 
+// Text, since a SQL Server `decimal(38,0)` identity does not fit `Int64`.
+// `kind` nil where the engine has one kind only, as SQL Server and DM8 do.
+public struct PluginIdentityOptions: Codable, Hashable, Sendable {
+    public let seed: String
+    public let increment: String
+    public let kind: IdentityKind?
+
+    @_disfavoredOverload
+    public init(seed: String, increment: String) {
+        self.init(seed: seed, increment: increment, kind: nil)
+    }
+
+    public init(seed: String, increment: String, kind: IdentityKind?) {
+        self.seed = seed
+        self.increment = increment
+        self.kind = kind
+    }
+}
+
 /// How a generated column's value is materialised.
 ///
 /// Engines disagree on the default and on which kinds exist at all: PostgreSQL 17 and earlier
@@ -14,6 +33,10 @@ public enum IdentityKind: String, Codable, Sendable, CaseIterable {
 public enum GenerationKind: String, Codable, Sendable, CaseIterable {
     case stored = "STORED"
     case virtual = "VIRTUAL"
+    /// ClickHouse's `EPHEMERAL`: an `INSERT` can write the column so other defaults can read it, but it is never stored
+    /// and no `SELECT` can name it. `generationExpression` is the value it takes when the `INSERT` leaves it out, and
+    /// `isGenerated` is false, since a written value is accepted.
+    case ephemeral = "EPHEMERAL"
 }
 
 public struct PluginColumnInfo: Codable, Sendable {
@@ -94,6 +117,11 @@ public struct PluginColumnInfo: Codable, Sendable {
     /// MariaDB keeps such a check apart from the table's constraints and drops it on any `MODIFY` that
     /// does not restate it, the `json_valid` check on a `JSON` column included, so a driver restates it.
     public let columnCheck: String?
+    // Set beside `identityKind` by a driver whose `IDENTITY` clause takes a seed and an increment.
+    public let identity: PluginIdentityOptions?
+    // True for a column `SELECT *` leaves out, such as MySQL's INVISIBLE, so a reader has to name it. Nil where the
+    // driver does not say.
+    public var isInvisible: Bool?
 
     public var isIdentity: Bool { identityKind != nil }
 
@@ -139,6 +167,7 @@ public struct PluginColumnInfo: Codable, Sendable {
         self.ddlCollation = nil
         self.classificationTypeName = nil
         self.columnCheck = nil
+        self.identity = nil
     }
 
     /// The signature published before the DDL spellings existed, kept byte-identical and disfavoured
@@ -180,6 +209,7 @@ public struct PluginColumnInfo: Codable, Sendable {
         self.ddlCollation = nil
         self.classificationTypeName = nil
         self.columnCheck = nil
+        self.identity = nil
     }
 
     /// The signature published before `ddlCollation` existed, kept byte-identical and disfavoured for
@@ -224,6 +254,7 @@ public struct PluginColumnInfo: Codable, Sendable {
         self.ddlCollation = nil
         self.classificationTypeName = nil
         self.columnCheck = nil
+        self.identity = nil
     }
 
     /// The signature published before `classificationTypeName` existed, kept byte-identical and
@@ -269,6 +300,7 @@ public struct PluginColumnInfo: Codable, Sendable {
         self.ddlCollation = ddlCollation
         self.classificationTypeName = nil
         self.columnCheck = nil
+        self.identity = nil
     }
 
     /// The signature published before `columnCheck` existed, kept byte-identical and disfavoured for
@@ -315,8 +347,11 @@ public struct PluginColumnInfo: Codable, Sendable {
         self.ddlCollation = ddlCollation
         self.classificationTypeName = classificationTypeName
         self.columnCheck = nil
+        self.identity = nil
     }
 
+    // The signature published before `identity` existed, kept so a built plugin still finds its symbol.
+    @_disfavoredOverload
     public init(
         name: String,
         dataType: String,
@@ -359,5 +394,52 @@ public struct PluginColumnInfo: Codable, Sendable {
         self.ddlCollation = ddlCollation
         self.classificationTypeName = classificationTypeName
         self.columnCheck = columnCheck
+        self.identity = nil
+    }
+
+    public init(
+        name: String,
+        dataType: String,
+        isNullable: Bool = true,
+        isPrimaryKey: Bool = false,
+        defaultValue: String? = nil,
+        extra: String? = nil,
+        charset: String? = nil,
+        collation: String? = nil,
+        comment: String? = nil,
+        identityKind: IdentityKind? = nil,
+        isGenerated: Bool = false,
+        allowedValues: [String]? = nil,
+        generationExpression: String?,
+        generationKind: GenerationKind?,
+        ddlSpelling: String?,
+        ddlDefault: String?,
+        ddlGenerationExpression: String?,
+        ddlCollation: String?,
+        classificationTypeName: String?,
+        columnCheck: String?,
+        identity: PluginIdentityOptions?
+    ) {
+        self.name = name
+        self.dataType = dataType
+        self.isNullable = isNullable
+        self.isPrimaryKey = isPrimaryKey
+        self.defaultValue = defaultValue
+        self.extra = extra
+        self.charset = charset
+        self.collation = collation
+        self.comment = comment
+        self.identityKind = identityKind
+        self.isGenerated = isGenerated
+        self.allowedValues = allowedValues
+        self.generationExpression = generationExpression
+        self.generationKind = generationKind
+        self.ddlSpelling = ddlSpelling
+        self.ddlDefault = ddlDefault
+        self.ddlGenerationExpression = ddlGenerationExpression
+        self.ddlCollation = ddlCollation
+        self.classificationTypeName = classificationTypeName
+        self.columnCheck = columnCheck
+        self.identity = identity
     }
 }

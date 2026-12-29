@@ -10,6 +10,7 @@ final class TrinoPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     private let lock = NSLock()
     private var _client: TrinoStatementClient?
     private var _serverVersion: String?
+    private var _reportedVersion: String?
     private var _heartbeat = TrinoHeartbeat.repeatLastPage
     private var _columnTypes: [String: [String: String]] = [:]
 
@@ -46,6 +47,18 @@ final class TrinoPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     var supportsTransactions: Bool { false }
     var currentSchema: String? { session.schema }
     var serverVersion: String? { lock.withLock { _serverVersion } }
+
+    var serverIdentity: PluginServerIdentity? {
+        lock.withLock {
+            guard _serverVersion != nil else { return nil }
+            let release = _reportedVersion.flatMap(TrinoServerFlavor.release(fromVersion:))
+            return PluginServerIdentity(
+                product: flavor.productName,
+                version: release,
+                report: _reportedVersion == release ? nil : _reportedVersion
+            )
+        }
+    }
 
     var client: TrinoStatementClient? {
         lock.withLock { _client }
@@ -90,6 +103,7 @@ final class TrinoPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         if case .text(let version)? = versionResult?.rows.first?.first {
             lock.withLock {
                 _serverVersion = "\(product) \(version)"
+                _reportedVersion = version
                 _heartbeat = TrinoHeartbeat(flavor: flavor, version: version)
             }
         } else {
@@ -136,7 +150,13 @@ final class TrinoPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         parameters: [PluginCellValue]?,
         context: PluginStatementContext
     ) async throws -> PluginQueryResult {
-        try await PluginParameterBinder.withHostContext(context) {
+        if context.resultByteLimit != nil, context.hostSplit {
+            let statement = try boundStatement(query, parameters: parameters ?? [], context: context)
+            let result = try await boundedQueryFromStream(query: statement, rowCap: rowCap, context: context)
+            guard result.columns.isEmpty else { return result }
+            return pluginResult(TrinoResultSet(columns: [], rows: []), executionTime: result.executionTime)
+        }
+        return try await PluginParameterBinder.withHostContext(context) {
             try await Self.$hostSplit.withValue(context.hostSplit) {
                 try await executeUserQuery(query: query, rowCap: rowCap, parameters: parameters)
             }
@@ -153,6 +173,24 @@ final class TrinoPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
                 try await executeParameterized(query: query, parameters: parameters)
             }
         }
+    }
+
+    // The text PluginKit's `executeParameterized` sends; Trino strings take no backslash escapes, so none by default.
+    private func boundStatement(
+        _ query: String,
+        parameters: [PluginCellValue],
+        context: PluginStatementContext
+    ) throws -> String {
+        guard !parameters.isEmpty else { return query }
+        let kinds = context.parameterKinds
+        return try PluginParameterBinder.bind(
+            query,
+            literals: parameters.enumerated().map { index, value in
+                sqlLiteral(for: value, kind: kinds.flatMap { $0.indices.contains(index) ? $0[index] : nil })
+            },
+            style: parameterStyle,
+            features: context.lexicalFeatures ?? []
+        )
     }
 
     func executeBoundedQuery(query: String, rowCap: Int) async throws -> PluginQueryResult? {

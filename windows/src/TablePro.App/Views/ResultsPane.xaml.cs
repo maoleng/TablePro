@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -6,8 +7,8 @@ using TablePro.App.Model;
 using TablePro.App.Services;
 using TablePro.DataGrid;
 using TablePro.DataGrid.Model;
+using TablePro.Graphics;
 using TablePro.Interop;
-using Windows.ApplicationModel.DataTransfer;
 
 namespace TablePro.App.Views;
 
@@ -30,13 +31,24 @@ public sealed partial class ResultsPane : UserControl, IResultsView
     private bool _messagesQueued;
     private GridSort _sort = GridSort.None;
     private CancellationTokenSource? _summing;
+    private Action? _tryAgain;
     private Action? _goToError;
+    private bool _offersFileAccess;
     private Action? _fix;
     private SelectionSummary? _summary;
     private readonly JsonResultView _jsonView = new() { Visibility = Visibility.Collapsed };
     private bool _showsJson;
     private CancellationTokenSource? _jsonWrite;
     private bool _jsonStale;
+    private readonly QueryPlanView _planView = new() { Visibility = Visibility.Collapsed };
+    private bool _showsPlan;
+    private readonly RunWait _wait = new(TimeProvider.System);
+    private readonly DispatcherQueueTimer _waitTimer;
+
+    // The Run All the list shows, and whose sets a picked line reads; null outside a script's results.
+    private ITabScriptRun? _scriptRun;
+    private ScriptLog? _log;
+    private bool _listing;
 
     private static readonly TimeSpan SummaryDelay = TimeSpan.FromMilliseconds(150);
 
@@ -46,8 +58,13 @@ public sealed partial class ResultsPane : UserControl, IResultsView
     public ResultsPane()
     {
         InitializeComponent();
-        Grid.SetRow(_jsonView, 1);
+        InitializeFind();
+        Grid.SetRow(_jsonView, 2);
+        Grid.SetColumn(_jsonView, 1);
         ResultsArea.Children.Add(_jsonView);
+        Grid.SetRow(_planView, 2);
+        Grid.SetColumn(_planView, 1);
+        ResultsArea.Children.Add(_planView);
         Placeholder.Text = Strings.Get("ResultsEmpty");
         ResultGrid.SizeColumnsToContent = true;
         ResultGrid.ShowsCellTips = true;
@@ -59,6 +76,12 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         ResultGrid.FocusedCellChanged += (_, _) => QueueSummary();
         ResultGrid.SelectedCellsChanged += (_, _) => QueueSummary();
         DisplaySettings.Follow(ResultGrid);
+        _waitTimer = DispatcherQueue.CreateTimer();
+        _waitTimer.IsRepeating = false;
+        _wait.Changed += (_, _) => FollowWait();
+        // A tab out of view keeps no timer, and finds its run's wait again when it comes back.
+        Loaded += (_, _) => FollowWait();
+        Unloaded += (_, _) => FollowWait();
     }
 
     public event EventHandler<string>? StatusChanged;
@@ -70,6 +93,8 @@ public sealed partial class ResultsPane : UserControl, IResultsView
     public event EventHandler? ResultPicked;
 
     public event EventHandler? ShownSetChanged;
+
+    internal event EventHandler? FileAccessRequested;
 
     public DataGridView GridView => ResultGrid;
 
@@ -87,11 +112,25 @@ public sealed partial class ResultsPane : UserControl, IResultsView
     // The text the Edit menu's Copy and Select All reach once text had focus: the messages or the JSON, whichever shows.
     internal TextBox? ShownText =>
         MessagesText.Visibility == Visibility.Visible ? MessagesText
+        : _showsPlan ? _planView.ShownText
         : _jsonView.ShowsText ? _jsonView.TextBox
         : null;
 
-    // JSON hides the grid, so Copy and Select All must not reach its selection.
+    // JSON and the plan hide the grid, so Copy and Select All must not reach its selection.
     internal bool ShowsGrid => ResultGrid.Visibility == Visibility.Visible;
+
+    // What shows: the grid, or the messages, the JSON or the plan in its place.
+    internal void FocusContent()
+    {
+        if (ShownText is { } text)
+        {
+            text.Focus(FocusState.Programmatic);
+        }
+        else if (ShowsGrid)
+        {
+            ResultGrid.Focus(FocusState.Programmatic);
+        }
+    }
 
     // The columns of the set the grid shows.
     public IReadOnlyList<ResultColumn> Columns { get; private set; } = [];
@@ -158,6 +197,7 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         ResultGrid.Sort = ToDisplay(_sort);
         QueueSummary();
         QueueJson();
+        TintedRowsChanged();
     }
 
     private GridSort ToData(GridSort sort) =>
@@ -172,6 +212,8 @@ public sealed partial class ResultsPane : UserControl, IResultsView
             : sort;
 
     public ResultSet? ShownSet => _sorted ?? _picked?.Set;
+
+    public long? SizeLimit => _picked?.Result.SizeLimit;
 
     public long ShownRowCount => ShownSet?.RowCount ?? 0;
 
@@ -234,7 +276,7 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         ErrorBar.IsOpen = true;
     }
 
-    public async Task<bool> SortHeldRowsAsync(GridSort sort)
+    public async Task<bool> SortHeldRowsAsync(GridSort sort, CancellationToken cancellationToken)
     {
         var picked = _picked;
         if (picked is null || sort.Column < 0 || sort.Column >= Columns.Count)
@@ -242,7 +284,8 @@ public sealed partial class ResultsPane : UserControl, IResultsView
             return false;
         }
 
-        var sorted = await picked.Set.SortedAsync(sort.Column, sort.Direction == SortDirection.Ascending)
+        var sorted = await picked.Set
+            .SortedAsync(sort.Column, sort.Direction == SortDirection.Ascending, cancellationToken)
             .ConfigureAwait(true);
         if (!ReferenceEquals(picked, _picked))
         {
@@ -258,7 +301,11 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         return true;
     }
 
-    public void ShowError(CoreError failure) => ShowError(Strings.Error(failure));
+    public void ShowError(CoreError failure)
+    {
+        ShowError(Strings.Error(failure));
+        OfferFileAccess(failure);
+    }
 
     // Fix with AI on the error bar while a refused run's error shows; null takes it away.
     internal void OfferFix(Action? fix)
@@ -277,6 +324,13 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         Status(Strings.Get("StatusRunFailed"));
     }
 
+    // Only for a read of rows: a statement that failed may still have run, so its bar never offers to run it again.
+    internal void OfferTryAgain(Action tryAgain)
+    {
+        _tryAgain = tryAgain;
+        ShowErrorActions();
+    }
+
     // On the failed run's bar, which every later message replaces along with its buttons.
     internal void OfferGoToError(Action go)
     {
@@ -284,18 +338,36 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         ShowErrorActions();
     }
 
-    private void ClearErrorActions()
+    private void OfferFileAccess(CoreError failure)
     {
-        _goToError = null;
-        _fix = null;
+        _offersFileAccess = FileAccessRefusal.Is(failure);
         ShowErrorActions();
     }
 
-    // One action is the bar's own button; Go to Error and Fix with AI together sit side by side under the message, as
-    // the Linux app shows them.
+    private void ClearErrorActions()
+    {
+        _tryAgain = null;
+        _goToError = null;
+        _fix = null;
+        _offersFileAccess = false;
+        ShowErrorActions();
+    }
+
+    // One action is the bar's own button; more sit side by side under the message, as the Linux app shows them.
     private void ShowErrorActions()
     {
-        var buttons = new List<Button>(2);
+        var buttons = new List<Button>(4);
+        if (_tryAgain is { } tryAgain)
+        {
+            buttons.Add(ErrorAction("ResultsTryAgain", "ResultsTryAgainButton", tryAgain));
+        }
+
+        if (_offersFileAccess)
+        {
+            buttons.Add(ErrorAction(
+                "AllowFileAccess", "AllowFileAccessButton", () => FileAccessRequested?.Invoke(this, EventArgs.Empty)));
+        }
+
         if (_goToError is { } go)
         {
             buttons.Add(ErrorAction("GoToError", "GoToErrorButton", go));
@@ -330,8 +402,40 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         return button;
     }
 
+    private void FollowWait()
+    {
+        _waitTimer.Stop();
+        // The timer holds its handler, and through it a closed tab's pane.
+        _waitTimer.Tick -= OnWaitOver;
+        // Read once: a second look could pass the delay, with the bar still hidden and no timer to show it.
+        var left = _wait.Left;
+        var shows = left == TimeSpan.Zero;
+        RunProgress.IsIndeterminate = shows;
+        RunProgress.Visibility = shows ? Visibility.Visible : Visibility.Collapsed;
+        if (IsLoaded && !shows && left is { } wait)
+        {
+            _waitTimer.Interval = wait;
+            _waitTimer.Tick += OnWaitOver;
+            _waitTimer.Start();
+        }
+    }
+
+    private void OnWaitOver(DispatcherQueueTimer sender, object args) => FollowWait();
+
+    // A run that ended with nothing to show and nothing to say of it, as one cancelled or lost, leaves no "Running...".
+    private void SettlePlaceholder()
+    {
+        if (string.Equals(Placeholder.Text, Strings.Get("StatusRunning"), StringComparison.Ordinal))
+        {
+            Placeholder.Text = Strings.Get("ResultsEmpty");
+        }
+    }
+
     public void Clear()
     {
+        _wait.End();
+        ClearPlan();
+        LeaveScript();
         Release();
         Outcome = null;
         RowsAffected = null;
@@ -343,11 +447,43 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         SelectView(ResultsView.Results);
     }
 
+    // The plan the tab's Explain command built, shown over the results area with its own Tree and Raw modes. A null
+    // plan means the output did not parse, so only its raw text shows.
+    internal void ShowPlan(QueryPlan? plan, string rawText)
+    {
+        ArgumentNullException.ThrowIfNull(rawText);
+        CloseFind(refocus: false);
+        ClearErrorActions();
+        ErrorBar.IsOpen = false;
+        LeaveScript();
+        Release();
+        _showsPlan = true;
+        _planView.Show(plan, rawText);
+        ViewBar.Visibility = Visibility.Collapsed;
+        ResultsArea.Visibility = Visibility.Visible;
+        ShowResultViews();
+        Status(Strings.Get(plan is null ? "PlanRawOnly" : "PlanReady"));
+    }
+
+    private void ClearPlan()
+    {
+        if (!_showsPlan)
+        {
+            return;
+        }
+
+        _showsPlan = false;
+        _planView.Clear();
+        _planView.Visibility = Visibility.Collapsed;
+    }
+
     // The sets shown stay until the new run's first set has rows or ends, so a sort or a refresh never blanks the grid.
     public async Task ShowRunAsync(ITabRun run, GridSort sort, int visibleColumns, int keptSets,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(run);
+        ClearPlan();
+        LeaveScript();
         ClearErrorActions();
         ErrorBar.IsOpen = false;
         Status(Strings.Get("StatusRunning"));
@@ -356,6 +492,13 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         Outcome = null;
         RowsAffected = null;
         _milliseconds = null;
+        using var waiting = _wait.Begin();
+        if (_picked is null)
+        {
+            Placeholder.Text = Strings.Get("StatusRunning");
+            ShowResultViews();
+        }
+
         // The last run's messages stay on screen until this one's arrive or it ends, as its rows do.
         _messages.Reset();
         _pickedView = null;
@@ -418,7 +561,11 @@ public sealed partial class ResultsPane : UserControl, IResultsView
                         if (results.Apply(queryEvent) is { } changed
                             && heldBy.GetValueOrDefault(changed) is { } grown)
                         {
-                            grown.Item.Content = results.Label(changed);
+                            if (grown.Item is { } item)
+                            {
+                                item.Content = results.Label(changed);
+                            }
+
                             if (queryEvent is QueryEvent.RowsAppended or QueryEvent.ResultSetFinished)
                             {
                                 RowsArrived(grown, ended: queryEvent is QueryEvent.ResultSetFinished);
@@ -438,8 +585,13 @@ public sealed partial class ResultsPane : UserControl, IResultsView
                         _messages.Add(queryEvent);
                         QueueMessages();
                         break;
+                    // A column's type named late changes how a rule compares it, as a number or as text.
+                    case QueryEvent.ColumnsResolved when ReferenceEquals(_held, incoming):
+                        TintedRowsChanged();
+                        break;
                     case QueryEvent.Finished finished:
                         Adopt();
+                        _wait.End();
                         ShowAtEnd(results, heldBy);
                         LetGoOfLeaving();
                         _droppedSets = results.Dropped;
@@ -463,6 +615,8 @@ public sealed partial class ResultsPane : UserControl, IResultsView
             {
                 DisposeSets(incoming, null);
             }
+
+            SettlePlaceholder();
         }
 
         void RowsArrived(HeldSet held, bool ended)
@@ -475,6 +629,7 @@ public sealed partial class ResultsPane : UserControl, IResultsView
             if (ReferenceEquals(held, _picked))
             {
                 ResultGrid.RowsChanged();
+                TintedRowsChanged(rowsArrived: true);
                 QueueJson(rowsArrived: true);
                 if (ended)
                 {
@@ -484,9 +639,361 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         }
     }
 
+    // As the Linux app lists a run: the first result shows as it comes, and the first failure once the run ends.
+    public async Task ShowScriptAsync(ITabScriptRun run, ScriptLog log, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(log);
+        ClearPlan();
+        ClearErrorActions();
+        ErrorBar.IsOpen = false;
+        Status(Strings.Get("StatusRunning"));
+        LeaveScript();
+        Release();
+        ResultSetCount = 0;
+        RowCount = 0;
+        _droppedSets = 0;
+        Outcome = null;
+        RowsAffected = null;
+        _milliseconds = null;
+        _messages.Reset();
+        ShowMessages();
+        _pickedView = null;
+        Placeholder.Text = Strings.Get("StatusRunning");
+        _scriptRun = run;
+        _log = log;
+        AddLines(0);
+        SelectView(ResultsView.Results);
+        using var waiting = _wait.Begin();
+        try
+        {
+            await ReadScriptAsync(run, log, cancellationToken).ConfigureAwait(true);
+        }
+        finally
+        {
+            if (ReferenceEquals(_log, log))
+            {
+                SettlePlaceholder();
+            }
+        }
+    }
+
+    private async Task ReadScriptAsync(ITabScriptRun run, ScriptLog log, CancellationToken cancellationToken)
+    {
+        await foreach (var scriptEvent in run.ReadEventsAsync(cancellationToken).ConfigureAwait(true))
+        {
+            if (!ReferenceEquals(_log, log))
+            {
+                // Another run or a close took the pane while this one was read.
+                return;
+            }
+
+            var first = log.Apply(scriptEvent, out var released);
+            foreach (var set in released)
+            {
+                run.ReleaseSet(set);
+            }
+
+            AddLines(first);
+            if (first < log.Lines.Count)
+            {
+                _wait.End();
+            }
+
+            LetGoOf(log, released);
+            for (var index = first; index < log.Lines.Count; index++)
+            {
+                if (log.Lines[index].Entry is { } entry && entry is ScriptEntry.Notice or ScriptEntry.NoticeLimitReached)
+                {
+                    _messages.Add(entry);
+                    QueueMessages();
+                }
+            }
+
+            if (ScriptList.SelectedIndex < 0 && log.FirstHeldFrom(first) is { } shown)
+            {
+                PickLine(shown);
+            }
+
+            if (scriptEvent is ScriptEvent.Finished)
+            {
+                FinishScript(log);
+            }
+        }
+    }
+
+    private void FinishScript(ScriptLog log)
+    {
+        ResultSetCount = log.ResultSetCount;
+        RowCount = log.RowCount;
+        Transaction = log.Transaction;
+        RowsAffected = log.RowsAffected;
+        Outcome = log.Outcome;
+        var failure = log.FirstFailure;
+        if (failure is not null || ScriptList.SelectedIndex < 0)
+        {
+            if (log.FirstToShow is { } shown)
+            {
+                PickLine(shown);
+            }
+            else
+            {
+                Placeholder.Text = Strings.Get("ResultsNoRows");
+            }
+        }
+
+        ShowMessages();
+        SelectView(_messages.ViewAtEnd(ResultSetCount > 0, _pickedView));
+        var ran = log.Batches.Count;
+        switch (Outcome)
+        {
+            case QueryOutcome.Completed completed:
+                Status(Strings.Plural("StatusScriptDone", ran, ran, (long)completed.Elapsed.TotalMilliseconds));
+                break;
+            case QueryOutcome.Failed or QueryOutcome.TimedOut when failure is not null:
+                ShowError(LineDetail(failure));
+                if (failure.Entry is ScriptEntry.Failed refused)
+                {
+                    OfferFileAccess(refused.Error);
+                }
+
+                break;
+            default:
+                Status(Strings.Get("StatusCancelled"));
+                break;
+        }
+    }
+
+    // The list and the run it reads go; the set a line showed stays in the grid until the next run replaces it.
+    private void LeaveScript()
+    {
+        if (_log is null)
+        {
+            return;
+        }
+
+        _log = null;
+        _scriptRun = null;
+        _listing = true;
+        try
+        {
+            ScriptList.Items.Clear();
+        }
+        finally
+        {
+            _listing = false;
+        }
+
+        ShowResultViews();
+    }
+
+    private void AddLines(int first)
+    {
+        if (_log is not { } log)
+        {
+            return;
+        }
+
+        for (var index = first; index < log.Lines.Count; index++)
+        {
+            ScriptList.Items.Add(LineItem(log.Lines[index]));
+        }
+
+        ShowResultViews();
+    }
+
+    // The lines of the sets the kept limit let go of say so, and a grid that showed one moves to the newest held.
+    private void LetGoOf(ScriptLog log, IReadOnlyList<int> released)
+    {
+        var shown = _picked?.Result.SetIndex;
+        var showsReleased = false;
+        foreach (var set in released)
+        {
+            if (log.LineOf(set) is { } index)
+            {
+                RefreshLine(index);
+            }
+
+            showsReleased |= set == shown;
+        }
+
+        if (showsReleased && log.NewestHeld is { } newest)
+        {
+            PickLine(newest);
+        }
+    }
+
+    private void RefreshLine(int index)
+    {
+        if (_log is not { } log || index >= ScriptList.Items.Count)
+        {
+            return;
+        }
+
+        var selected = ScriptList.SelectedIndex == index;
+        _listing = true;
+        try
+        {
+            ScriptList.Items[index] = LineItem(log.Lines[index]);
+            if (selected)
+            {
+                ScriptList.SelectedIndex = index;
+            }
+        }
+        finally
+        {
+            _listing = false;
+        }
+    }
+
+    private void OnScriptLinePicked(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_listing && ScriptList.SelectedIndex >= 0)
+        {
+            ShowLine(ScriptList.SelectedIndex);
+        }
+    }
+
+    private void PickLine(int index)
+    {
+        _listing = true;
+        try
+        {
+            ScriptList.SelectedIndex = index;
+        }
+        finally
+        {
+            _listing = false;
+        }
+
+        ScriptList.ScrollIntoView(ScriptList.Items[index]);
+        ShowLine(index);
+    }
+
+    // A result's rows show in the grid; any other line, or a result the run no longer keeps, says what it was.
+    private void ShowLine(int index)
+    {
+        if (_log is not { } log || index < 0 || index >= log.Lines.Count)
+        {
+            return;
+        }
+
+        var line = log.Lines[index];
+        if (line is { Kind: ScriptLineKind.Rows, Released: false, SetIndex: { } setIndex }
+            && _scriptRun?.GetResultSet(setIndex) is { } set)
+        {
+            var columns = set.GetColumns();
+            var held = new HeldSet(ScriptLog.Result(line, columns), set, null);
+            var (previous, sorted) = (_held, _sorted);
+            _held = [held];
+            _picked = held;
+            _sorted = null;
+            Columns = columns;
+            ShowData(set, columns, GridSort.None);
+            ShowResultViews();
+            DisposeSets(previous, sorted);
+            ShownMayHaveChanged();
+            Status(SetText(held.Result, (long)line.Elapsed.TotalMilliseconds));
+            ResultPicked?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
+        Release();
+        Placeholder.Text = LineDetail(line);
+    }
+
+    private ListViewItem LineItem(ScriptLine line)
+    {
+        var (glyph, style) = line.Kind switch
+        {
+            ScriptLineKind.Rows or ScriptLineKind.Command => ("", "ScriptGlyphDone"),
+            ScriptLineKind.Failed or ScriptLineKind.TimedOut => ("", "ScriptGlyphFailed"),
+            ScriptLineKind.Warning or ScriptLineKind.NoticesCut => ("", "ScriptGlyphCaution"),
+            ScriptLineKind.Notice => ("", "ScriptGlyphQuiet"),
+            ScriptLineKind.Cancelled => ("", "ScriptGlyphQuiet"),
+            _ => ("", "ScriptGlyphQuiet"),
+        };
+        var title = line.Batch is { } batch
+            ? Strings.Format("ScriptLineTitle", batch + 1, line.Preview)
+            : Strings.Get("ScriptLineWarningTitle");
+        var detail = LineSummary(line);
+        var icon = new FontIcon { Glyph = glyph, FontSize = 14, Style = (Style)Resources[style] };
+        var heading = new TextBlock { Text = title, TextTrimming = TextTrimming.CharacterEllipsis };
+        var summary = new TextBlock
+        {
+            Text = detail,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Style = (Style)Resources["ScriptLineDetail"],
+        };
+        var texts = new StackPanel { Spacing = 2 };
+        texts.Children.Add(heading);
+        texts.Children.Add(summary);
+        var row = new Grid { ColumnSpacing = 8, Padding = new Thickness(0, 6, 0, 6) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        icon.VerticalAlignment = VerticalAlignment.Top;
+        icon.Margin = new Thickness(0, 2, 0, 0);
+        Grid.SetColumn(texts, 1);
+        row.Children.Add(icon);
+        row.Children.Add(texts);
+        var item = new ListViewItem { Content = row };
+        AutomationProperties.SetName(item, Strings.Format("JoinLabelValue", title, detail));
+        ToolTipService.SetToolTip(item, line.Batch is { } sent && _log?.Statement(sent) is { } text ? text : detail);
+        return item;
+    }
+
+    // The line's second row in the list: its counts and time, or its words cut to one line.
+    private static string LineSummary(ScriptLine line)
+    {
+        var milliseconds = (long)line.Elapsed.TotalMilliseconds;
+        return line.Entry switch
+        {
+            ScriptEntry.ResultSet when line.Released => Strings.Get("ScriptLineReleased"),
+            ScriptEntry.ResultSet { TotalRows: { } total } set when ScriptLog.IsCut(set) =>
+                Strings.Plural("ScriptLineRows", total, total, milliseconds),
+            ScriptEntry.ResultSet set when ScriptLog.IsCut(set) =>
+                Strings.Plural("ScriptLineRowsMore", set.Retained, set.Retained, milliseconds),
+            ScriptEntry.ResultSet set => Strings.Plural("ScriptLineRows", set.Retained, set.Retained, milliseconds),
+            ScriptEntry.Command { RowsAffected: { } affected } =>
+                Strings.Plural("ScriptLineAffected", affected, affected, milliseconds),
+            ScriptEntry.Command => Strings.Format("StatusDone", milliseconds),
+            _ => LineDetail(line),
+        };
+    }
+
+    // What a line says in full where its rows would show, as the error bar words a failure.
+    private static string LineDetail(ScriptLine line) => line.Kind switch
+    {
+        ScriptLineKind.Rows => line.Released
+            ? Strings.Get("ScriptLineReleased")
+            : Strings.Get("ScriptLineGone"),
+        ScriptLineKind.Command => LineSummary(line),
+        ScriptLineKind.Notice when line.Entry is ScriptEntry.Notice notice =>
+            Strings.Format("ScriptLineNotice", notice.Severity, notice.Message),
+        ScriptLineKind.NoticesCut when line.Entry is ScriptEntry.NoticeLimitReached cut =>
+            Strings.Plural("ScriptLineNoticesCut", cut.Retained, cut.Retained),
+        ScriptLineKind.Failed when line.Entry is ScriptEntry.Failed failed => FailedText(failed),
+        ScriptLineKind.TimedOut => Strings.Get("StatusTimedOut"),
+        ScriptLineKind.Cancelled => Strings.Get("ScriptLineCancelled"),
+        ScriptLineKind.Warning when line.Warning is { } warning => Strings.Format(
+            warning.Construct switch
+            {
+                OpenConstruct.QuotedIdentifier => "ScriptWarningQuotedName",
+                OpenConstruct.BlockComment => "ScriptWarningComment",
+                OpenConstruct.DollarQuoted => "ScriptWarningDollarQuoted",
+                _ => "ScriptWarningString",
+            },
+            line.WarningLine),
+        _ => Strings.Get("ScriptLineNotRun"),
+    };
+
+    private static string FailedText(ScriptEntry.Failed failed) =>
+        failed.Loss is { } loss ? SessionLossText.After(failed.Error, loss) : Strings.Error(failed.Error);
+
     // The run's sets replace the last run's, and the grid shows its first.
     private void ShowRun(List<HeldSet> incoming, GridSort sort)
     {
+        _wait.End();
         var (held, sorted) = (_held, _sorted);
         var first = incoming[0];
         _held = incoming;
@@ -564,12 +1071,15 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         leaving.Set.Dispose();
     }
 
-    private void RemoveFromPicker(ComboBoxItem item)
+    private void RemoveFromPicker(ComboBoxItem? item)
     {
         _picking = true;
         try
         {
-            ResultPicker.Items.Remove(item);
+            if (item is not null)
+            {
+                ResultPicker.Items.Remove(item);
+            }
         }
         finally
         {
@@ -582,6 +1092,7 @@ public sealed partial class ResultsPane : UserControl, IResultsView
     private void Release()
     {
         var (held, sorted) = (_held, _sorted);
+        DropTints();
         ResultGrid.SetData(null);
         _sort = GridSort.None;
         QueueSummary();
@@ -635,6 +1146,7 @@ public sealed partial class ResultsPane : UserControl, IResultsView
 
         ResultGrid.FrozenColumnCount = frozen;
         Sort = sort;
+        ShowTints(set);
         QueueSummary();
     }
 
@@ -655,7 +1167,10 @@ public sealed partial class ResultsPane : UserControl, IResultsView
             ResultPicker.Items.Clear();
             foreach (var entry in _held)
             {
-                ResultPicker.Items.Add(entry.Item);
+                if (entry.Item is { } item)
+                {
+                    ResultPicker.Items.Add(item);
+                }
             }
 
             ResultPicker.SelectedItem = _picked?.Item;
@@ -710,7 +1225,7 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         if (_leaving is not null)
         {
             // After the picker has taken the pick, since its list changes.
-            DispatcherQueue.TryEnqueue(LetGoOfLeaving);
+            DispatcherQueue.TryEnqueueUi(LetGoOfLeaving);
         }
     }
 
@@ -740,7 +1255,7 @@ public sealed partial class ResultsPane : UserControl, IResultsView
 
                 break;
             case QueryOutcome.Failed failed:
-                ShowError(Strings.Error(failed.Error));
+                ShowError(failed.Error);
                 Placeholder.Text = string.Empty;
                 break;
             case QueryOutcome.TimedOut:
@@ -778,7 +1293,7 @@ public sealed partial class ResultsPane : UserControl, IResultsView
     {
         if (!_messagesQueued)
         {
-            _messagesQueued = DispatcherQueue.TryEnqueue(ShowMessages);
+            _messagesQueued = DispatcherQueue.TryEnqueueUi(ShowMessages);
         }
     }
 
@@ -802,6 +1317,21 @@ public sealed partial class ResultsPane : UserControl, IResultsView
     // The grid stays under the JSON view with its rows, selection and edits, so Data finds it as it was left.
     private void ShowResultViews()
     {
+        var listed = _log is not null && !_showsPlan;
+        ScriptList.Visibility = listed ? Visibility.Visible : Visibility.Collapsed;
+        ScriptColumn.Width = new GridLength(listed ? 2 : 0, GridUnitType.Star);
+        if (_showsPlan)
+        {
+            ResultGrid.Visibility = Visibility.Collapsed;
+            _jsonView.Visibility = Visibility.Collapsed;
+            Placeholder.Visibility = Visibility.Collapsed;
+            BottomBar.Visibility = Visibility.Collapsed;
+            ResultPicker.Visibility = Visibility.Collapsed;
+            _planView.Visibility = Visibility.Visible;
+            return;
+        }
+
+        _planView.Visibility = Visibility.Collapsed;
         var shown = _picked is not null;
         ResultGrid.Visibility = shown && !_showsJson ? Visibility.Visible : Visibility.Collapsed;
         _jsonView.Visibility = shown && _showsJson ? Visibility.Visible : Visibility.Collapsed;
@@ -819,6 +1349,11 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         }
 
         _showsJson = json;
+        if (json)
+        {
+            CloseFind(refocus: false);
+        }
+
         ShowResultViews();
         QueueSummary();
         QueueJson();
@@ -829,11 +1364,12 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         }
     }
 
-    // A table tab's edits change what the selected cells and the JSON hold.
+    // A tab's edits change what the selected cells, the JSON, the highlight rules and a find read.
     internal void RefreshSummary()
     {
         QueueSummary();
         QueueJson();
+        TintedRowsChanged();
     }
 
     // A change stops the write before it, but arriving rows wait for the one under way, so a stream still gets written.
@@ -1016,7 +1552,7 @@ public sealed partial class ResultsPane : UserControl, IResultsView
         var text = summary.Sum is { } sum
             ? Strings.Format("SummarySentence", Figure(sum), Figure(summary.Average), count)
             : Strings.Format("SummaryCountOnly", count);
-        SummaryButton.Content = text;
+        SummaryButton.Content = new TextBlock { Text = text, TextTrimming = TextTrimming.CharacterEllipsis };
         AutomationProperties.SetName(SummaryButton, text);
         ToolTipService.SetToolTip(SummaryButton, text);
         SummaryButton.Visibility = Visibility.Visible;
@@ -1075,10 +1611,10 @@ public sealed partial class ResultsPane : UserControl, IResultsView
             ToolTipService.SetToolTip(copy, Strings.Format("SummaryCopy", title.Text));
             copy.Click += (_, _) =>
             {
-                var package = new DataPackage();
-                package.SetText(value);
-                Clipboard.SetContent(package);
-                Clipboard.Flush();
+                if (!ClipboardText.TrySet(value))
+                {
+                    Status(Strings.Get("GridCopyFailed"));
+                }
             };
             Grid.SetRow(title, row);
             Grid.SetRow(shown, row);
@@ -1111,6 +1647,6 @@ public sealed partial class ResultsPane : UserControl, IResultsView
 
     private void Status(string text) => StatusChanged?.Invoke(this, text);
 
-    // The pane owns each set until the next run replaces them or the tab closes.
-    private sealed record HeldSet(RunResult Result, ResultSet Set, ComboBoxItem Item);
+    // Owned until the next run replaces it or the tab closes; a script's set is picked from its list, not the picker.
+    private sealed record HeldSet(RunResult Result, ResultSet Set, ComboBoxItem? Item);
 }

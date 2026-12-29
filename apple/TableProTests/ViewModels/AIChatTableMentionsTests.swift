@@ -36,14 +36,29 @@ struct AIChatTableMentionsTests {
     }
 
     @Test(
-        "A query finds the names the per-keystroke filter found, in the same order",
+        "A query finds the names the per-keystroke filter found",
         arguments: ["", "o", "ORD", "_log", "café", "CAFÉ", "đ", "table", "zzz", "weis", "ss", "i", "İ"]
     )
     func matchesThePerKeystrokeFilter(query: String) {
+        let all = Self.names.count
         #expect(
-            Self.index(Self.names).names(matching: query, limit: 5)
-                == Self.filterSortAndCut(Self.names, query: query, limit: 5)
+            Set(Self.index(Self.names).names(matching: query, limit: all))
+                == Set(Self.filterSortAndCut(Self.names, query: query, limit: all))
         )
+    }
+
+    @Test("A name that starts with the query comes first, shortest first, then a word start, then any match")
+    func prefixMatchesRankFirst() {
+        let index = Self.index(["order_items", "order_totals", "orders", "reorder_log", "audit_log", "log_order"])
+        #expect(index.names(matching: "ord", limit: 10) == ["orders", "order_items", "order_totals", "log_order", "reorder_log"])
+        #expect(index.names(matching: "ORD", limit: 2) == ["orders", "order_items"])
+        #expect(index.names(matching: "log", limit: 10) == ["log_order", "audit_log", "reorder_log"])
+    }
+
+    @Test("Names outside ASCII rank the same way")
+    func nonASCIIRanking() {
+        let index = Self.index(["Café_menu", "Café", "le_café"])
+        #expect(index.names(matching: "café", limit: 10) == ["Café", "Café_menu", "le_café"])
     }
 
     @Test("A name two schemas share is offered once")
@@ -53,6 +68,23 @@ struct AIChatTableMentionsTests {
             TestFixtures.makeTableInfo(name: "orders", schema: "archive")
         ])
         #expect(index.names == ["orders"])
+    }
+
+    @Test("A suggested question names base tables only, and a mention every kind")
+    func suggestionsNameBaseTablesOnly() {
+        let index = TableMentionIndex(tables: [
+            TestFixtures.makeTableInfo(name: "categories"),
+            TestFixtures.makeTableInfo(name: "categories_id_seq", type: .sequence),
+            TestFixtures.makeTableInfo(name: "customer_totals", type: .materializedView),
+            TestFixtures.makeTableInfo(name: "customers", type: .partitionedTable),
+            TestFixtures.makeTableInfo(name: "active_orders", type: .view)
+        ])
+        #expect(index.baseTableNames == ["categories", "customers"])
+        #expect(index.names == ["active_orders", "categories", "categories_id_seq", "customer_totals", "customers"])
+        #expect(
+            AssistantSuggestions.prompts(tables: index.baseTableNames).last
+                == String(format: String(localized: "How are %1$@ and %2$@ related?"), "categories", "customers")
+        )
     }
 
     @Test("The Tables menu lists the first names in order and leaves the rest to @")
@@ -172,14 +204,13 @@ struct AIChatSchemaFixture {
             sshProfileStorage: live.sshProfileStorage,
             credentialProfileStorage: live.credentialProfileStorage,
             featureAccess: live.featureAccess,
-            syncMetadataStorage: live.syncMetadataStorage,
             favoritesExpansionState: live.favoritesExpansionState,
             linkedFolderWatcher: live.linkedFolderWatcher,
             queryHistoryManager: live.queryHistoryManager,
             dateFormattingService: live.dateFormattingService,
             copilotService: live.copilotService,
             mcpServerManager: live.mcpServerManager,
-            syncTracker: live.syncTracker,
+            syncJournal: live.syncJournal,
             welcomeRouter: live.welcomeRouter,
             telemetry: live.telemetry
         )

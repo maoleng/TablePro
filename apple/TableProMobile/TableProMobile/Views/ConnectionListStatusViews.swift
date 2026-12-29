@@ -2,10 +2,9 @@ import SwiftUI
 import TableProSyncTransport
 
 struct ConnectionListEmptyActions {
-    let addConnection: () -> Void
-    let openSample: () -> Void
-    let turnOnICloud: (() -> Void)?
-    let importConnections: () -> Void
+    let start: (LibraryStartAction) -> Void
+    // Shown in Import's place, so the empty list keeps three buttons.
+    let offersICloud: Bool
     let performSyncAction: (SyncStatusAction) -> Void
     let retryLoad: () -> Void
 }
@@ -39,7 +38,7 @@ struct ConnectionListStatusView: View {
             Text("TablePro could not read your saved connections. Nothing on this device has been changed.")
         } actions: {
             Button("Try Again", action: actions.retryLoad)
-                .buttonStyle(.borderedProminent)
+                .mainActionButton()
         }
     }
 
@@ -76,11 +75,11 @@ struct ConnectionListStatusView: View {
                 )
             }
             if presentation.mobileActions.isEmpty {
-                Button("Add Connection", action: actions.addConnection)
-                    .buttonStyle(.borderedProminent)
+                startButton(.addConnection)
+                    .mainActionButton()
             } else {
-                Button("Add Connection", action: actions.addConnection)
-                    .buttonStyle(.bordered)
+                startButton(.addConnection)
+                    .secondaryActionButton()
             }
         }
     }
@@ -95,21 +94,29 @@ struct ConnectionListStatusView: View {
                 Text("Add a connection to your database, or explore TablePro with the sample database.")
             }
         } actions: {
-            Button("Add Connection", action: actions.addConnection)
-                .buttonStyle(.borderedProminent)
+            startButton(.addConnection)
+                .mainActionButton()
                 .accessibilityIdentifier("empty-add-connection")
-            Button("Open Sample Database", action: actions.openSample)
-                .buttonStyle(.bordered)
+            startButton(.openSample)
+                .secondaryActionButton()
                 .accessibilityIdentifier("empty-open-sample")
-            if let turnOnICloud = actions.turnOnICloud {
-                Button("Turn On iCloud Sync", action: turnOnICloud)
-                    .buttonStyle(.bordered)
+            if actions.offersICloud {
+                startButton(.turnOnICloud)
+                    .secondaryActionButton()
                     .accessibilityIdentifier("empty-turn-on-icloud")
             } else {
-                Button("Import Connections", action: actions.importConnections)
-                    .buttonStyle(.bordered)
+                startButton(.importConnections)
+                    .secondaryActionButton()
                     .accessibilityIdentifier("empty-import-connections")
             }
+        }
+    }
+
+    private func startButton(_ action: LibraryStartAction) -> some View {
+        Button {
+            actions.start(action)
+        } label: {
+            Text(action.title)
         }
     }
 }
@@ -160,10 +167,10 @@ private struct SyncActionButton: View {
     var body: some View {
         if isPrimary {
             Button(action.title) { perform(action) }
-                .buttonStyle(.borderedProminent)
+                .mainActionButton()
         } else {
             Button(action.title) { perform(action) }
-                .buttonStyle(.bordered)
+                .secondaryActionButton()
         }
     }
 }

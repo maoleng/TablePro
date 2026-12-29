@@ -2,20 +2,20 @@
 //  BackupDatabaseFlow.swift
 //  TablePro
 //
-//  Top-level sheet for the Backup Dump menu item: one plan sheet that picks
-//  databases, objects, format and destination, then a batch that writes one
-//  file per database through `NativeDumpService`.
+//  Back Up Database: one form that picks databases, objects, format and folder, then a
+//  batch that writes one file per database through `NativeDumpService`.
 //
 
 import AppKit
 import SwiftUI
+import TableProPluginKit
 
 struct BackupDatabaseFlow: View {
     @Binding var isPresented: Bool
     let connection: DatabaseConnection
     let initialDatabase: String
-    /// Databases the sidebar had selected when Back Up was chosen. Empty means the sheet falls back
-    /// to the database the window is browsing.
+    // Databases the sidebar had selected when Back Up was chosen. Empty means the sheet falls back
+    // to the database the window is browsing.
     var preselectedDatabases: Set<String> = []
 
     @StateObject private var model: BackupScopeModel
@@ -25,8 +25,8 @@ struct BackupDatabaseFlow: View {
     @State private var directory: URL
     @State private var startedAt: ContinuousClock.Instant?
 
-    /// The window this flow is hosted in. `NSApp.keyWindow` at the moment a panel is presented is
-    /// whatever is frontmost, which during a sheet transition is not this flow's own window.
+    // The window this flow is hosted in. `NSApp.keyWindow` at the moment a panel is presented is
+    // whatever is frontmost, which during a sheet transition is not this flow's own window.
     @State private var hostWindow: NSWindow?
 
     @AppStorage(PreferenceKeys.lastBackupDirectory.name, store: AppStorageEnvironment.shared.defaults)
@@ -62,6 +62,14 @@ struct BackupDatabaseFlow: View {
         self._directory = State(initialValue: Self.resolveDirectory(stored))
     }
 
+    private var stage: TransferStage {
+        switch phase {
+        case .plan: return .form
+        case .running: return .running
+        case .finished: return .finished
+        }
+    }
+
     private var formats: [NativeDumpDescriptor.ArchiveFormat] {
         NativeDumpRegistry.formats(for: connection.type)
     }
@@ -72,21 +80,37 @@ struct BackupDatabaseFlow: View {
     }
 
     var body: some View {
-        Group {
-            switch phase {
-            case .plan:
-                BackupPlanSheet(
-                    model: model,
-                    formats: formats,
-                    formatId: $formatId,
-                    directory: $directory,
-                    onCancel: { isPresented = false },
-                    onStart: { Task { await start() } }
-                )
-            case .running:
-                TransferProgressSheet(progress: batch.state.transferProgress) { batch.cancel() }
-            case .finished(let outcomes, let directory):
-                BackupResultSheet(
+        TransferScaffold(
+            String(localized: "Back Up Database"),
+            lead: String(localized: "Each database is written to its own file."),
+            stage: stage
+        ) {
+            BackupPlanForm(
+                model: model,
+                formats: formats,
+                formatId: $formatId,
+                directory: $directory,
+                currentDatabase: currentDatabase
+            ) {
+                Task { await loadDatabases() }
+            }
+        } status: {
+            if !model.rows.isEmpty {
+                TransferStatusText(model.summary())
+            }
+        } actions: {
+            Button(String(localized: "Cancel")) { isPresented = false }
+                .keyboardShortcut(.cancelAction)
+                .secondaryActionStyle()
+            Button(String(localized: "Back Up")) { Task { await start() } }
+                .keyboardShortcut(.defaultAction)
+                .primaryActionStyle()
+                .disabled(!model.canRun)
+        } running: {
+            TransferProgressSheet(progress: batch.state.transferProgress) { batch.cancel() }
+        } finished: {
+            if case .finished(let outcomes, let directory) = phase {
+                BackupTransferResultView(
                     kind: .backup,
                     outcome: .batch(outcomes: outcomes, directory: directory),
                     onClose: { isPresented = false },
@@ -98,13 +122,24 @@ struct BackupDatabaseFlow: View {
                 )
             }
         }
-        .background { WindowAccessor { window in hostWindow = window } }
-        .task {
-            await model.loadDatabases(
-                preselecting: preselectedDatabases,
-                activeDatabase: initialDatabase.isEmpty ? nil : initialDatabase
-            )
+        .onExitCommand {
+            guard phase != .running else { return }
+            isPresented = false
         }
+        .background { WindowAccessor { window in hostWindow = window } }
+        .task { await loadDatabases() }
+    }
+
+    private var currentDatabase: String? {
+        if preselectedDatabases.count == 1 { return preselectedDatabases.first }
+        return initialDatabase.nilIfEmpty ?? connection.database.nilIfEmpty
+    }
+
+    private func loadDatabases() async {
+        await model.loadDatabases(
+            preselecting: preselectedDatabases,
+            activeDatabase: initialDatabase.nilIfEmpty
+        )
     }
 
     // MARK: - Run
@@ -116,9 +151,9 @@ struct BackupDatabaseFlow: View {
 
         let timestamp = NativeDumpDestination.timestamp(Date())
         let scopes = model.scopes()
-        /// Named after what the tree showed, not after the engine's identity for it: a SQLite
-        /// connection identifies its database by the file's whole path, and a dump called
-        /// `_Users_me_Library_..._Chinook.sqlite-2026-09-06.sql` helps nobody.
+        // Named after what the tree showed, not after the engine's identity for it: a SQLite
+        // connection identifies its database by the file's whole path, and a dump called
+        // `_Users_me_Library_..._Chinook.sqlite-2026-09-06.sql` helps nobody.
         let plan = NativeDumpDestination.plan(
             databases: scopes.map(\.label),
             in: directory,
@@ -161,8 +196,8 @@ struct BackupDatabaseFlow: View {
             )
         } else {
             outcome = .failed(
-                reason: String(
-                    format: String(localized: "%1$lld of %2$lld databases were not backed up."),
+                reason: String.localizedStringWithFormat(
+                    String(localized: "%1$lld of %2$lld databases were not backed up."),
                     Int64(failures.count),
                     Int64(outcomes.count)
                 )
@@ -190,9 +225,9 @@ struct BackupDatabaseFlow: View {
         )
     }
 
-    /// A folder the user can actually write to. A remembered path can be on a volume that is no
-    /// longer mounted, and an open panel that starts nowhere opens at the last place the app used
-    /// rather than at anything to do with backups.
+    // A folder the user can actually write to. A remembered path can be on a volume that is no
+    // longer mounted, and an open panel that starts nowhere opens at the last place the app used
+    // rather than at anything to do with backups.
     private static func resolveDirectory(_ stored: String) -> URL {
         if !stored.isEmpty {
             let url = URL(fileURLWithPath: stored)

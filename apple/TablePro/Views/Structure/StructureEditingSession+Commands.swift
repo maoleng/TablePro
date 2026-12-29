@@ -11,7 +11,7 @@ import Foundation
 internal extension StructureEditingSession {
     var hasChanges: Bool { changeManager.hasChanges }
 
-    var pendingChangeCount: Int { changeManager.getChangesArray().count }
+    var pendingChangeCount: Int { changeManager.pendingChangeCount }
 
     // MARK: - Undo
 
@@ -40,7 +40,7 @@ internal extension StructureEditingSession {
 
     // MARK: - Rows
 
-    private var takesRowCommands: Bool { pane == .definition && hasBaseline }
+    private var takesRowCommands: Bool { pane.section != nil && hasBaseline }
 
     var canAddRow: Bool { takesRowCommands && editor.canAdd(editor.commandSection) }
     var canRemoveRows: Bool { takesRowCommands && editor.canRemoveSelection(in: editor.commandSection) }
@@ -62,7 +62,7 @@ internal extension StructureEditingSession {
     }
 
     func copySelectedRows() {
-        guard pane == .definition else { return }
+        guard pane.section != nil else { return }
         editor.copySelection()
     }
 
@@ -90,18 +90,17 @@ internal extension StructureEditingSession {
         Task {
             let message = count == 1
                 ? String(localized: "The change to this table's structure will be lost.")
-                : String(format: String(localized: "%d changes to this table's structure will be lost."), count)
+                : String.localizedStringWithFormat(String(localized: "%d changes to this table's structure will be lost."), count)
             guard await confirmDiscard(message: message) else { return }
             discardChanges()
         }
     }
 
     func confirmDiscard(message: String) async -> Bool {
-        await AlertHelper.confirmDestructive(
+        await AlertHelper.confirmLoss(
             title: String(localized: "Discard Changes?"),
             message: message,
             confirmButton: String(localized: "Discard Changes"),
-            cancelButton: String(localized: "Cancel"),
             window: coordinator?.contentWindow
         )
     }
@@ -113,10 +112,11 @@ internal extension StructureEditingSession {
         editor.commitPendingEdits()
         guard hasChanges, let coordinator else {
             coordinator?.toolbarState.previewStatements = []
+            coordinator?.toolbarState.previewChanges = nil
             return
         }
         guard changeManager.canCommit else {
-            AlertHelper.showErrorSheet(
+            AlertHelper.showError(
                 title: String(localized: "Some Changes Are Incomplete"),
                 message: changeManager.validationSummary,
                 window: coordinator.contentWindow

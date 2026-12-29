@@ -25,6 +25,13 @@ internal final class BigQueryRunningStatements: @unchecked Sendable {
     }
 }
 
+private struct BigQueryParameterizedStatement {
+    let sql: String
+    let queryParameters: [BigQueryQueryParameter]?
+    // The discovered parameter types' cache entry, dropped when BigQuery refuses the statement.
+    let typesCacheKey: String?
+}
+
 extension BigQueryPluginDriver {
     private static let healthCheckQuery = "select 1"
     private static let explainPrefix = "EXPLAIN "
@@ -57,15 +64,54 @@ extension BigQueryPluginDriver {
         storeQueryTimeout(seconds)?.setQueryTimeout(seconds)
     }
 
+    // The health check and `EXPLAIN` answer with one row the driver builds, so only the rest reads page by page.
+    func executeUserQuery(
+        query: String,
+        rowCap: Int?,
+        parameters: [PluginCellValue]?,
+        context: PluginStatementContext
+    ) async throws -> PluginQueryResult {
+        guard let byteLimit = context.resultByteLimit, Self.isSentAsWritten(query) else {
+            return try await PluginParameterBinder.withHostContext(context) {
+                try await executeUserQuery(query: query, rowCap: rowCap, parameters: parameters)
+            }
+        }
+        let read = try await boundedRead(query, parameters: parameters ?? [], rowCap: rowCap, byteLimit: byteLimit)
+        return PluginQueryResult(
+            columns: read.columns,
+            columnTypeNames: read.columnTypeNames,
+            rows: read.rows,
+            rowsAffected: read.rowsAffected,
+            timing: read.timing,
+            isTruncated: read.isTruncated,
+            statusMessage: lastJobStatistics.flatMap { costMessage(for: $0) }
+        )
+    }
+
+    private static func isSentAsWritten(_ query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.lowercased() != healthCheckQuery && !trimmed.uppercased().hasPrefix(explainPrefix)
+    }
+
     func executeBoundedQuery(query: String, rowCap: Int) async throws -> PluginQueryResult? {
+        try await boundedRead(query, rowCap: max(rowCap, 1), byteLimit: nil)
+    }
+
+    private func boundedRead(
+        _ query: String,
+        parameters: [PluginCellValue] = [],
+        rowCap: Int?,
+        byteLimit: Int?
+    ) async throws -> PluginQueryResult {
         let started = Date()
-        lastJobElapsed = nil
+        lastJobStatistics = nil
         let collected = try await PluginBoundedStream.collect(
-            streamRows(query: query),
+            rowStream(query, parameters: parameters),
             rowCap: rowCap,
+            byteLimit: byteLimit,
             startedAt: started
         )
-        guard let serverElapsed = lastJobElapsed else { return collected }
+        guard let serverElapsed = lastJobStatistics?.elapsed else { return collected }
         return PluginQueryResult(
             columns: collected.columns,
             columnTypeNames: collected.columnTypeNames,
@@ -83,11 +129,18 @@ extension BigQueryPluginDriver {
     }
 
     func streamRows(query: String) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        rowStream(query, parameters: [])
+    }
+
+    private func rowStream(
+        _ query: String,
+        parameters: [PluginCellValue]
+    ) -> AsyncThrowingStream<PluginStreamElement, Error> {
         PluginRowStream.makeBounded { continuation, abort in
             let streamTask = Task {
                 do {
                     try await self.runningStatements.run {
-                        try await self.performStreamRows(query: query, continuation: continuation)
+                        try await self.performStreamRows(query: query, parameters: parameters, continuation: continuation)
                     }
                 } catch {
                     continuation.finish(throwing: BigQueryError.wrap(error))
@@ -129,9 +182,43 @@ extension BigQueryPluginDriver {
     private func performParameterized(query: String, parameters: [PluginCellValue]) async throws -> PluginQueryResult {
         let startTime = Date()
         let conn = try requireConnection()
+        let statement = try await parameterizedStatement(query, parameters: parameters, conn: conn)
+        do {
+            return try await runStatement(
+                statement.sql, conn: conn, queryParameters: statement.queryParameters, startTime: startTime
+            )
+        } catch let error as BigQueryError where error.isInvalidQuery {
+            if let key = statement.typesCacheKey { parameterTypes.evict(key) }
+            throw error
+        }
+    }
+
+    private func streamedStatement(
+        _ query: String,
+        parameters: [PluginCellValue],
+        conn: BigQueryConnection
+    ) async throws -> BigQueryParameterizedStatement {
+        guard parameters.isEmpty else {
+            return try await parameterizedStatement(query, parameters: parameters, conn: conn)
+        }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sql: String
+        if BigQueryQueryBuilder.isTaggedQuery(trimmed) {
+            sql = try renderTaggedQuery(trimmed, projectId: conn.projectId)
+        } else {
+            sql = trimmed.replacingOccurrences(of: ";\\s*\\z", with: "", options: .regularExpression)
+        }
+        return BigQueryParameterizedStatement(sql: sql, queryParameters: nil, typesCacheKey: nil)
+    }
+
+    private func parameterizedStatement(
+        _ query: String,
+        parameters: [PluginCellValue],
+        conn: BigQueryConnection
+    ) async throws -> BigQueryParameterizedStatement {
         let bound = try BigQueryQueryParameters.bind(query, parameters: parameters)
         guard !bound.bindings.isEmpty else {
-            return try await runStatement(bound.sql, conn: conn, queryParameters: nil, startTime: startTime)
+            return BigQueryParameterizedStatement(sql: bound.sql, queryParameters: nil, typesCacheKey: nil)
         }
 
         let defaultDataset = currentSchema
@@ -142,13 +229,11 @@ extension BigQueryPluginDriver {
             defaultDataset: defaultDataset,
             conn: conn
         )
-        let queryParameters = try BigQueryQueryParameters.queryParameters(for: bound.bindings, types: types)
-        do {
-            return try await runStatement(bound.sql, conn: conn, queryParameters: queryParameters, startTime: startTime)
-        } catch let error as BigQueryError where error.isInvalidQuery {
-            parameterTypes.evict(cacheKey)
-            throw error
-        }
+        return BigQueryParameterizedStatement(
+            sql: bound.sql,
+            queryParameters: try BigQueryQueryParameters.queryParameters(for: bound.bindings, types: types),
+            typesCacheKey: cacheKey
+        )
     }
 
     private func discoveredParameterTypes(
@@ -225,19 +310,21 @@ extension BigQueryPluginDriver {
 
     private func performStreamRows(
         query: String,
+        parameters: [PluginCellValue],
         continuation: AsyncThrowingStream<PluginStreamElement, Error>.Continuation
     ) async throws {
         let conn = try requireConnection()
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sql: String
-        if BigQueryQueryBuilder.isTaggedQuery(trimmed) {
-            sql = try renderTaggedQuery(trimmed, projectId: conn.projectId)
-        } else {
-            sql = trimmed.replacingOccurrences(of: ";\\s*\\z", with: "", options: .regularExpression)
+        let statement = try await streamedStatement(query, parameters: parameters, conn: conn)
+        let run: BQStatementRun
+        do {
+            run = try await conn.runStatement(
+                statement.sql, defaultDataset: currentSchema, queryParameters: statement.queryParameters
+            )
+        } catch let error as BigQueryError where error.isInvalidQuery {
+            if let key = statement.typesCacheKey { parameterTypes.evict(key) }
+            throw error
         }
-
-        let run = try await conn.runStatement(sql, defaultDataset: currentSchema)
-        lastJobElapsed = run.statistics?.elapsed
+        lastJobStatistics = run.statistics
 
         let firstPage = run.firstPage
         guard let schema = firstPage.schema, let fields = schema.fields, !fields.isEmpty else {
@@ -283,13 +370,27 @@ extension BigQueryPluginDriver {
     }
 
     private func costMessage(for result: BQExecuteResult) -> String? {
-        guard let processed = result.totalBytesProcessed, processed != "0" else { return nil }
+        costMessage(
+            processed: result.totalBytesProcessed, billed: result.totalBytesBilled, cacheHit: result.cacheHit
+        )
+    }
+
+    private func costMessage(for statistics: BQJobResponse.BQJobStatistics) -> String? {
+        costMessage(
+            processed: statistics.totalBytesProcessed ?? statistics.query?.totalBytesProcessed,
+            billed: statistics.query?.totalBytesBilled,
+            cacheHit: statistics.query?.cacheHit
+        )
+    }
+
+    private func costMessage(processed: String?, billed: String?, cacheHit: Bool?) -> String? {
+        guard let processed, processed != "0" else { return nil }
         var parts = ["Processed: \(Self.formattedBytes(processed))"]
-        if let billed = result.totalBytesBilled, billed != "0" {
+        if let billed, billed != "0" {
             parts.append("Billed: \(Self.formattedBytes(billed))")
             parts.append(Self.estimatedCost(billed))
         }
-        if result.cacheHit == true {
+        if cacheHit == true {
             parts.append("(cached)")
         }
         return parts.joined(separator: " | ")

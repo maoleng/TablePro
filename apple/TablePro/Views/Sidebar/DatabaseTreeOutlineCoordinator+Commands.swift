@@ -6,10 +6,6 @@
 import AppKit
 import TableProPluginKit
 
-/// Runs what a contextual menu item describes.
-///
-/// Every command arrives with its targets already resolved by the spec, so nothing here re-reads a
-/// selection the user may have changed since the menu opened.
 extension DatabaseTreeOutlineCoordinator {
     internal func perform(_ command: SidebarMenuCommand) {
         switch command {
@@ -44,32 +40,28 @@ extension DatabaseTreeOutlineCoordinator {
         case .copyDDL, .refreshMaterializedView, .editComment, .setSequenceNextValue, .editSequence:
             performObjectTool(command)
         case .showStructure(let ref):
-            activateThen(ref) { [weak self] in
-                self?.mainCoordinator?.openTableTab(
-                    ref.table,
-                    schema: ref.schema,
-                    showStructure: true,
-                    forceNonPreview: true,
-                    activateGridFocus: true
-                )
-            }
+            mainCoordinator?.showStructure(of: ref)
         case .showERDiagram:
             mainCoordinator?.showERDiagram()
         case .copyTableNames(let names):
             ClipboardService.shared.writeText(names.joined(separator: ","))
-        case .exportTables(let names, let ref):
+        case .exportTables(let targets, let ref):
+            // Read before activating, which can move the browsed schema a row without one belongs to.
+            let isBrowsed = CatalogName.same(ref.database ?? "", mainCoordinator?.browseDatabaseName)
+            let preselection = isBrowsed ? mainCoordinator?.exportPreselection(of: targets) : nil
             activateThen(ref) { [weak self] in
-                guard let self else { return }
-                self.mainCoordinator?.openExportDialog(
-                    preselectedTableNames: names,
-                    scope: self.exportScope(for: ref)
-                )
+                guard let coordinator = self?.mainCoordinator else { return }
+                coordinator.openExportDialog(preselection: preselection ?? coordinator.exportPreselection(of: targets))
             }
         case .transferTables(let names, let ref):
             activateThen(ref) { [weak self] in
-                self?.mainCoordinator?.openTableTransferSheet(
-                    preselectedTableNames: names,
-                    schema: ref.qualifyingSchema
+                self?.mainCoordinator?.openCopyObjects(
+                    mode: .copyTo,
+                    database: ref.database,
+                    schema: ref.qualifyingSchema,
+                    preselection: .objects(names.sorted().map {
+                        ObjectCopySelection(kind: .table, name: $0.text, schema: ref.qualifyingSchema)
+                    })
                 )
             }
         case .importTables(let formatId, let ref):
@@ -84,7 +76,8 @@ extension DatabaseTreeOutlineCoordinator {
                     operation: operation,
                     tableName: tableName,
                     database: ref.database,
-                    schema: ref.qualifyingSchema
+                    schema: ref.qualifyingSchema,
+                    isTemporary: ref.table.isTemporary
                 )
             }
         case .truncateTables(let targets, let ref):
@@ -97,9 +90,9 @@ extension DatabaseTreeOutlineCoordinator {
                 guard let self, let windowState = self.windowState else { return }
                 self.viewModel?.batchToggleDelete(refs: targets, from: windowState)
             }
-        case .beginRenameTable(let ref, let isRecentRow):
+        case .beginRenameTable(let ref, let row):
             activateThen(ref) { [weak self] in
-                self?.beginRename(.table(ref), isRecentRow: isRecentRow)
+                self?.beginRename(.table(ref), row: row)
             }
         case .renameContainer(let ref):
             beginRename(.container(ref))
@@ -141,6 +134,8 @@ extension DatabaseTreeOutlineCoordinator {
             ClipboardService.shared.writeText(text)
         case .showObjectSource(let ref):
             mainCoordinator?.showObjectSource(ref)
+        case .runRoutine(let ref):
+            mainCoordinator?.showRunRoutineSheet(ref.routine, database: ref.database, schema: ref.schema)
         case .debugRoutine(let ref):
             debugRoutine(ref)
         case .dropUserType, .renameUserType, .newUserType:
@@ -154,8 +149,8 @@ extension DatabaseTreeOutlineCoordinator {
         case .openRedisKey(let key, let keyType):
             mainCoordinator?.openRedisKey(key, keyType: keyType)
         case .toggleObjectIcons, .toggleObjectComments, .toggleSystemContainers, .togglePartitions,
-             .setRowSize:
-            _ = SidebarViewOptionsMenu.apply(command)
+             .toggleRowCounts, .toggleShowAllContainers, .setRowSize:
+            _ = SidebarViewOptionsMenu.apply(command, sidebarState: sidebarState, databaseType: databaseType)
         }
     }
 
@@ -221,16 +216,6 @@ extension DatabaseTreeOutlineCoordinator {
         }
     }
 
-    private func exportScope(for ref: DatabaseTreeTableRef) -> DatabaseContainerRef? {
-        ExportPreselection.scope(
-            for: ref,
-            grouping: PluginManager.shared.databaseGroupingStrategy(for: databaseType)
-        )
-    }
-
-    /// A command that opens or edits an object has to reach the database that object lives in
-    /// first, which is what a click on the row would have done. A failed or cancelled switch runs
-    /// nothing: the command would act on a same-named object where the session still is.
     internal func activateThen(_ ref: DatabaseTreeTableRef, _ body: @escaping @MainActor () -> Void) {
         Task { @MainActor in
             guard await activate(ref) else { return }

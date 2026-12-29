@@ -60,9 +60,23 @@ struct EditableColumnDefinition: Hashable, Codable, Identifiable {
     private var catalogCollation: CatalogSpelling<String?>?
     private var catalogClassification: CatalogSpelling<String>?
 
+    var identity: PluginIdentityOptions? { autoIncrement ? catalogIdentity : nil }
+    // Kept while auto increment is off, so turning it back on leaves the column equal to the one loaded.
+    private var catalogIdentity: PluginIdentityOptions?
+
+    var isInvisible: Bool {
+        get { invisibleMark == true }
+        set { invisibleMark = newValue ? true : nil }
+    }
+    // Optional, so a column copied by a version without it still decodes.
+    private var invisibleMark: Bool?
+
     private enum CodingKeys: String, CodingKey {
         case id, name, dataType, isNullable, defaultValue, autoIncrement, unsigned, comment, collation
         case onUpdate, charset, extra, generationExpression, generationKind, isPrimaryKey
+        // Two numbers name nothing on the server they were read from, so unlike a spelling they travel with a paste.
+        case catalogIdentity = "identity"
+        case invisibleMark = "isInvisible"
     }
 
     static let currentTimestampExpression = "CURRENT_TIMESTAMP"
@@ -86,12 +100,14 @@ struct EditableColumnDefinition: Hashable, Codable, Identifiable {
         generationExpression: String? = nil,
         generationKind: GenerationKind? = nil,
         columnCheck: String? = nil,
+        identity: PluginIdentityOptions? = nil,
         isPrimaryKey: Bool,
         ddlSpelling: String? = nil,
         ddlDefault: String? = nil,
         ddlGenerationExpression: String? = nil,
         ddlCollation: String? = nil,
-        classificationTypeName: String? = nil
+        classificationTypeName: String? = nil,
+        isInvisible: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -108,12 +124,14 @@ struct EditableColumnDefinition: Hashable, Codable, Identifiable {
         self.generationExpression = generationExpression
         self.generationKind = generationKind
         self.columnCheck = columnCheck
+        self.catalogIdentity = identity
         self.isPrimaryKey = isPrimaryKey
         self.catalogType = ddlSpelling.map { CatalogSpelling(value: dataType, spelling: $0) }
         self.catalogDefault = Self.catalogSpelling(value: defaultValue, spelling: ddlDefault)
         self.catalogGeneration = Self.catalogSpelling(value: generationExpression, spelling: ddlGenerationExpression)
         self.catalogCollation = ddlCollation.map { CatalogSpelling(value: collation, spelling: $0) }
         self.catalogClassification = classificationTypeName.map { CatalogSpelling(value: dataType, spelling: $0) }
+        self.invisibleMark = isInvisible ? true : nil
     }
 
     private static func catalogSpelling(value: String?, spelling: String?) -> CatalogSpelling<String>? {
@@ -166,6 +184,47 @@ struct EditableColumnDefinition: Hashable, Codable, Identifiable {
         copy.charset = other.charset
         copy.collation = other.collation
         copy.catalogCollation = other.catalogCollation
+        return copy
+    }
+
+    // When the seed is ignored: `other`'s seed with this column's increment and kind, or `other`'s where this one has
+    // none. A plain `other` has no seed to keep, so the seed is left unread.
+    func keepingIdentitySeed(of other: EditableColumnDefinition) -> EditableColumnDefinition {
+        var copy = self
+        guard let kept = other.catalogIdentity else {
+            copy.catalogIdentity = catalogIdentity?.kind.map {
+                PluginIdentityOptions(seed: "", increment: catalogIdentity?.increment ?? "", kind: $0)
+            }
+            return copy
+        }
+        copy.catalogIdentity = PluginIdentityOptions(
+            seed: kept.seed,
+            increment: catalogIdentity?.increment ?? kept.increment,
+            kind: catalogIdentity?.kind ?? kept.kind
+        )
+        return copy
+    }
+
+    // The kind means the same on every engine that has one, where a seed and an increment may not.
+    mutating func dropIdentityOptions() {
+        catalogIdentity = catalogIdentity?.kind.map { PluginIdentityOptions(seed: "", increment: "", kind: $0) }
+    }
+
+    // An engine that writes `IDENTITY(seed, increment)` refuses an empty pair, which Oracle and SAP HANA read; its
+    // own default stands in for options never read.
+    mutating func dropUnreadIdentityOptions() {
+        guard let identity = catalogIdentity, identity.kind != nil, identity.seed.isEmpty, identity.increment.isEmpty
+        else { return }
+        catalogIdentity = nil
+    }
+
+    // For a table created to take the source's keys on an engine with no form that overrides an ALWAYS identity.
+    func generatedByDefault() -> EditableColumnDefinition {
+        guard let identity = catalogIdentity, identity.kind == .always else { return self }
+        var copy = self
+        copy.catalogIdentity = PluginIdentityOptions(
+            seed: identity.seed, increment: identity.increment, kind: .byDefault
+        )
         return copy
     }
 
@@ -245,7 +304,6 @@ struct EditableColumnDefinition: Hashable, Codable, Identifiable {
         hasDataType || loaded?.hasDataType == false
     }
 
-    /// Create from existing ColumnInfo
     static func from(_ columnInfo: ColumnInfo) -> EditableColumnDefinition {
         EditableColumnDefinition(
             id: columnInfo.id,
@@ -253,8 +311,11 @@ struct EditableColumnDefinition: Hashable, Codable, Identifiable {
             dataType: columnInfo.dataType,
             isNullable: columnInfo.isNullable,
             defaultValue: columnInfo.defaultValue,
+            // PostgreSQL, Oracle and SAP HANA report an identity by its kind alone, with no `extra`.
             autoIncrement: columnInfo.extra?.lowercased().contains("auto_increment") == true
-                || columnInfo.extra == "IDENTITY",
+                || columnInfo.extra == "IDENTITY"
+                || columnInfo.identityKind != nil
+                || columnInfo.identity?.kind != nil,
             unsigned: columnInfo.dataType.contains("unsigned"),
             comment: columnInfo.comment,
             collation: columnInfo.collation,
@@ -264,12 +325,14 @@ struct EditableColumnDefinition: Hashable, Codable, Identifiable {
             generationExpression: columnInfo.generationExpression,
             generationKind: columnInfo.generationKind,
             columnCheck: columnInfo.columnCheck,
+            identity: columnInfo.identity,
             isPrimaryKey: columnInfo.isPrimaryKey,
             ddlSpelling: columnInfo.ddlSpelling,
             ddlDefault: columnInfo.ddlDefault,
             ddlGenerationExpression: columnInfo.ddlGenerationExpression,
             ddlCollation: columnInfo.ddlCollation,
-            classificationTypeName: columnInfo.classificationTypeName
+            classificationTypeName: columnInfo.classificationTypeName,
+            isInvisible: columnInfo.isInvisible
         )
     }
 
@@ -281,7 +344,7 @@ struct EditableColumnDefinition: Hashable, Codable, Identifiable {
     }
 
     func toPlugin() -> PluginColumnDefinition {
-        PluginColumnDefinition(
+        var definition = PluginColumnDefinition(
             name: name, dataType: dataType, isNullable: isNullable, defaultValue: defaultValue,
             isPrimaryKey: isPrimaryKey, autoIncrement: autoIncrement, comment: comment,
             unsigned: unsigned, onUpdate: onUpdate, charset: charset, collation: collation,
@@ -290,8 +353,11 @@ struct EditableColumnDefinition: Hashable, Codable, Identifiable {
             ddlDefault: ddlDefault,
             ddlGenerationExpression: ddlGenerationExpression,
             ddlCollation: ddlCollation,
-            columnCheck: columnCheck
+            columnCheck: columnCheck,
+            identity: identity
         )
+        definition.isInvisible = isInvisible
+        return definition
     }
 
     /// Convert back to ColumnInfo
@@ -314,7 +380,9 @@ struct EditableColumnDefinition: Hashable, Codable, Identifiable {
             ddlGenerationExpression: ddlGenerationExpression,
             ddlCollation: ddlCollation,
             classificationTypeName: classificationTypeName,
-            columnCheck: columnCheck
+            columnCheck: columnCheck,
+            identity: identity,
+            isInvisible: isInvisible
         )
     }
 
@@ -323,6 +391,22 @@ struct EditableColumnDefinition: Hashable, Codable, Identifiable {
     func withNewIdentity() -> EditableColumnDefinition {
         var copy = self
         copy.id = UUID()
+        return copy
+    }
+
+    /// The expression is SQL of the engine it was copied from. In another kind of database the column keeps it only where
+    /// `showsExpression` lets it be corrected, and an ephemeral column never does, since no other engine has one.
+    func pasted(
+        from source: DatabaseType?, into target: DatabaseType, showsExpression: Bool
+    ) -> EditableColumnDefinition {
+        var copy = withNewIdentity()
+        guard let source, source != target else { return copy }
+        copy.isInvisible = false
+        if !showsExpression || !isReadable {
+            copy.generationKind = nil
+            copy.generationExpression = nil
+            copy.extra = nil
+        }
         return copy
     }
 }

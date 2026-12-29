@@ -17,6 +17,10 @@ nonisolated protocol MobileExportCatalog: Sendable {
     // `ExportRowStreaming`.
     func streamExportRows(for object: PluginExportTable) -> AsyncThrowingStream<PluginExportStreamElement, Error>?
 
+    // `PluginDatabaseDriver.fetchAllTableInheritance` and `rowSource(of:excludingDescendants:)`, the macOS answers.
+    func fetchAllTableInheritance(databaseName: String) async throws -> [String: PluginTableInheritance]
+    func rowSource(of qualifiedName: String, excludingDescendants descendants: [String]?) -> PluginRowSource?
+
     func quoteIdentifier(_ identifier: String) -> String
     func escapeStringLiteral(_ value: String) -> String
     func fetchTableDDL(table: String, databaseName: String) async throws -> String
@@ -29,8 +33,10 @@ nonisolated protocol MobileExportCatalog: Sendable {
     func fetchAllForeignKeys(databaseName: String) async throws -> [String: [PluginForeignKeyInfo]]
     var tableDDLIncludesForeignKeys: Bool { get }
     func fetchIndexDDL(table: String, databaseName: String) async throws -> [String]
+    func fetchForeignKeyDDL(table: String, databaseName: String) async throws -> [String]?
     func fetchCommentDDL(table: String, databaseName: String) async throws -> [String]
     func fetchObjectDDL(_ object: PluginExportTable) async throws -> String
+    func fetchSequence(_ object: PluginExportTable) async throws -> PluginSequenceInfo?
     func scriptText(for ddl: String) -> String
     var lexicalFeatures: SQLLexicalFeatures { get }
     func fetchGrantStatements(principal: String, host: String?) async throws -> [String]
@@ -47,6 +53,8 @@ nonisolated extension MobileExportCatalog {
     func rowsQuery(for object: PluginExportTable) -> String? { nil }
     func streamExportRows(for object: PluginExportTable)
         -> AsyncThrowingStream<PluginExportStreamElement, Error>? { nil }
+    func fetchAllTableInheritance(databaseName: String) async throws -> [String: PluginTableInheritance] { [:] }
+    func rowSource(of qualifiedName: String, excludingDescendants descendants: [String]?) -> PluginRowSource? { nil }
     func fetchApproximateRowCount(table: String, databaseName: String) async throws -> Int? { nil }
     func fetchDependentSequences(table: String, databaseName: String) async throws -> [PluginSequenceInfo] { [] }
     func fetchDependentTypes(table: String, databaseName: String) async throws -> [PluginEnumTypeInfo] { [] }
@@ -56,10 +64,12 @@ nonisolated extension MobileExportCatalog {
     func fetchAllForeignKeys(databaseName: String) async throws -> [String: [PluginForeignKeyInfo]] { [:] }
     var tableDDLIncludesForeignKeys: Bool { false }
     func fetchIndexDDL(table: String, databaseName: String) async throws -> [String] { [] }
+    func fetchForeignKeyDDL(table: String, databaseName: String) async throws -> [String]? { nil }
     func fetchCommentDDL(table: String, databaseName: String) async throws -> [String] { [] }
     func fetchObjectDDL(_ object: PluginExportTable) async throws -> String {
         try await fetchTableDDL(table: object.name, databaseName: object.databaseName)
     }
+    func fetchSequence(_ object: PluginExportTable) async throws -> PluginSequenceInfo? { nil }
     func scriptText(for ddl: String) -> String {
         ddl.hasSuffix(";") ? ddl : ddl + ";"
     }

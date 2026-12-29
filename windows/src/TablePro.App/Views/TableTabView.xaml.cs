@@ -14,11 +14,16 @@ using Windows.System;
 namespace TablePro.App.Views;
 
 // Data and Structure over one table; the page, its count and filter, every reload and every save are TableTab's.
-public sealed partial class TableTabView : UserControl, ITabContent, ITableTabView, IShareSource, IExportSource
+public sealed partial class TableTabView
+    : UserControl, IPaneContent, ITableTabView, IShareSource, IExportSource, IFileAccessSource
 {
     private readonly TableTab _model;
+    private readonly GridRowsClipboard _rows;
+    private readonly SessionShare<DatabaseSession> _share;
+    private readonly ConnectionContext _connectionContext;
     private bool _messagesIsTarget;
     private bool _showsStructure;
+    private bool _structureOnLoad;
     private FilterBar? _filters;
     private StructureView? _structure;
     private DetailsPane? _details;
@@ -29,15 +34,21 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
     internal TableTabView(
         Workbench workbench,
         SessionShare<DatabaseSession> share,
+        ConnectionContext connectionContext,
         string? schema,
         string table,
         ObjectKind kind,
         SessionTab? restore = null,
         ITableFilters? filters = null,
-        ITableColumns? columns = null)
+        ITableColumns? columns = null,
+        ITableHighlights? highlights = null)
     {
+        _share = share;
+        _connectionContext = connectionContext;
         InitializeComponent();
+        DisplaySettings.FollowKeys(this, ShowKeys);
         Results.ShowsEdits = true;
+        Results.FileAccessRequested += (_, _) => FileAccessRequested?.Invoke(this, EventArgs.Empty);
         var grid = Results.GridView;
         _model = new TableTab(
             new CoreTabSession(share),
@@ -54,6 +65,9 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         _columns = columns;
         _layout = columns?.Recall(_model.Table) ?? ColumnLayout.Default;
         Results.Arrangement = shown => _layout.Resolve([.. shown.Select(column => column.Name)]);
+        // Kept per table on this device, as macOS and Linux keep a table's highlight rules.
+        Results.HighlightRules = highlights?.Recall(_model.Table) ?? [];
+        Results.HighlightRulesChanged += (_, _) => highlights?.Remember(_model.Table, Results.HighlightRules);
         grid.CanReorderColumns = true;
         grid.ColumnMoveRequested += (_, move) => MoveColumn(move.From, move.To);
         grid.SizeChanged += (_, _) => FitFrozen();
@@ -88,6 +102,9 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         grid.CellEditStarting += OnCellEditStarting;
         grid.CellEditCommitting += OnCellEditCommitting;
         grid.DeleteRequested += (_, _) => DeleteRows();
+        grid.UndoRequested += (_, _) => _model.UndoEdit();
+        grid.RedoRequested += (_, _) => _model.RedoEdit();
+        _rows = new GridRowsClipboard(Results, _model, text => StatusText.Text = text, CommitOpenEdits, RefusalText);
         grid.PendingEditChanged += (_, _) => DraftChanged?.Invoke(this, EventArgs.Empty);
         grid.ContextRequested += OnGridContextRequested;
         // TabView loads only the content it shows, so a restored tab reads nothing until it first shows.
@@ -98,10 +115,22 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
 
     public event EventHandler? StateChanged;
 
+    public SessionShare<DatabaseSession>? Share => _share;
+
+    public string ConnectionName => _connectionContext.Name;
+
+    public string EngineId => _connectionContext.EngineId;
+
+    public string? ConnectionColor => _connectionContext.Color;
+
+    public string? ConnectionDatabase => _connectionContext.Database;
+
     // Share... on the grid's menu shares the page shown; the workspace opens the sheet.
     public event EventHandler<ShareKind>? ShareRequested;
 
     public event EventHandler? ExportRequested;
+
+    public event EventHandler? FileAccessRequested;
 
     // A foreign key's rows to open, in a tab of the workspace that holds this one.
     public event EventHandler<FollowedReference.Rows>? ReferenceRequested;
@@ -129,6 +158,19 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
 
     public bool GridIsTarget => _showsStructure || Results.ShowsGrid;
 
+    // The rows Find and the highlight rules reach, none while Structure shows.
+    internal ResultsPane? FindableResults => _showsStructure ? null : Results;
+
+    GridRowsClipboard? ITabContent.GridRows => _showsStructure ? null : _rows;
+
+    public bool CanUndoEdit => _model.CanUndoEdit;
+
+    public bool CanRedoEdit => _model.CanRedoEdit;
+
+    public void UndoEdit() => _model.UndoEdit();
+
+    public void RedoEdit() => _model.RedoEdit();
+
     // The rows wrap, not the structure's grid, so Structure offers no wrap.
     public bool? WrapsText => _showsStructure ? null : _model.WrapsText;
 
@@ -144,7 +186,7 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         {
             if (_showsStructure)
             {
-                return _structure?.TextTarget;
+                return _structure?.TextTarget ?? _structure?.Designer?.TextTarget;
             }
 
             if (_detailsTarget is { IsLoaded: true } detailsField && DetailsHost.Visibility == Visibility.Visible)
@@ -165,11 +207,14 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
 
     internal ResultsPane ResultsView => Results;
 
-    public bool CanSave => _model.CanSave;
+    // While Structure shows a designer, Save, Discard and Preview act on its draft, as macOS routes them.
+    private TableDesign? ShownDesign => _showsStructure ? _structure?.Designer?.Design : null;
 
-    public bool CanDiscard => _model.CanDiscard;
+    public bool CanSave => ShownDesign is { } design ? design.CanSave : _model.CanSave;
 
-    public bool CanPreview => _model.CanPreview;
+    public bool CanDiscard => ShownDesign is { } design ? design.CanDiscard : _model.CanDiscard;
+
+    public bool CanPreview => ShownDesign is { } design ? design.CanPreview : _model.CanPreview;
 
     public bool CanAddRow => _model.CanEdit;
 
@@ -180,7 +225,7 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
     internal FrameworkElement? DialogOwner { get; set; }
 
     // A field of the Details pane typed in and not kept yet is an open edit as the grid's editor is.
-    bool ITableTabView.HasOpenEdit => Results.GridView.IsEditing || _details?.HasDraft == true;
+    bool IRowEditView.HasOpenEdit => Results.GridView.IsEditing || _details?.HasDraft == true;
 
     CellDraft? ITableTabView.OpenDraft =>
         Results.GridView.PendingEdit is { } open
@@ -208,8 +253,22 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         Results.GridView.Focus(FocusState.Programmatic);
     }
 
-    // The workspace's Show structure opens a table here.
-    public void ShowStructure() => ShowView(structure: true);
+    IReadOnlyList<WindowPane> ITabContent.MorePanes =>
+        !_showsStructure && DetailsHost.Visibility == Visibility.Visible ? [new WindowPane(DetailsHost)] : [];
+
+    // The workspace's Show structure opens a table here. A tab not shown yet takes it as it loads, since its view bar
+    // starts on Data when it does.
+    public void ShowStructure()
+    {
+        if (IsLoaded)
+        {
+            ShowView(structure: true);
+        }
+        else
+        {
+            _structureOnLoad = true;
+        }
+    }
 
     public void ShowData() => ShowView(structure: false);
 
@@ -235,11 +294,17 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
 
     public Task CloseAsync() => _model.CloseAsync();
 
-    public Task SaveAsync() => _model.SaveAsync();
+    public Task SaveAsync() => ShownDesign is not null && _structure?.Designer is { } designer
+        ? designer.SaveAsync()
+        : _model.SaveAsync();
 
-    public Task DiscardAsync() => _model.DiscardAsync();
+    public Task DiscardAsync() => ShownDesign is not null && _structure?.Designer is { } designer
+        ? designer.DiscardAsync()
+        : _model.DiscardAsync();
 
-    public Task PreviewAsync() => _model.PreviewAsync();
+    public Task PreviewAsync() => ShownDesign is not null && _structure?.Designer is { } designer
+        ? designer.PreviewAsync()
+        : _model.PreviewAsync();
 
     // The open edit is kept first, and the new row's editor opens on the first column the server does not fill.
     public void AddRow()
@@ -322,9 +387,9 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         return await WindowDialogs.ShowAsync(dialog, this).ConfigureAwait(true) == ContentDialogResult.Primary;
     }
 
-    void ITableTabView.ShowEdits() => UpdateEditing();
+    void IRowEditView.ShowEdits() => UpdateEditing();
 
-    void ITableTabView.ShowSaving(bool saving)
+    void IRowEditView.ShowSaving(bool saving)
     {
         RefreshButton.IsEnabled = !saving && !_model.IsRunning;
         _filters?.SetBusy(saving || _model.IsRunning);
@@ -340,11 +405,11 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         UpdatePager();
     }
 
-    void ITableTabView.ShowEditRefusal(EditRefusal refusal) => ShowRefusal(refusal);
+    void IRowEditView.ShowEditRefusal(EditRefusal refusal) => ShowRefusal(refusal);
 
-    void ITableTabView.ShowSaveCancelled() => StatusText.Text = Strings.Get("SaveCancelled");
+    void IRowEditView.ShowSaveCancelled() => StatusText.Text = Strings.Get("SaveCancelled");
 
-    bool ITableTabView.CommitOpenEdit() => CommitOpenEdits();
+    bool IRowEditView.CommitOpenEdit() => CommitOpenEdits();
 
     // The grid's editor and the Details pane's fields keep what was typed, as one open edit.
     private bool CommitOpenEdits() => Results.GridView.CommitEdit() && _details?.CommitDraft() != false;
@@ -355,7 +420,7 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         _details?.CancelDraft();
     }
 
-    void ITableTabView.FocusRow(int row)
+    void IRowEditView.FocusRow(int row)
     {
         var grid = Results.GridView;
         var column = Math.Max(0, grid.FocusedColumn);
@@ -363,34 +428,63 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         grid.ScrollIntoView(row, column);
     }
 
-    Task<bool> ITableTabView.ConfirmDiscardForReloadAsync(ReloadReason reason) =>
-        RowEditDialogs.ConfirmReloadAsync(Owner, Strings.Get(reason switch
-        {
-            ReloadReason.Refresh => "ReloadDiscardRefresh",
-            ReloadReason.Sort => "ReloadDiscardSort",
-            ReloadReason.Filter => "ReloadDiscardFilter",
-            _ => "ReloadDiscardPage",
-        }));
+    Task<SaveBeforeClose> ITableTabView.AskSaveBeforeReloadAsync(ReloadReason reason, string table, bool offerSave) =>
+        RowEditDialogs.AskSaveBeforeReloadAsync(
+            Owner,
+            table,
+            Strings.Get(reason switch
+            {
+                ReloadReason.Refresh => "SaveBeforeRefresh",
+                ReloadReason.Sort => "SaveBeforeSort",
+                ReloadReason.Filter => "SaveBeforeFilter",
+                _ => "SaveBeforePage",
+            }),
+            offerSave);
 
-    Task<bool> ITableTabView.ConfirmDiscardAsync() => RowEditDialogs.ConfirmDiscardAsync(Owner);
+    Task<bool> IRowEditView.ConfirmDiscardAsync() => RowEditDialogs.ConfirmDiscardAsync(Owner);
 
-    Task<SaveBeforeClose> ITableTabView.AskSaveBeforeCloseAsync(string tab, bool offerSave) =>
+    Task<SaveBeforeClose> IRowEditView.AskSaveBeforeCloseAsync(string tab, bool offerSave) =>
         RowEditDialogs.AskSaveBeforeCloseAsync(Owner, tab, offerSave);
 
-    Task<bool> ITableTabView.ConfirmDeleteAsync(string table, int rows) =>
+    Task<SaveBeforeClose> ITableTabView.AskSaveRowsBeforeStructureAsync(string tab) =>
+        DesignDialogs.AskSaveRowsFirstAsync(Owner, tab);
+
+    void ITableTabView.ShowFilterFollowed() => _filters?.ShowApplied();
+
+    Task<bool> IRowEditView.ConfirmDeleteAsync(string table, int rows) =>
         RowEditDialogs.ConfirmDeleteAsync(Owner, table, rows);
 
-    Task<bool> ITableTabView.ConfirmSaveAsync(string connection, IReadOnlyList<PlannedStatement> statements) =>
+    Task<bool> IRowEditView.ConfirmPasteAsync(long rows) => RowEditDialogs.ConfirmPasteAsync(Owner, rows);
+
+    Task<bool> IRowEditView.ConfirmSaveAsync(string connection, IReadOnlyList<PlannedStatement> statements) =>
         RowEditDialogs.ConfirmSaveAsync(Owner, connection, statements);
 
-    Task ITableTabView.ShowPreviewAsync(IReadOnlyList<PlannedStatement> statements, CoreError? failure) =>
+    Task IRowEditView.ShowPreviewAsync(IReadOnlyList<PlannedStatement> statements, CoreError? failure) =>
         RowEditDialogs.ShowPreviewAsync(Owner, statements, failure is null ? null : Strings.Error(failure));
 
-    Task ITableTabView.ShowSaveFailedAsync(CoreError failure, bool incomplete) =>
+    Task IRowEditView.ShowSaveFailedAsync(CoreError failure, bool incomplete) =>
         RowEditDialogs.ShowSaveFailedAsync(Owner, Strings.Error(failure), incomplete);
 
     // Only the structure view asks for a read, so there is one to say it in.
     void ITableTabView.ShowStructureFailed(CoreError failure) => _structure?.ShowFailure(failure);
+
+    // A filter applied this time shows in the bar, as one from a cell's menu does.
+    void ITableTabView.OfferReadAgain(Func<Task> readAgain) => Results.OfferTryAgain(async () =>
+    {
+        var before = _model.Filter;
+        await readAgain().ConfigureAwait(true);
+        if (ReferenceEquals(_model.Filter, before))
+        {
+            return;
+        }
+
+        if (_model.Filter is not null)
+        {
+            ShowFilter(true, focus: false);
+        }
+
+        _filters?.ShowApplied();
+    });
 
     void ITableTabView.ShowTableInfoFailed(CoreError failure) => Results.ShowNotice(Strings.Error(failure));
 
@@ -490,12 +584,20 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         var filters = new FilterBar(_model);
         filters.SetBusy(_model.IsRunning || _model.IsSaving);
         FilterHost.Child = filters;
+        filters.FitHeight(DataArea.ActualHeight);
         return filters;
     }
 
     private StructureView CreateStructure()
     {
-        var structure = new StructureView(_model);
+        var structure = new StructureView(_model, () => Owner);
+        // A structure save holds the rows too, so their controls follow its state as the window's commands do.
+        structure.DesignChanged += (_, _) =>
+        {
+            UpdateEditing();
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        };
+        structure.FileAccessRequested += (_, _) => FileAccessRequested?.Invoke(this, EventArgs.Empty);
         StructureHost.Child = structure;
         return structure;
     }
@@ -584,6 +686,12 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         }
 
         Loaded -= OnFirstLoaded;
+        if (_structureOnLoad)
+        {
+            _structureOnLoad = false;
+            ShowView(structure: true);
+        }
+
         // A restored filter shows in its bar, as one applied here does.
         if (_model.Filter is not null && !ShowsFilter)
         {
@@ -619,9 +727,9 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         AddRowButton.IsEnabled = CanAddRow;
         DuplicateRowButton.IsEnabled = CanChangeRows;
         DeleteRowsButton.IsEnabled = CanChangeRows;
-        SaveChangesButton.IsEnabled = CanSave;
-        DiscardChangesButton.IsEnabled = CanDiscard;
-        PreviewSqlButton.IsEnabled = CanPreview;
+        SaveChangesButton.IsEnabled = _model.CanSave;
+        DiscardChangesButton.IsEnabled = _model.CanDiscard;
+        PreviewSqlButton.IsEnabled = _model.CanPreview;
     }
 
     private void OnCellEditStarting(object? sender, GridEditStartingEventArgs e)
@@ -630,7 +738,7 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         if (_model.StartEdit(e.Row, source, out var text) is { } refusal)
         {
             e.Cancel = true;
-            ShowRefusal(refusal);
+            ShowCellRefusal(refusal);
             return;
         }
 
@@ -658,7 +766,7 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
 
         CellEditorFlyouts.Open(
             editor,
-            new CellEditRequest(grid, info, text, IsCurrent, value => ShowRefusal(_model.CommitEdit(row, column, value))));
+            new CellEditRequest(grid, info, text, IsCurrent, value => ShowCellRefusal(_model.CommitEdit(row, column, value))));
     }
 
     // A refusal keeps the editor open with the reason on it; on a focus loss the editor closes, so the status says it too.
@@ -681,6 +789,16 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         }
     }
 
+    // Said at the cell too, since the status is far from it.
+    private void ShowCellRefusal(EditRefusal? refusal)
+    {
+        ShowRefusal(refusal);
+        if (refusal is not null && RefusalText(refusal) is { } text)
+        {
+            Results.GridView.ShowRefusal(text);
+        }
+    }
+
     private string? RefusalText(EditRefusal refusal) => refusal switch
     {
         EditRefusal.TableLocked { Lock: EditLock.ReadOnlyConnection } => Strings.Get("EditLockReadOnly"),
@@ -689,6 +807,7 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         EditRefusal.TableLocked => Strings.Get("EditLockColumnsChanged"),
         EditRefusal.CellLocked => Strings.Get("EditCellReadOnly"),
         EditRefusal.SaveBlocked => Strings.Get("SaveUnknownBlocked"),
+        EditRefusal.NotCopyable => Strings.Get("EditRowsNotCopyable"),
         EditRefusal.Invalid invalid => Strings.Error(invalid.Failure),
         _ => null,
     };
@@ -754,8 +873,10 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         }
 
         menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(GridMenus.Copy(grid));
+        GridMenus.AddCopies(menu, grid, _rows);
+        menu.Items.Add(GridMenus.Paste(_rows));
         menu.Items.Add(GridMenus.ViewValue(Results));
+        menu.Items.Add(Results.HighlightMenu());
         if (cellRules.Count > 0)
         {
             menu.Items.Add(FilterMenu(cellRules));
@@ -930,7 +1051,7 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
     }
 
     private MenuFlyoutItem ValueItem(string text, int row, int column, CellValueKind kind) =>
-        MenuItem(text, _model.CanSetValue(row, column, kind), () => ShowRefusal(_model.SetValue(row, column, kind)));
+        MenuItem(text, _model.CanSetValue(row, column, kind), () => ShowCellRefusal(_model.SetValue(row, column, kind)));
 
     private static MenuFlyoutItem MenuItem(string text, bool enabled, Action invoke)
     {
@@ -1054,6 +1175,17 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
         }
     }
 
+
+    // The keys come from the shortcut preset, so the tooltips name them from it.
+    private void ShowKeys()
+    {
+        ToolTipService.SetToolTip(StopButton, DisplaySettings.Tip(StopButton.Label, "cancelQuery"));
+        ToolTipService.SetToolTip(FilterButton, DisplaySettings.Tip(FilterButton.Label, "toggleFilters"));
+        ToolTipService.SetToolTip(AddRowButton, DisplaySettings.Tip(AddRowButton.Label, "addRow"));
+        ToolTipService.SetToolTip(DuplicateRowButton, DisplaySettings.Tip(DuplicateRowButton.Label, "duplicateRow"));
+        ToolTipService.SetToolTip(SaveChangesButton, DisplaySettings.Tip(SaveChangesButton.Label, "saveChanges"));
+        ToolTipService.SetToolTip(PreviewSqlButton, DisplaySettings.Tip(PreviewSqlButton.Label, "previewSQL"));
+    }
     private void OnFilterToggled(object sender, RoutedEventArgs e)
     {
         var show = FilterButton.IsChecked == true;
@@ -1073,15 +1205,40 @@ public sealed partial class TableTabView : UserControl, ITabContent, ITableTabVi
             var details = _details ??= CreateDetails();
             DetailsHost.Visibility = Visibility.Visible;
             details.Visibility = Visibility.Visible;
+            PlaceDetails();
             details.Show();
         }
         else if (_details is { } details)
         {
             DetailsHost.Visibility = Visibility.Collapsed;
             details.Visibility = Visibility.Collapsed;
+            PlaceDetails();
         }
 
         DetailsButton.IsChecked = show;
+    }
+
+    private void OnDataAreaSizeChanged(object sender, SizeChangedEventArgs e) 
+    {
+        _filters?.FitHeight(DataArea.ActualHeight);
+        PlaceDetails();
+    }
+
+    // Moved within its grid and never out of the tree, so a field keeps the focus and the text typed in it.
+    private void PlaceDetails()
+    {
+        if (_details is not { } details)
+        {
+            return;
+        }
+
+        var beside = AdaptiveLayout.DetailsBeside(DataArea.ActualWidth);
+        var below = !beside && DetailsHost.Visibility == Visibility.Visible;
+        DetailsRow.Height = new GridLength(below ? 1 : 0, GridUnitType.Star);
+        Microsoft.UI.Xaml.Controls.Grid.SetRow(DetailsHost, beside ? 3 : 4);
+        Microsoft.UI.Xaml.Controls.Grid.SetColumn(DetailsHost, beside ? 1 : 0);
+        Microsoft.UI.Xaml.Controls.Grid.SetColumnSpan(DetailsHost, beside ? 1 : 2);
+        details.Place(beside);
     }
 
     private DetailsPane CreateDetails()

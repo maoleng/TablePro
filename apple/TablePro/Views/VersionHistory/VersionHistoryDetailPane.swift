@@ -9,7 +9,9 @@ internal struct VersionHistoryDetailPane: View {
     @ObservedObject var viewModel: VersionHistoryViewModel
     let databaseType: DatabaseType
     let exportFileName: String
-    let onOpenInEditor: (String) -> Void
+
+    @AppStorage(TextDiffLayout.preferenceKey, store: AppStorageEnvironment.shared.defaults)
+    private var diffLayout: TextDiffLayout = .split
 
     var body: some View {
         VStack(spacing: 0) {
@@ -29,27 +31,27 @@ internal struct VersionHistoryDetailPane: View {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .failed(let message):
-            UnavailableStateView {
-                Label(String(localized: "Version Unavailable"), systemImage: "exclamationmark.triangle")
-            } description: {
-                Text(message)
-            }
+            StatePane(.failed(PaneState.Failure(
+                title: String(localized: "Couldn't Read the Version"),
+                message: message,
+                primary: PaneAction(String(localized: "Try Again"), identifier: "version-history-detail-retry") {
+                    viewModel.retryDetail()
+                }
+            )))
         case .loaded(let loaded):
             switch viewModel.displayMode {
             case .changes:
                 VersionHistoryChangesView(
                     detail: loaded,
-                    layout: viewModel.diffLayout,
+                    layout: diffLayout,
                     databaseType: databaseType,
-                    exportFileName: exportFileName,
-                    onOpenInEditor: onOpenInEditor
+                    exportFileName: exportFileName
                 )
             case .content:
                 VersionHistoryContentView(
                     content: loaded.content,
                     databaseType: databaseType,
-                    exportFileName: exportFileName,
-                    onOpenInEditor: onOpenInEditor
+                    exportFileName: exportFileName
                 )
             }
         }

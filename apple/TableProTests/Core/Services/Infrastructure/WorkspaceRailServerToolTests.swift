@@ -15,13 +15,11 @@ struct WorkspaceRailServerToolTests {
 
     private static func context(
         isConnected: Bool = true,
-        isAgentMode: Bool = false,
         supportsServerDashboard: Bool = true
     ) -> MenuValidationContext {
         var context = MenuValidationContext()
         context.hasSelectedWorkspace = true
         context.isConnected = isConnected
-        context.isAgentMode = isAgentMode
         context.supportsServerDashboard = supportsServerDashboard
         return context
     }
@@ -40,9 +38,8 @@ struct WorkspaceRailServerToolTests {
         #expect(Self.offered(Self.context(supportsServerDashboard: false)) == [Self.insights])
     }
 
-    @Test("Agent mode and a connection that is not live get neither")
-    func neitherWithoutBrowseContent() {
-        #expect(Self.offered(Self.context(isAgentMode: true)).isEmpty)
+    @Test("A connection that is not live gets neither")
+    func neitherWithoutALiveConnection() {
         #expect(Self.offered(Self.context(isConnected: false)).isEmpty)
     }
 
@@ -93,6 +90,47 @@ struct WorkspaceRailServerToolTests {
         }
     }
 
+    @Test("The terminal's tool takes its title from the row's client and runs on the rail, naming the workspace it opens")
+    func terminalToolNamesTheRowsClient() throws {
+        let lead = Self.entry()
+        let entry = WorkspaceRailEntry(
+            workspace: WorkspaceID(connectionId: lead.workspace.connectionId, container: "shop"),
+            connection: lead.connection,
+            status: lead.status,
+            holdsSession: lead.holdsSession
+        )
+        let connectionWide = WorkspaceID(connectionId: entry.workspace.connectionId, container: "")
+        #expect(WorkspaceRailViewController.terminalTool(offering: nil, for: connectionWide) == nil)
+        let tool = try #require(WorkspaceRailViewController.terminalTool(
+            offering: TerminalCLIRegistry.mariadb, for: connectionWide
+        ))
+        #expect(tool.title == String(localized: "Open in mariadb"))
+        #expect(tool.command == #selector(MainSplitViewController.openTerminalClient(_:)))
+
+        let rail = WorkspaceRailViewController()
+        let menu = NSMenu()
+        rail.populate(menu, for: entry, serverTools: WorkspaceRailViewController.serverTools(offeredWith: Self.context()) + [tool])
+
+        #expect(Array(Self.layout(of: menu).prefix(4)) == [Self.dashboard, Self.insights, tool.title, "---"])
+        let item = menu.items.first { $0.title == tool.title }
+        #expect(item?.action == tool.railAction)
+        #expect(item?.target === rail)
+        #expect(item?.representedObject as? WorkspaceID == connectionWide)
+        #expect(item?.keyEquivalent.isEmpty == true)
+        let dashboard = menu.items.first { $0.title == Self.dashboard }
+        #expect(dashboard?.representedObject as? WorkspaceID == entry.workspace)
+    }
+
+    @Test("A row's client opens the database the row names, not the one its connection browses", arguments: [
+        ("reports", ContainerSwitchTarget?.some(.database), "reports"),
+        ("", .some(.database), "shop"),
+        ("analytics", .some(.schema), "shop"),
+        ("", nil, "shop"),
+    ])
+    func terminalDatabaseIsTheRows(_ container: String, _ target: ContainerSwitchTarget?, _ expected: String) {
+        #expect(MainContentCoordinator.terminalDatabase(container: container, target: target, browsing: "shop") == expected)
+    }
+
     @Test("No tools leaves no empty group behind")
     func noToolsNoSeparator() {
         let entry = Self.entry()
@@ -104,7 +142,6 @@ struct WorkspaceRailServerToolTests {
         #expect(Self.layout(of: menu) == [String(localized: "Disconnect"), "---", close])
     }
 
-    /// The rail had no way to dial: its menu offered Disconnect on a live row and nothing else.
     @Test("A row offers the command its state calls for, and Disconnect only while a driver is held", arguments: [
         (ConnectionDisplayStatus.notConnected, true, ["Connect", "---"]),
         (.failed(cause: "refused"), false, ["Connect", "---"]),

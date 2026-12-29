@@ -18,9 +18,9 @@ struct CoordinatorQueryRoutingTests {
         return (coordinator, tabManager)
     }
 
-    @Test("A query from this connection replaces the front tab and claims its focus")
+    @Test("Open in New Tab leaves a front tab that has text alone and opens a second one")
     @MainActor
-    func loadsIntoTheFrontTab() {
+    func keepsTheFrontTabsText() {
         let (coordinator, tabManager) = makeCoordinator()
         defer { coordinator.teardown() }
 
@@ -30,12 +30,73 @@ struct CoordinatorQueryRoutingTests {
             "SELECT * FROM Genre",
             on: coordinator.connectionId,
             databaseName: "testdb",
-            intent: .loadIntoFrontTab
+            intent: .openInNewTab
+        )
+
+        #expect(tabManager.tabs.map { $0.content.query } == ["SELECT 1", "SELECT * FROM Genre"])
+        #expect(tabManager.pendingFocusTabId == tabManager.tabs.last?.id)
+        #expect(!coordinator.isSelectedTabBusy)
+    }
+
+    @Test("Open in New Tab opens the first tab when none is open")
+    @MainActor
+    func opensTheFirstTab() {
+        let (coordinator, tabManager) = makeCoordinator()
+        defer { coordinator.teardown() }
+
+        coordinator.openQuery(
+            "SELECT * FROM Genre",
+            on: coordinator.connectionId,
+            databaseName: "testdb",
+            intent: .openInNewTab
+        )
+
+        #expect(tabManager.tabs.count == 1)
+        #expect(tabManager.tabs.first?.content.query == "SELECT * FROM Genre")
+        #expect(tabManager.pendingFocusTabId == tabManager.tabs.first?.id)
+    }
+
+    @Test("Open in New Tab fills an empty query tab in front and claims its focus")
+    @MainActor
+    func fillsAnEmptyFrontTab() {
+        let (coordinator, tabManager) = makeCoordinator()
+        defer { coordinator.teardown() }
+
+        tabManager.addTab(initialQuery: " \n", databaseName: "testdb")
+
+        coordinator.openQuery(
+            "SELECT * FROM Genre",
+            on: coordinator.connectionId,
+            databaseName: "testdb",
+            intent: .openInNewTab
         )
 
         #expect(tabManager.tabs.count == 1)
         #expect(tabManager.tabs[0].content.query == "SELECT * FROM Genre")
         #expect(tabManager.pendingFocusTabId == tabManager.tabs[0].id)
+    }
+
+    @Test("Open in New Tab never writes into an empty linked file")
+    @MainActor
+    func leavesAnEmptyLinkedFileAlone() {
+        let (coordinator, tabManager) = makeCoordinator()
+        defer { coordinator.teardown() }
+
+        tabManager.addTab(
+            initialQuery: "",
+            databaseName: "testdb",
+            sourceFileURL: URL(fileURLWithPath: "/tmp/\(UUID().uuidString).sql")
+        )
+
+        coordinator.openQuery(
+            "SELECT * FROM Genre",
+            on: coordinator.connectionId,
+            databaseName: "testdb",
+            intent: .openInNewTab
+        )
+
+        #expect(tabManager.tabs.map { $0.content.query } == ["", "SELECT * FROM Genre"])
+        #expect(tabManager.tabs.last?.content.sourceFileURL == nil)
     }
 
     @Test("Forcing a new tab leaves the front tab alone and carries the entry's database")
@@ -60,8 +121,7 @@ struct CoordinatorQueryRoutingTests {
         #expect(tabManager.pendingFocusTabId == tabManager.tabs[1].id)
     }
 
-    /// Holds the first request it is asked about and refuses it, so the run stops at the gate with no
-    /// driver behind it.
+    // Refuses the first request, so the run stops at the gate with no driver behind it.
     private actor RunRecordingGate: ExecutionGate {
         private var requests: [OperationRequest] = []
         private var waiters: [CheckedContinuation<OperationRequest, Never>] = []
@@ -103,8 +163,39 @@ struct CoordinatorQueryRoutingTests {
         #expect(request.connectionId == coordinator.connectionId)
     }
 
-    /// The drawer lists other connections' queries once the scope widens, and running one of those
-    /// against whatever is in front of the user is worse than the dead click this replaced.
+    // Running another connection's query against the tab in front is worse than a dead click.
+    @Test("A saved query's Run in New Tab runs it in a second tab and leaves the front tab alone", .timeLimit(.minutes(1)))
+    @MainActor
+    func savedQueryRunInNewTabRuns() async {
+        let (coordinator, tabManager) = makeCoordinator()
+        defer { coordinator.teardown() }
+        let gate = RunRecordingGate()
+        coordinator.executionGate = gate
+        tabManager.addTab(initialQuery: "SELECT 1", databaseName: "testdb")
+
+        coordinator.runFavoriteInNewTab(SQLFavorite(name: "Genres", query: "SELECT * FROM Genre"))
+
+        #expect(tabManager.tabs.count == 2)
+        #expect(tabManager.tabs[0].content.query == "SELECT 1")
+        #expect(tabManager.selectedTab?.content.query == "SELECT * FROM Genre")
+        let request = await gate.firstRequest()
+        #expect(request.sql == "SELECT * FROM Genre")
+    }
+
+    @Test("Opening a saved query fills an empty query tab and runs nothing")
+    @MainActor
+    func openingASavedQueryNeverRuns() {
+        let (coordinator, tabManager) = makeCoordinator()
+        defer { coordinator.teardown() }
+        tabManager.addTab(initialQuery: "", databaseName: "testdb")
+
+        coordinator.openFavoriteInNewTab(SQLFavorite(name: "Genres", query: "SELECT * FROM Genre"))
+
+        #expect(tabManager.tabs.count == 1)
+        #expect(tabManager.tabs[0].content.query == "SELECT * FROM Genre")
+        #expect(!coordinator.isSelectedTabBusy)
+    }
+
     @Test("A query from another connection goes to that connection, never into this tab list")
     @MainActor
     func routesAForeignQueryToItsOwnConnection() {
@@ -120,7 +211,7 @@ struct CoordinatorQueryRoutingTests {
             "SELECT * FROM Genre",
             on: otherConnectionId,
             databaseName: "warehouse",
-            intent: .loadIntoFrontTab
+            intent: .openInNewTab
         )
 
         #expect(tabManager.tabs.count == 1)
@@ -131,11 +222,8 @@ struct CoordinatorQueryRoutingTests {
         #expect(opened?.tabType == .query)
     }
 
-    /// Deleting a connection deletes its history with it, so an id that resolves to nothing means
-    /// the two stores disagree. Opening a window onto a connection that is gone is not a recovery.
-    /// A connection opened without a default database records its queries against "", which is not
-    /// the name of a database any tab can be browsing.
-    @Test("An entry recorded with no database still fills the tab in front")
+    // A connection opened without a default database records its queries against "", which no tab browses.
+    @Test("An entry recorded with no database still fills an empty tab in front")
     @MainActor
     func treatsAnEmptyDatabaseAsUnset() {
         let (coordinator, tabManager) = makeCoordinator()
@@ -143,13 +231,13 @@ struct CoordinatorQueryRoutingTests {
         var opened: EditorTabPayload?
         coordinator.openTabInNewWindow = { opened = $0 }
 
-        tabManager.addTab(initialQuery: "SELECT 1", databaseName: "app")
+        tabManager.addTab(initialQuery: "", databaseName: "app")
 
         coordinator.openQuery(
             "SELECT * FROM Genre",
             on: coordinator.connectionId,
             databaseName: "",
-            intent: .loadIntoFrontTab
+            intent: .openInNewTab
         )
 
         #expect(tabManager.tabs.count == 1)
@@ -157,8 +245,7 @@ struct CoordinatorQueryRoutingTests {
         #expect(opened == nil)
     }
 
-    /// The execution gate drops a dispatch while a confirmation is already up, so a tab opened
-    /// before that check would sit there carrying a query that never ran.
+    // The gate drops a dispatch while a confirmation is up, so a tab opened first would hold a query that never ran.
     @Test("Run in New Tab opens no tab while a confirmation is already up")
     @MainActor
     func opensNoTabWhileAPromptIsUp() {
@@ -185,13 +272,13 @@ struct CoordinatorQueryRoutingTests {
         coordinator.openTabInNewWindow = { opened = $0 }
         coordinator.connectionExists = { _ in false }
         var reportedErrors = 0
-        coordinator.presentError = { _, _, _ in reportedErrors += 1 }
+        coordinator.presentError = { _, _ in reportedErrors += 1 }
 
         coordinator.openQuery(
             "SELECT * FROM Genre",
             on: UUID(),
             databaseName: "warehouse",
-            intent: .loadIntoFrontTab
+            intent: .openInNewTab
         )
 
         #expect(opened == nil)
@@ -217,25 +304,21 @@ struct CoordinatorQueryRoutingTests {
         #expect(opened == nil)
     }
 
-    @Test("A query for a database no tab is browsing opens its own tab instead of overwriting one")
+    @Test("A query for a database no tab is browsing opens its own tab instead of filling one from another database")
     @MainActor
-    func doesNotOverwriteATabFromAnotherDatabase() {
+    func doesNotFillATabFromAnotherDatabase() {
         let (coordinator, tabManager) = makeCoordinator()
         defer { coordinator.teardown() }
-        var opened: EditorTabPayload?
-        coordinator.openTabInNewWindow = { opened = $0 }
-
-        tabManager.addTab(initialQuery: "SELECT private_data", databaseName: "primary")
+        tabManager.addTab(initialQuery: "", databaseName: "primary")
 
         coordinator.openQuery(
             "SELECT public_data",
             on: coordinator.connectionId,
             databaseName: "analytics",
-            intent: .loadIntoFrontTab
+            intent: .openInNewTab
         )
 
-        #expect(tabManager.tabs[0].content.query == "SELECT private_data")
-        #expect(opened?.databaseName == "analytics")
-        #expect(opened?.initialQuery == "SELECT public_data")
+        #expect(tabManager.tabs.map { $0.content.query } == ["", "SELECT public_data"])
+        #expect(tabManager.tabs.last?.tableContext.databaseName == "analytics")
     }
 }

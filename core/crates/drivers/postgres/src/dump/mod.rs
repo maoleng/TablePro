@@ -11,13 +11,20 @@ mod statements;
 use std::collections::{HashMap, HashSet};
 
 use tablepro_core::DriverError;
+use tablepro_core::column::{ColumnInfo, ResultColumn};
+use tablepro_core::dialect::{LiteralError, SqlDialect};
 use tablepro_core::dump::{
     DumpCatalog, DumpDialect, DumpObject, DumpObjectKind, DumpScope, DumpSection, DumpSkip, DumpSkipReason,
-    DumpStatement, DumpTable,
+    DumpStatement, DumpTable, DumpValue,
 };
 use tablepro_core::meta::TableRef;
+use tablepro_core::value::Value;
+use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Row};
 
+use crate::catalog_release::CatalogRelease;
+use crate::codec::high_char;
+use crate::dialect::ONE_BYTE_CHAR;
 use crate::errors::map_error;
 use crate::metadata::text_rows;
 use catalog_rows::{
@@ -25,8 +32,8 @@ use catalog_rows::{
     UserType, View,
 };
 use catalog_sql::{
-    COLLATIONS_SQL, COLUMNS_SQL, CONSTRAINTS_SQL, DOMAIN_CHECKS_SQL, EXTENSIONS_SQL, FUNCTIONS_SQL,
-    FUNCTIONS_SQL_BEFORE_14, INDEXES_SQL, SCHEMAS_SQL, SEQUENCES_SQL, TABLES_SQL, TRIGGERS_SQL, TYPES_SQL, VIEWS_SQL,
+    COLLATIONS_SQL, COLUMNS_SQL, CONSTRAINTS_SQL, DOMAIN_CHECKS_SQL, EXTENSIONS_SQL, FUNCTIONS_SQL, INDEXES_SQL,
+    SCHEMAS_SQL, SEQUENCES_SQL, TABLES_SQL, TRIGGERS_SQL, TYPES_SQL, VIEWS_SQL,
 };
 use statements::qualified;
 
@@ -60,6 +67,41 @@ impl DumpDialect for PgDump {
     fn transactional_ddl(&self) -> bool {
         true
     }
+
+    /// A `"char"` above ASCII goes as its number, since PostgreSQL 14 and
+    /// older read its text as a backslash. The read names a domain's
+    /// column by its base type.
+    fn value(
+        &self,
+        dialect: &dyn SqlDialect,
+        value: &Value,
+        column: &ResultColumn,
+        _declared: Option<&ColumnInfo>,
+        _variable: &str,
+    ) -> Result<DumpValue, LiteralError> {
+        let number = match value {
+            Value::Text(text) if column.column_type.name == Type::CHAR.name() => high_char(text),
+            _ => None,
+        };
+        let sql = match number {
+            Some(number) => format!("({number})::{ONE_BYTE_CHAR}"),
+            None => dialect.literal(value, &column.column_type)?,
+        };
+        Ok(DumpValue { sql, variable: None })
+    }
+}
+
+/// CockroachDB runs a SQL file and is not dumped: the catalog reads need
+/// XML functions it does not have, and its keys, indexes and hidden
+/// columns are its own. A schema change commits, so a file never runs as
+/// one transaction.
+#[derive(Debug)]
+pub(crate) struct CockroachImport;
+
+impl DumpDialect for CockroachImport {
+    fn writes(&self) -> bool {
+        false
+    }
 }
 
 /// The catalog prints every name but pg_catalog's with its schema only
@@ -70,7 +112,7 @@ const EMPTY_SEARCH_PATH: &str = "SELECT pg_catalog.set_config('search_path', '',
 pub(crate) async fn read_dump_catalog(
     client: &Client,
     scope: &DumpScope,
-    sql_bodies: bool,
+    release: CatalogRelease,
 ) -> Result<DumpCatalog, DriverError> {
     client
         .batch_execute(EMPTY_SEARCH_PATH)
@@ -80,10 +122,36 @@ pub(crate) async fn read_dump_catalog(
         DumpScope::Database => ["all", ""],
         DumpScope::Schema(schema) => ["schema", schema.as_str()],
     };
-    let functions_sql = match sql_bodies {
-        true => FUNCTIONS_SQL,
-        false => FUNCTIONS_SQL_BEFORE_14,
-    };
+    let [
+        schemas_sql,
+        extensions_sql,
+        collations_sql,
+        types_sql,
+        domain_checks_sql,
+        functions_sql,
+        sequences_sql,
+        tables_sql,
+        columns_sql,
+        constraints_sql,
+        indexes_sql,
+        views_sql,
+        triggers_sql,
+    ] = [
+        SCHEMAS_SQL,
+        EXTENSIONS_SQL,
+        COLLATIONS_SQL,
+        TYPES_SQL,
+        DOMAIN_CHECKS_SQL,
+        FUNCTIONS_SQL,
+        SEQUENCES_SQL,
+        TABLES_SQL,
+        COLUMNS_SQL,
+        CONSTRAINTS_SQL,
+        INDEXES_SQL,
+        VIEWS_SQL,
+        TRIGGERS_SQL,
+    ]
+    .map(|sql| release.render(sql));
     let (
         schemas,
         extensions,
@@ -99,19 +167,19 @@ pub(crate) async fn read_dump_catalog(
         views,
         triggers,
     ) = futures_util::try_join!(
-        text_rows(client, SCHEMAS_SQL, &params),
-        text_rows(client, EXTENSIONS_SQL, &params),
-        text_rows(client, COLLATIONS_SQL, &params),
-        text_rows(client, TYPES_SQL, &params),
-        text_rows(client, DOMAIN_CHECKS_SQL, &params),
-        text_rows(client, functions_sql, &params),
-        text_rows(client, SEQUENCES_SQL, &params),
-        text_rows(client, TABLES_SQL, &params),
-        text_rows(client, COLUMNS_SQL, &params),
-        text_rows(client, CONSTRAINTS_SQL, &params),
-        text_rows(client, INDEXES_SQL, &params),
-        text_rows(client, VIEWS_SQL, &params),
-        text_rows(client, TRIGGERS_SQL, &params),
+        text_rows(client, &schemas_sql, &params),
+        text_rows(client, &extensions_sql, &params),
+        text_rows(client, &collations_sql, &params),
+        text_rows(client, &types_sql, &params),
+        text_rows(client, &domain_checks_sql, &params),
+        text_rows(client, &functions_sql, &params),
+        text_rows(client, &sequences_sql, &params),
+        text_rows(client, &tables_sql, &params),
+        text_rows(client, &columns_sql, &params),
+        text_rows(client, &constraints_sql, &params),
+        text_rows(client, &indexes_sql, &params),
+        text_rows(client, &views_sql, &params),
+        text_rows(client, &triggers_sql, &params),
     )?;
     let facts = CatalogFacts {
         schemas: decoded(&schemas, catalog_rows::schema_name)?,
@@ -722,11 +790,28 @@ fn column_comments(columns: &[&Column]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use tablepro_core::dialect::SqlDialect;
+    use tablepro_core::column::ColumnType;
+    use tablepro_core::dump::SqlTransfer;
+    use tablepro_core::{SafeModeLevel, ServerInfo};
 
     use super::catalog_rows::{Domain, Partition, SequenceOwner};
     use super::*;
     use crate::dialect::PgDialect;
+
+    #[test]
+    fn a_one_byte_char_above_ascii_is_written_as_its_number() {
+        let dialect = PgDialect::new(&ServerInfo::new("PostgreSQL", "14.0", 14, 0, 0));
+        let written = |type_name: &str, text: &str| {
+            let read = ResultColumn::new("c", ColumnType::untyped_text(type_name));
+            PgDump
+                .value(&dialect, &Value::Text(text.to_owned()), &read, None, "v1")
+                .map(|value| value.sql)
+        };
+
+        assert_eq!(written("char", "\\351"), Ok("(-23)::pg_catalog.\"char\"".to_owned()));
+        assert_eq!(written("char", "r"), Ok("'r'".to_owned()));
+        assert_eq!(written("text", "\\351"), Ok("E'\\\\351'".to_owned()));
+    }
 
     fn table(name: &str, kind: &str) -> Table {
         Table {
@@ -827,6 +912,15 @@ mod tests {
             .filter(|object| object.name == name)
             .flat_map(|object| object.statements.iter().map(|statement| statement.sql.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn cockroach_runs_a_file_statement_by_statement_and_is_not_dumped() {
+        let dialect = PgDialect::new(&crate::server_product::cockroach_info("CockroachDB CCL v26.4.3 (x)"));
+        let transfer = SqlTransfer::of(dialect.dump(), SafeModeLevel::Silent);
+
+        assert!(transfer.imports());
+        assert!(!transfer.dumps && !transfer.one_transaction, "{transfer:?}");
     }
 
     #[test]
@@ -1183,7 +1277,6 @@ mod tests {
             TYPES_SQL,
             DOMAIN_CHECKS_SQL,
             FUNCTIONS_SQL,
-            FUNCTIONS_SQL_BEFORE_14,
             SEQUENCES_SQL,
             TABLES_SQL,
             COLUMNS_SQL,

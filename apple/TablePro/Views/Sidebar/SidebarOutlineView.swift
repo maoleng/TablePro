@@ -5,31 +5,90 @@
 
 import AppKit
 
-/// The focus contract both sidebar lists need, stated once.
-///
-/// AppKit expects a view that can hold the keyboard to say so when it is clicked, which is why the
-/// data grid's table view opens `mouseDown` with exactly this line (`KeyHandlingTableView`). The
-/// sidebar lists were leaving it to `NSTableView`'s own promotion, and in the running app that
-/// intermittently did not happen: the click moved the selection while the filter field kept the
-/// keyboard, so the row drew unemphasized and the arrow keys went to the field rather than the list.
-///
-/// Painting the row emphasized instead would be a lie, because the keyboard really was elsewhere.
-/// `FieldDrivenList` may force emphasis on because its table refuses focus by design and its search
-/// field forwards the keys; these lists are meant to hold focus, so they take it.
+// The focus contract every sidebar list shares: take the keyboard on click, and fill a window nobody holds yet.
 internal class SidebarOutlineView: NSOutlineView {
+    // AppKit asks for each group row's show/hide control through `makeView`, so the list knows them without a subview walk.
+    private let showHideControls = NSHashTable<NSView>.weakObjects()
+
+    override internal func makeView(withIdentifier identifier: NSUserInterfaceItemIdentifier, owner: Any?) -> NSView? {
+        let view = super.makeView(withIdentifier: identifier, owner: owner)
+        if identifier == NSOutlineView.showHideButtonIdentifier, let view {
+            showHideControls.add(view)
+        }
+        return view
+    }
+
+    // AppKit takes the control's room from a group row's cell only while the pointer is over the row, so a count at the
+    // trailing edge jumped on every hover. The room stays taken; hovering only shows or hides the control.
+    override internal func frameOfCell(atColumn column: Int, row: Int) -> NSRect {
+        let frame = super.frameOfCell(atColumn: column, row: row)
+        guard row >= 0, let rowView = rowView(atRow: row, makeIfNecessary: false),
+              let control = showHideControl(in: rowView) else { return frame }
+        return Self.cellFrame(frame, besideShowHideControl: convert(control.frame, from: rowView))
+    }
+
+    // AppKit adds the control after it framed the row's cells, so the first frame left no room for it.
+    override internal func didAdd(_ rowView: NSTableRowView, forRow row: Int) {
+        super.didAdd(rowView, forRow: row)
+        guard let control = showHideControl(in: rowView) else { return }
+        for column in 0..<rowView.numberOfColumns {
+            guard let cell = rowView.view(atColumn: column) as? NSView else { continue }
+            cell.frame = Self.cellFrame(cell.frame, besideShowHideControl: control.frame)
+        }
+    }
+
+    // Never wider than AppKit's frame, as `frameOfCell(atColumn:row:)` requires; the control sits trailing, or leading
+    // in a right-to-left layout.
+    internal static func cellFrame(_ frame: NSRect, besideShowHideControl control: NSRect) -> NSRect {
+        guard !frame.isEmpty, !control.isEmpty else { return frame }
+        var result = frame
+        if control.midX >= frame.midX {
+            result.size.width = max(0, min(frame.maxX, control.minX) - frame.minX)
+        } else {
+            result.origin.x = min(max(frame.minX, control.maxX), frame.maxX)
+            result.size.width = frame.maxX - result.origin.x
+        }
+        return result
+    }
+
+    internal func showHideControl(in rowView: NSTableRowView) -> NSView? {
+        guard rowView.isGroupRowStyle else { return nil }
+        return showHideControls.allObjects.first { $0.superview === rowView }
+    }
+
+    // NSTableView's own promotion on click intermittently left the filter field holding the keyboard.
     override internal func mouseDown(with event: NSEvent) {
         claimFirstResponder()
         super.mouseDown(with: event)
     }
 
     override internal func keyDown(with event: NSEvent) {
-        guard !interpretCommandKey(event) else { return }
+        guard !interpretCommandKey(event), !interpretPageKey(event) else { return }
         super.keyDown(with: event)
     }
 
+    // NSResponder implements neither, so neither calls super.
+    override internal func scrollPageUp(_ sender: Any?) {
+        enclosingScrollView?.pageUp(sender)
+    }
+
+    override internal func scrollPageDown(_ sender: Any?) {
+        enclosingScrollView?.pageDown(sender)
+    }
+
+    override internal func accessibilityPerformShowMenu() -> Bool {
+        showContextMenuForSelectedRow() || super.accessibilityPerformShowMenu()
+    }
+
+    // NSTableView stops observing the window's first responder for the whole of its move into a window, so focus
+    // taken in here leaves every row unemphasized (grey) until the window's key state next changes.
     override internal func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        adoptFirstResponderIfVacant()
+        guard let window else { return }
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, self.window === window else { return }
+            self.adoptFirstResponderIfVacant()
+        }
     }
 
     private func claimFirstResponder() {
@@ -37,15 +96,10 @@ internal class SidebarOutlineView: NSOutlineView {
         window.makeFirstResponder(self)
     }
 
-    /// A window whose `firstResponder` is the window itself has nobody to hand a key event to, so
-    /// every keystroke beeps and every list draws its selection unemphasized.
-    ///
-    /// AppKit fills that vacancy when a window is first placed on screen, from
-    /// `initialFirstResponder` or the key view loop. Neither can reach a list SwiftUI has not built
-    /// yet, so the vacancy outlives the only chance AppKit had to fill it. Only the vacancy is
-    /// taken: a window that already has a first responder keeps it.
+    // AppKit fills a vacant window only when it is first placed on screen, before SwiftUI has built this list.
+    // A hidden list never takes it: a collapsed sidebar would open tables the user cannot see.
     private func adoptFirstResponderIfVacant() {
-        guard let window, window.firstResponder === window else { return }
+        guard let window, window.firstResponder === window, !isHiddenOrHasHiddenAncestor else { return }
         window.makeFirstResponder(self)
     }
 }

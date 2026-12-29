@@ -1,3 +1,4 @@
+mod encrypted_file;
 mod notification;
 mod open_file;
 mod other_databases;
@@ -11,6 +12,8 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use secrecy::SecretString;
+use tablepro_account::AccountStatus;
+use tablepro_account::support::Referrer;
 use tablepro_core::credentials::{SecretError, SecretKind, SecretSave};
 use tablepro_core::{AuthMode, DriverError, DriverRegistry, FileEndpoint, LivenessPolicy, TlsConfig};
 use tablepro_session::fakes::{FakeConnector, FakeCredentialSource, FakeEstablish};
@@ -21,13 +24,18 @@ use tablepro_storage::{SavedConnection, StoragePaths};
 use tablepro_test_support::{
     Call, CallCounters, ConnectionScript, FakeConnection, FakeDriver, FakeReply, FakeSecretVault,
 };
+use tokio::sync::watch;
 
 use super::*;
 use crate::application::{AppServicesParts, TableProApplication};
 use crate::runtime::Delivery;
+use crate::services::account_service::{AccountHandle, AccountStart};
 use crate::services::session_context::CredentialSourceFactory;
 use crate::storage::AppStorage;
-use crate::test_support::{MemorySettings, assert_labelled, descendants, drain_main_context, wait_until};
+use crate::test_support::{
+    MemorySettings, assert_labelled, descendants, drain_main_context, licensed_sign_in, wait_until,
+};
+use crate::ui::connect_dialog::ConnectSubmission;
 
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
@@ -63,6 +71,8 @@ pub(crate) struct Script {
     pub unreadable_list: bool,
     /// The saved connection's engine holds keys, not tables.
     pub keys: bool,
+    /// The saved connection's engine opens encrypted files.
+    pub encrypted: bool,
     /// The size the window opens at, as the settings remember it.
     pub window_size: Option<(i32, i32)>,
     /// Stands in for the file manager.
@@ -152,6 +162,7 @@ impl TestWindow {
             tunnel,
             unreadable_list,
             keys,
+            encrypted,
             window_size,
             revealer,
         } = script;
@@ -179,6 +190,7 @@ impl TestWindow {
         let capabilities = match (keys, network) {
             (true, _) => &FakeDriver::KEY_VALUE_CAPABILITIES,
             (false, true) => &FakeDriver::NETWORK_CAPABILITIES,
+            (false, false) if encrypted => &FakeDriver::ENCRYPTED_FILE_CAPABILITIES,
             (false, false) => &FakeDriver::FILE_CAPABILITIES,
         };
         drivers.register(Arc::new(FakeDriver::connecting(capabilities, connection.clone())));
@@ -271,6 +283,25 @@ impl TestWindow {
         self.connector.connections().pop().expect("a connection")
     }
 
+    // An account the test drives in place of the started one, which has not restored yet.
+    pub(crate) fn drive_account(&self) -> DrivenAccount {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (status, receiver) = watch::channel(AccountStatus::SignedOut);
+        let (restoring, restored) = watch::channel(false);
+        let account = crate::test_support::development_account(dir.path(), status.clone());
+        self.services.follow_test_account(AccountHandle {
+            status: receiver,
+            start: watch::channel(AccountStart::Ready(account)).1,
+            restored,
+            portal: String::new(),
+        });
+        DrivenAccount {
+            status,
+            restoring,
+            _dir: dir,
+        }
+    }
+
     /// Open an editor tab through its window action and run what it
     /// holds, which opens the tab's own editor session.
     pub(crate) fn run_in_new_editor_tab(&self) {
@@ -284,6 +315,12 @@ impl TestWindow {
         editor.run();
         wait_until(WAIT, || !editor.is_running()).expect("the run to end");
     }
+}
+
+pub(crate) struct DrivenAccount {
+    pub status: watch::Sender<AccountStatus>,
+    pub restoring: watch::Sender<bool>,
+    _dir: tempfile::TempDir,
 }
 
 fn init_gtk() {
@@ -388,7 +425,7 @@ pub(crate) fn saved_connection(database: &std::path::Path) -> SavedConnection {
         database: database.display().to_string(),
         username: String::new(),
         tls: TlsConfig::verify_full(),
-        safe_mode: tablepro_core::SafeModeLevel::Off,
+        safe_mode: tablepro_core::SafeModeLevel::Silent,
         external_access: tablepro_core::ExternalAccess::ReadOnly,
         ai_policy: tablepro_core::AiPolicy::Ask,
         query_timeout_secs: None,
@@ -397,10 +434,14 @@ pub(crate) fn saved_connection(database: &std::path::Path) -> SavedConnection {
         last_opened_at: None,
         color: None,
         group_id: None,
+        project_id: None,
         order: 0,
         tags: Vec::new(),
         icon: None,
         options: Default::default(),
+        details: Default::default(),
+        device: Default::default(),
+        unknown: Default::default(),
     }
 }
 
@@ -415,7 +456,7 @@ fn network_connection() -> SavedConnection {
         database: "shop".to_owned(),
         username: "app".to_owned(),
         tls: TlsConfig::verify_full(),
-        safe_mode: tablepro_core::SafeModeLevel::Off,
+        safe_mode: tablepro_core::SafeModeLevel::Silent,
         external_access: tablepro_core::ExternalAccess::ReadOnly,
         ai_policy: tablepro_core::AiPolicy::Ask,
         query_timeout_secs: None,
@@ -424,10 +465,14 @@ fn network_connection() -> SavedConnection {
         last_opened_at: None,
         color: None,
         group_id: None,
+        project_id: None,
         order: 0,
         tags: Vec::new(),
         icon: None,
         options: Default::default(),
+        details: Default::default(),
+        device: Default::default(),
+        unknown: Default::default(),
     }
 }
 
@@ -441,6 +486,7 @@ pub(crate) fn dialog_submission(endpoint: tablepro_core::FileEndpoint) -> Connec
         request,
         pending_save: tablepro_session::PendingSave {
             connection,
+            file: None,
             secrets: Vec::new(),
             forget: Vec::new(),
             is_new: true,
@@ -462,6 +508,32 @@ fn a_connected_window_shows_the_workspace_and_claims_its_key() {
         test.window
             .lookup_action("disconnect")
             .is_some_and(|action| action.is_enabled())
+    );
+}
+
+#[gtk4::test]
+fn the_picker_asks_for_support_once_the_account_has_restored_and_until_the_person_pays() {
+    let test = TestWindow::picker("SupportLink");
+    let link = test.window.picker_page().expect("the picker page").support_link();
+    let account = test.drive_account();
+
+    // Before the restore, someone who paid reads as signed out.
+    account.status.send_replace(AccountStatus::SignedOut);
+    drain_main_context();
+    let before_restore = link.is_visible();
+    account.restoring.send_replace(true);
+    wait_until(WAIT, || link.is_visible()).expect("the link for someone who has not paid");
+    account.status.send_replace(licensed_sign_in());
+    wait_until(WAIT, || !link.is_visible()).expect("the link gone once they paid");
+    account.status.send_replace(AccountStatus::SignedOut);
+    wait_until(WAIT, || link.is_visible()).expect("the link back after a sign-out");
+
+    assert!(!before_restore, "the link showed before the account restored");
+    assert_eq!(link.label().as_deref(), Some("_Support TablePro"));
+    assert_eq!(link.action_name().as_deref(), Some("app.support"));
+    assert_eq!(
+        link.action_target_value().and_then(|target| target.get::<String>()),
+        Some(Referrer::Welcome.code())
     );
 }
 
@@ -544,14 +616,14 @@ fn the_safe_mode_action_moves_the_session_between_levels_that_write_and_saves_it
 
     pick_level(&test, "confirm-writes");
     wait_until(WAIT, || {
-        stored_level(&test) == Some(tablepro_core::SafeModeLevel::ConfirmWrites)
+        stored_level(&test) == Some(tablepro_core::SafeModeLevel::Alert)
     })
     .expect("the level saved back");
 
     let Some((_, session)) = test.window.front_session() else {
         panic!("the window left its workspace");
     };
-    assert_eq!(session.safe_mode(), tablepro_core::SafeModeLevel::ConfirmWrites);
+    assert_eq!(session.safe_mode(), tablepro_core::SafeModeLevel::Alert);
     assert_eq!(ticked_level(&test).as_deref(), Some("confirm-writes"));
     assert_eq!(test.connector.calls().len(), 1, "a level that writes reconnected");
 }
@@ -600,7 +672,7 @@ fn the_header_lock_follows_the_front_connections_level() {
 
     pick_level(&test, "confirm-writes");
     wait_until(WAIT, || {
-        button.tooltip_text().as_deref() == Some("Safe Mode: Confirm Writes")
+        button.tooltip_text().as_deref() == Some("Safe Mode: Ask First")
     })
     .expect("the lock to name the new level");
     assert_eq!(button.icon_name().as_deref(), Some("changes-prevent-symbolic"));
@@ -729,7 +801,7 @@ fn passwords_the_keyring_refused_from_the_dialog_are_said_once_until_a_save_work
         .collect();
     assert_eq!(said.len(), 1, "one save is one report");
     assert_eq!(said[0].timeout(), 0, "the report leaves on its own");
-    assert_eq!(said[0].button_label().as_deref(), Some("Details"));
+    assert_eq!(said[0].button_label().as_deref(), Some("_Details"));
     assert!(shows_text(
         &test.window.shell().expect("the shell").toast_overlay(),
         title
@@ -1371,6 +1443,7 @@ fn an_edit_kept_for_its_next_connect_is_written_under_a_hold() {
 
     test.window.persist_pending_save(tablepro_session::PendingSave {
         connection: edited,
+        file: None,
         secrets: Vec::new(),
         forget: Vec::new(),
         is_new: false,
@@ -1449,5 +1522,6 @@ fn users_table() -> tablepro_core::ddl::TableDefinition {
         inbound_foreign_keys: Vec::new(),
         source: None,
         options: None,
+        partitioning: None,
     }
 }

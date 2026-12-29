@@ -29,6 +29,18 @@ extension PostgreSQLPluginDriver {
         try await exportCatalog.fetchAllIndexDDL(schema: schema)
     }
 
+    func fetchAllTableDDL(schema: String?) async throws -> [String: String] {
+        try await exportCatalog.fetchAllTableDDL(schema: schema)
+    }
+
+    func fetchAllTableInheritance(schema: String?) async throws -> [String: PluginTableInheritance] {
+        try await exportCatalog.fetchAllTableInheritance(schema: schema)
+    }
+
+    func rowSource(of qualifiedName: String, excludingDescendants descendants: [String]?) -> PluginRowSource? {
+        PostgreSQLCatalogExport.rowSource(of: qualifiedName, excludingDescendants: descendants)
+    }
+
     func fetchAllCommentDDL(schema: String?) async throws -> [String: [String]] {
         try await exportCatalog.fetchAllCommentDDL(schema: schema)
     }
@@ -104,7 +116,7 @@ extension PostgreSQLPluginDriver {
                 totalSize: (row[safe: 1]?.asText).flatMap { Int64($0) },
                 rowCount: PostgreSQLSchemaQueries.rowEstimate(reltuples: row[safe: 4]?.asText),
                 comment: comment?.isEmpty == true ? nil : comment,
-                engine: "PostgreSQL"
+                engine: row[safe: 6]?.asText?.nilIfEmpty
             )
         }
         return metadata

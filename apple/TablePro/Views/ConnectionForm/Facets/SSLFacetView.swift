@@ -14,19 +14,19 @@ struct SSLFacetView: View {
     }
 
     var body: some View {
-        Form {
-            if let facet = store.layout.facet(.sslTLS) {
-                ForEach(facet.sections) { section in
-                    Section {
-                        ForEach(section.rows, id: \.self) { row in
-                            rowView(row)
-                                .id(row)
-                        }
-                    } header: {
-                        if let title = section.title {
-                            Text(verbatim: title)
-                        }
-                    } footer: {
+        if let facet = store.layout.facet(.sslTLS) {
+            ForEach(facet.sections) { section in
+                Section {
+                    ForEach(section.rows, id: \.self) { row in
+                        rowView(row)
+                            .id(row)
+                    }
+                } header: {
+                    if let title = section.title {
+                        Text(verbatim: title)
+                    }
+                } footer: {
+                    FormFooter {
                         if let footer = footer(for: section) {
                             Text(verbatim: footer)
                         }
@@ -34,8 +34,6 @@ struct SSLFacetView: View {
                 }
             }
         }
-        .formStyle(.grouped)
-        .scrollsToEditorFocus(.sslTLS, store: store)
     }
 
     // The mode section explains the mode that is selected, not the type's note about Preferred under every mode.
@@ -55,16 +53,6 @@ struct SSLFacetView: View {
             SSLModeRow(store: store)
         case .builtIn(.sslNoFallbackNotice):
             SSLNoFallbackNotice(store: store)
-        case .builtIn(.sslCertificateTrustNote):
-            NoticeLabel(
-                String(localized: """
-                    Verify CA and Verify Identity check the server certificate against the system trust \
-                    store. This driver takes no custom CA or client certificate.
-                    """),
-                severity: .info
-            )
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier(BuiltInRow.sslCertificateTrustNote.accessibilityIdentifier)
         case .builtIn(.sslCACertificate):
             certificateRow(
                 String(localized: "Certificate"),

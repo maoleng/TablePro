@@ -40,6 +40,7 @@ nonisolated final class SQLExportGroupReads {
     private let commentDDLReads: GroupRead<String>
     private let sequenceReads: GroupRead<PluginSequenceInfo>
     private let typeReads: GroupRead<PluginEnumTypeInfo>
+    private let tableDDLReads: GroupRead<String>
 
     init(
         dataSource: any PluginExportDataSource,
@@ -48,6 +49,7 @@ nonisolated final class SQLExportGroupReads {
         commentedObjects: [PluginExportTable],
         indexedObjects: [PluginExportTable],
         everyObject: [PluginExportTable] = [],
+        sequenceReaders: [PluginExportTable]? = nil,
         rowLimit: Int = PluginRowLimits.emergencyMax
     ) {
         self.dataSource = dataSource
@@ -67,11 +69,14 @@ nonisolated final class SQLExportGroupReads {
         commentDDLReads = GroupRead(kind: .commentDDL, objects: commentedObjects, twins: twins) {
             try await dataSource.fetchAllCommentDDL(databaseName: $0)
         }
-        sequenceReads = GroupRead(kind: .dependentSequences, objects: tables, twins: twins) {
+        sequenceReads = GroupRead(kind: .dependentSequences, objects: sequenceReaders ?? tables, twins: twins) {
             try await dataSource.fetchAllDependentSequences(databaseName: $0)
         }
         typeReads = GroupRead(kind: .dependentTypes, objects: tables, twins: twins) {
             try await dataSource.fetchAllDependentTypes(databaseName: $0)
+        }
+        tableDDLReads = GroupRead(kind: .tableDDL, objects: tables, twins: twins) {
+            try await dataSource.fetchAllTableDDL(databaseName: $0).mapValues { [$0] }
         }
     }
 
@@ -111,6 +116,19 @@ nonisolated final class SQLExportGroupReads {
         }
     }
 
+    // The schema-wide read covers only the tables the driver renders from its snapshot, so a table it leaves out is
+    // read alone rather than taken as having no DDL.
+    func tableDDL(for table: PluginExportTable) async throws -> String {
+        let alone = { try await self.dataSource.fetchTableDDL(table: table.name, databaseName: table.databaseName) }
+        guard !twins.contains(PluginExportSpelling.ObjectKey(table)),
+              let group = try await groupAnswer(tableDDLReads, databaseName: table.databaseName),
+              case .answered(let values) = PluginExportSpelling.entry(table.name, in: group),
+              let ddl = values.first else {
+            return try await alone()
+        }
+        return ddl
+    }
+
     private func answer<Value>(
         _ read: GroupRead<Value>,
         for object: PluginExportTable,
@@ -141,7 +159,9 @@ nonisolated final class SQLExportGroupReads {
         }
         do {
             let fetched = try await read.fetch(databaseName)
-            let complete = fetched.values.reduce(0) { $0 + $1.count } < rowLimit ? fetched : nil
+            // Every table has columns, so a group with none is a source that answers only for one table.
+            let answersNothing = read.kind == .columns && fetched.isEmpty
+            let complete = !answersNothing && fetched.values.reduce(0) { $0 + $1.count } < rowLimit ? fetched : nil
             read.answers.updateValue(complete, forKey: key)
             return complete
         } catch {

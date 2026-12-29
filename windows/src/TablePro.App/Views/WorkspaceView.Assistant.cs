@@ -11,7 +11,7 @@ public sealed partial class WorkspaceView
     private AssistantPane? _assistantPane;
     private DatabaseSession? _assistantSession;
 
-    public bool AssistantVisible => SideHost.Visibility == Visibility.Visible && SideHost.Child is AssistantPane;
+    public bool AssistantVisible => _layout.Side.IsOpen && SidePane.HoldsAssistant;
 
     public bool CanShowAssistant => _session is not null;
 
@@ -49,12 +49,24 @@ public sealed partial class WorkspaceView
         }
     }
 
+    // Explain plan reads the engine's EXPLAIN variants and a statement, not the assistant, so it has no AI gate.
+    public bool CanExplainPlan => ActiveTab is QueryTabView query && query.ExplainVariants().Count > 0;
+
+    // Query > Explain plan: the engine's first EXPLAIN variant on the statement at the caret of the tab in front.
+    public void ExplainPlan()
+    {
+        if (ActiveTab is QueryTabView query && query.ExplainVariants() is [var first, ..])
+        {
+            query.ExplainPlan(first);
+        }
+    }
+
     // The connection's policy or the assistant's settings changed: the pane and every tab's Fix read them again.
     public void AssistantChanged()
     {
         _assistantPane?.Refresh();
-        foreach (var query in Tabs.TabItems.OfType<Microsoft.UI.Xaml.Controls.TabViewItem>()
-                     .Select(item => item.Content)
+        foreach (var query in _tabManager.TabItems
+                     .Select(item => _tabManager.ContentOf(item))
                      .OfType<QueryTabView>())
         {
             query.OfferFix();
@@ -123,7 +135,9 @@ public sealed partial class WorkspaceView
             () => (ActiveTab as QueryTabView)?.Editor?.Text,
             () => (ActiveTab as QueryTabView)?.Database,
             InsertFromAssistant,
-            () => Host?.ShowSettings()));
+            () => Host?.ShowSettings(SettingsPage.Assistant),
+            () => _workbench.McpHost,
+            () => _workbench.ActiveProject));
         pane.CloseRequested += (_, _) =>
         {
             HideSidePane();
@@ -137,9 +151,12 @@ public sealed partial class WorkspaceView
     // The session ended: what the pane has on its way stops, and a reconnect asks again.
     private void EndAssistant()
     {
-        if (AssistantVisible)
+        // Held also while a narrow window hides it, which a wider one would show again.
+        if (SidePane.HoldsAssistant)
         {
-            HideSidePane();
+            _layout.Side.Drop();
+            ApplyLayout();
+            SidePane.Content = null;
         }
 
         _workbench.SettingsChanged -= OnPaneSettingsChanged;
@@ -151,6 +168,7 @@ public sealed partial class WorkspaceView
     // Over the selection or at the caret of the query tab in front, as one step Undo takes back; else a new tab.
     private void InsertFromAssistant(string code)
     {
+        UncoverTabs();
         if (ActiveTab is not QueryTabView { Editor: { } editor } query)
         {
             NewQueryTab(code);

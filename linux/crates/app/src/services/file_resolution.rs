@@ -39,7 +39,7 @@ pub enum FileTarget {
 /// A file the user opened and what it resolved to.
 #[derive(Debug)]
 pub struct ResolvedFile {
-    /// The URI it arrived as, for a Retry to resolve again.
+    /// The URI it arrived as, for a Try Again to resolve again.
     pub uri: String,
     pub target: Result<FileTarget, FileResolveError>,
 }
@@ -167,6 +167,8 @@ pub fn read_header_blocking(path: &Path, len: usize) -> Result<Vec<u8>, DriverEr
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "a test makes its FIFO with mkfifo")]
+
     use tablepro_test_support::{ConnectionScript, FakeDriver};
 
     use super::*;
@@ -289,7 +291,7 @@ mod tests {
             database: path.display().to_string(),
             username: String::new(),
             tls: tablepro_core::TlsConfig::disabled(),
-            safe_mode: tablepro_core::SafeModeLevel::Off,
+            safe_mode: tablepro_core::SafeModeLevel::Silent,
             external_access: tablepro_core::ExternalAccess::ReadOnly,
             ai_policy: tablepro_core::AiPolicy::Ask,
             query_timeout_secs: None,
@@ -298,10 +300,14 @@ mod tests {
             last_opened_at: None,
             color: None,
             group_id: None,
+            project_id: None,
             order: 0,
             tags: Vec::new(),
             icon: None,
             options: Default::default(),
+            details: Default::default(),
+            device: Default::default(),
+            unknown: Default::default(),
         };
         store.upsert_blocking(saved.clone()).expect("saved");
         let uri = format!("file://{}", path.display());

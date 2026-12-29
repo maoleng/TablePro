@@ -178,20 +178,6 @@ struct ERDiagramForeignKeyDraft: Equatable {
     }
 }
 
-enum ERDiagramEditSheet: Identifiable, Equatable {
-    case addForeignKey(ERDiagramForeignKeyDraft)
-    case addColumn(table: String)
-    case renameColumn(table: String, column: String)
-
-    var id: String {
-        switch self {
-        case .addForeignKey(let draft): "fk:\(draft.table).\(draft.pairs.first?.column ?? "")"
-        case .addColumn(let table): "add:\(table)"
-        case .renameColumn(let table, let column): "rename:\(table).\(column)"
-        }
-    }
-}
-
 extension ERDiagramViewModel {
     var edits: ERDiagramSchemaEdits? {
         if let existing = editsIfCreated { return existing }
@@ -257,35 +243,56 @@ extension ERDiagramViewModel {
             nodeId: nodeId,
             tableName: node.tableName,
             columnName: column.name,
-            rowRect: CGRect(
-                x: rect.minX,
-                y: rect.minY + ERDiagramLayout.headerHeight + CGFloat(index) * ERDiagramLayout.columnRowHeight,
-                width: rect.width,
-                height: ERDiagramLayout.columnRowHeight
-            ),
+            rowRect: ERDiagramLayout.rowRect(at: index, in: rect),
             isDropped: column.stagedEdit == .dropped,
             canHoldKey: column.stagedEdit != .dropped && allows(.addForeignKey, on: node.tableName)
-        )
-    }
-
-    func edgeId(at point: CGPoint, tolerance: CGFloat) -> UUID? {
-        ERDiagramEdgeRenderer.edgeId(
-            at: point,
-            tolerance: tolerance,
-            edges: graph.edges,
-            nodeRects: cachedNodeRects,
-            nodeIndex: graph.nodeIndex
         )
     }
 
     func selectNode(_ id: UUID?) {
         selectedEdgeId = nil
         selectedNodeId = id
+        if let inspectedTable, node(withId: id ?? UUID())?.tableName != inspectedTable {
+            stopInspecting()
+        }
     }
 
     func selectEdge(_ id: UUID?) {
         selectedNodeId = nil
         selectedEdgeId = id
+        stopInspecting()
+    }
+
+    // MARK: - Inspector (SC-15)
+
+    // The table whose staged row the inspector edits with the Structure editor's form.
+    var inspectedSession: StructureEditingSession? {
+        inspectedTable.flatMap { editsIfCreated?.session(named: $0) }
+    }
+
+    private func stopInspecting() {
+        inspectedSession?.editor.clearSelection()
+        inspectedTable = nil
+    }
+
+    private func inspect(_ table: String, _ body: @escaping @MainActor (ERDiagramSchemaEdits) async throws -> StructureEditingSession?) {
+        stage { [weak self] edits in
+            guard let session = try await body(edits), let self else { return }
+            if let id = graph.nodeId(of: table) {
+                selectedEdgeId = nil
+                selectedNodeId = id
+            }
+            inspectedTable = session.tableName
+            coordinator?.trailingPaneProxy?.showInspector()
+        }
+    }
+
+    func addColumn(to table: String) {
+        inspect(table) { try await $0.stageNewColumn(in: table) }
+    }
+
+    func editColumn(_ column: String, in table: String) {
+        inspect(table) { try await $0.revealColumn(column, in: table) }
     }
 
     // MARK: - Menus
@@ -309,7 +316,7 @@ extension ERDiagramViewModel {
             }
             // Destructive items go last, behind a separator, the way macOS sets them apart.
             var dropItems = graph.edges
-                .filter { $0.fromTable == table && $0.fromColumn == column && canDrop($0) }
+                .filter { CatalogName.same($0.fromTable, table) && $0.fromColumns.contains(column) && canDrop($0) }
                 .map {
                     ERDiagramMenuEntry(
                         String(format: String(localized: "Delete Foreign Key %@"), $0.fkName),
@@ -341,6 +348,16 @@ extension ERDiagramViewModel {
                 : []
             return [createItems, [ERDiagramMenuEntry(String(localized: "Refresh"), .refresh)]]
         }
+    }
+
+    // For the diagram's options menu, so the selected table or key needs no right-click.
+    var selectionMenuSections: [[ERDiagramMenuEntry]] {
+        if let edgeId = selectedEdgeId {
+            return menuSections(for: .edge(edgeId))
+        }
+        let tables = selectedTableNames
+        guard tables.count == 1, let table = tables.first else { return [] }
+        return menuSections(for: .table(table))
     }
 
     private func tableSections(_ table: String) -> [[ERDiagramMenuEntry]] {
@@ -380,9 +397,9 @@ extension ERDiagramViewModel {
         case .copyName(let table):
             ClipboardService.shared.writeText(table)
         case .addColumn(let table):
-            editSheet = .addColumn(table: table)
+            addColumn(to: table)
         case .renameColumn(let table, let column):
-            editSheet = .renameColumn(table: table, column: column)
+            editColumn(column, in: table)
         case .dropColumn(let table, let column):
             stage { try await $0.dropColumn(column, on: table) }
         case .addForeignKey(let table, let column):
@@ -436,9 +453,14 @@ extension ERDiagramViewModel {
 
     private func dropForeignKey(_ id: UUID) {
         guard let edge = edge(withId: id), canDrop(edge) else { return }
+        let tables = savedGraph.nodes.map(\.tableName)
         stage {
             try await $0.dropForeignKey(
-                named: edge.fkName, column: edge.fromColumn, referencing: edge.toTable, on: edge.fromTable
+                named: edge.fkName,
+                columns: edge.fromColumns,
+                referencing: edge.toTable,
+                on: edge.fromTable,
+                tables: tables
             )
         }
     }
@@ -448,20 +470,24 @@ extension ERDiagramViewModel {
             && !(source.tableName == target.tableName && source.columnName == target.columnName)
     }
 
+    // Staged at once and selected, so its References, columns and actions are set in the inspector.
     func beginForeignKey(from table: String, column: String, to target: ERDiagramColumnHit?) {
-        let tables = referenceableTables
-        let referencedTable = target?.tableName
-            ?? tables.first { $0 != table }
-            ?? table
-        editSheet = .addForeignKey(.starting(
+        let foreignKey = foreignKeyDraft(from: table, column: column, to: target).foreignKey
+        inspect(table) { try await $0.stageNewForeignKey(foreignKey, in: table) }
+    }
+
+    // From the menu the key starts at "Choose a Table"; a drag names the table it was dropped on.
+    func foreignKeyDraft(from table: String, column: String, to target: ERDiagramColumnHit?) -> ERDiagramForeignKeyDraft {
+        let referencedTable = target?.tableName ?? ""
+        return .starting(
             table: table,
             column: column,
             referencedTable: referencedTable,
-            keyColumns: referencedKeyColumns(in: referencedTable),
+            keyColumns: referencedTable.isEmpty ? [] : referencedKeyColumns(in: referencedTable),
             target: target?.columnName,
             sourceColumns: columnNames(of: table),
             name: defaultForeignKeyName(table: table, column: column)
-        ))
+        )
     }
 
     var referenceableTables: [String] {
@@ -485,9 +511,10 @@ extension ERDiagramViewModel {
         return keys.isEmpty ? kept.prefix(1).map(\.name) : keys
     }
 
-    // MySQL wants a foreign key's name unique in the whole database, so it is checked against every key drawn.
+    // MySQL wants a foreign key's name unique in the whole database, so it is checked against every key
+    // read, drawn or not.
     func defaultForeignKeyName(table: String, column: String) -> String {
-        let taken = Set(stagedFullGraph.edges.filter { $0.stagedEdit != .dropped }.map(\.fkName))
+        let taken = takenForeignKeyNames
         let base = String("fk_\(table)_\(column)".prefix(Self.identifierLimit))
         guard taken.contains(base) else { return base }
         for suffix in 2...999 {
@@ -500,7 +527,12 @@ extension ERDiagramViewModel {
 
     // A key staged for dropping gives its name back, so it can be replaced in the same save.
     func isForeignKeyNameTaken(_ name: String) -> Bool {
-        stagedFullGraph.edges.contains { $0.fkName == name && $0.stagedEdit != .dropped }
+        takenForeignKeyNames.contains(name)
+    }
+
+    private var takenForeignKeyNames: Set<String> {
+        Set(stagedFullGraph.edges.filter { $0.stagedEdit != .dropped }.map(\.fkName))
+            .union(savedGraph.undrawnForeignKeyNames.values.joined())
     }
 
     private static let identifierLimit = 63
@@ -509,25 +541,7 @@ extension ERDiagramViewModel {
         ERDiagramStagedOverlay.apply(edits?.tableEdits() ?? [:], to: savedGraph)
     }
 
-    func stageForeignKey(_ draft: ERDiagramForeignKeyDraft) {
-        let foreignKey = draft.foreignKey
-        stage { try await $0.addForeignKey(foreignKey, to: draft.table) }
-    }
-
     // MARK: - Columns
-
-    func stageColumn(_ column: EditableColumnDefinition, in table: String) {
-        stage { try await $0.addColumn(column, to: table) }
-    }
-
-    func stageRename(of column: String, to newName: String, in table: String) {
-        stage { try await $0.renameColumn(column, to: newName, on: table) }
-    }
-
-    func isColumnNameTaken(_ name: String, in table: String, ignoring current: String? = nil) -> Bool {
-        let existing = edits?.workingColumns(of: table)?.map(\.name) ?? columnNames(of: table)
-        return existing.contains { $0 != current && $0.caseInsensitiveCompare(name) == .orderedSame }
-    }
 
     private func stage(_ body: @escaping @MainActor (ERDiagramSchemaEdits) async throws -> Void) {
         guard let edits else { return }
@@ -537,9 +551,9 @@ extension ERDiagramViewModel {
             do {
                 try await body(edits)
             } catch {
-                AlertHelper.showErrorSheet(
-                    title: String(localized: "Could Not Stage the Change"),
-                    message: error.localizedDescription,
+                AlertHelper.showError(
+                    error,
+                    title: String(localized: "Couldn't Stage the Change"),
                     window: self?.coordinator?.contentWindow
                 )
             }
@@ -552,6 +566,8 @@ extension ERDiagramViewModel {
     func applyStagedEdits(coordinator: MainContentCoordinator?) async -> StructureSaveOutcome {
         await awaitPendingStaging()
         guard let edits = editsIfCreated, edits.hasChanges else { return .nothingToApply }
+        beginSavingEdits()
+        defer { endSavingEdits() }
         let result = await edits.apply(coordinator: coordinator)
         if !result.appliedTables.isEmpty {
             await refresh()
@@ -566,10 +582,9 @@ extension ERDiagramViewModel {
     func previewStagedEdits(coordinator: MainContentCoordinator) async {
         await awaitPendingStaging()
         guard let edits = editsIfCreated, edits.hasChanges else { return }
-        let statements = await edits.previewStatements()
+        let review = await edits.reviewStatements()
         guard coordinator.activeSheet == nil else { return }
-        coordinator.toolbarState.previewStatements = statements
-        coordinator.activeSheet = .sqlPreview
+        coordinator.presentChangeReview(review.statements, failure: review.failure)
     }
 
     func discardStagedEdits() {

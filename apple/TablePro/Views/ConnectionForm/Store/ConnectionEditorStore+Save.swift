@@ -16,6 +16,12 @@ enum ConnectionEditorSaveError: Error, Equatable, LocalizedError {
     case recordMissing
     case keychainWriteFailed
     case recordWriteFailed
+    // A file or switch edit for a file the connection no longer opens, after a change on another device or window.
+    case fileMoved
+    // A Team Library edit the team refused, worded as the publish words it.
+    case teamPublish(String)
+    // A Team Library edit is on its way; the window closes once the team takes it.
+    case teamPublishInFlight
 
     var errorDescription: String? {
         switch self {
@@ -29,6 +35,12 @@ enum ConnectionEditorSaveError: Error, Equatable, LocalizedError {
             return String(localized: "Could not save this connection's passwords to the Keychain. Your changes were not saved.")
         case .recordWriteFailed:
             return String(localized: "Could not save the connection. Check disk space and permissions, then try again.")
+        case .fileMoved:
+            return String(localized: "This connection no longer opens that file, so nothing was changed.")
+        case .teamPublish(let reason):
+            return reason
+        case .teamPublishInFlight:
+            return String(localized: "Publishing to the team library…")
         }
     }
 }
@@ -44,6 +56,9 @@ extension ConnectionEditorStore {
     @discardableResult
     func save(connect: Bool = false) -> Result<DatabaseConnection, ConnectionEditorSaveError> {
         revealAllIssues()
+        if let teamCopy {
+            return saveTeamCopy(teamCopy)
+        }
         switch performSave() {
         case .success(let saved):
             saveError = nil
@@ -64,6 +79,8 @@ extension ConnectionEditorStore {
             return .failure(.invalid(issue))
         }
         guard !storage.isLibraryUnreadable else { return .failure(.libraryUnreadable) }
+        // A sync pass can have written the library since this Mac read it, and the merge has to see what it pulled.
+        storage.readCoreWrites(onlyVerified: true)
         var connections = storage.loadConnections()
         guard !storage.lastLoadFailed else { return .failure(.libraryUnreadable) }
 
@@ -72,15 +89,26 @@ extension ConnectionEditorStore {
             return .failure(.recordMissing)
         }
 
-        let saving = ConnectionEditorEngine.normalized(draft, traits)
+        let saving = ConnectionEditorEngine.normalized(draft, traits, context)
         let edits = ConnectionEditorEngine.edits(saving, traits, originalTraits: originalTraits, context)
         var record: DatabaseConnection
         let reviewed: DatabaseConnection
         var plan: SecretWritePlan
+        let groups = services.groupStorage.loadGroups()
         if let existingIndex {
             let fresh = connections[existingIndex]
+            if edits.movesFileAway(from: fresh, since: baselineEdits) {
+                return .failure(.fileMoved)
+            }
             let merged = enforcingInvariants(edits.applied(to: fresh, since: baselineEdits))
             record = merged.record
+            // Read before the save: a connection the form takes out of a group keeps that group's project.
+            record.projectId = LibraryProjectNormalizer.movingConnections(
+                [record.id],
+                toGroup: record.groupId,
+                connections: connections,
+                groups: groups
+            ).connectionProjectId(record.id, current: fresh.projectId)
             if fresh.groupId != record.groupId {
                 record.sortOrder = ConnectionStorage.nextSortOrder(in: connections, groupId: record.groupId)
             }
@@ -91,9 +119,22 @@ extension ConnectionEditorStore {
             settlePlaintextSecrets(merged.plaintextSecrets, plan: &plan, record: &record)
         } else {
             record = enforcingInvariants(edits.applied(to: DatabaseConnection(id: connectionId, name: ""))).record
+            // A new connection lands in the active project. Inside a group it stores none of its own.
+            record.projectId = LibraryProjectNormalizer.connectionProjectId(
+                scope.activeProjectId,
+                groupId: record.groupId,
+                groups: groups
+            )
             record.sortOrder = ConnectionStorage.nextSortOrder(in: connections, groupId: record.groupId)
             reviewed = record
             plan = ConnectionEditorEngine.secretPlan(saving, traits, originalTraits: originalTraits, context)
+        }
+        // A value read into the form goes back to no item of the connection's: on every attempt the item holds it, or
+        // what a pull left there. One read from the linked SSH profile goes to the connection's own items only while
+        // the library still points where it did at the read.
+        plan.writes.removeAll { write in
+            guard let read = secretReadings[write.item] else { return false }
+            return read.fromConnection || !DialedSecrets.holds(read.reading, storage: storage)
         }
 
         let staged = storage.stagingSecretEdits(
@@ -175,7 +216,7 @@ extension ConnectionEditorStore {
     private func finishSave(_ record: DatabaseConnection, reviewed: DatabaseConnection, connect: Bool) {
         approveSavedDefinition(record, reviewed: reviewed)
         if !record.localOnly {
-            services.syncTracker.markDirty(.connection, id: record.id.uuidString)
+            services.syncJournal.recorded(.connection, written: [record.id.uuidString])
         }
         baseline = draft
         loadedRecord = record
@@ -183,7 +224,7 @@ extension ConnectionEditorStore {
         dirtyBaseline = dirtyFingerprint()
         hasUnsavedChanges = false
         isClosing = true
-        dismissAction?()
+        finishAction?(.saved(connecting: connect))
         services.appEvents.connectionUpdated.send(record.id)
         if connect {
             connectAction(record)
@@ -210,8 +251,9 @@ extension ConnectionEditorStore {
         return edited
     }
 
+    // Only on iCloud do the other devices read the passwords from iCloud Keychain; on TablePro Sync each keeps its own.
     var removesSyncedSecretsOnSave: Bool {
-        draft.options.localOnly && context.participatesInSync
+        draft.options.localOnly && context.participatesInSync && context.syncProvider == .iCloud
     }
 
     // MARK: - Secret I/O
@@ -228,6 +270,21 @@ extension ConnectionEditorStore {
         case .cloudSQLServiceAccountKey: storage.saveCloudSQLProxyServiceAccountKey(value, for: id)
         case .socksPassword: storage.saveSOCKSProxyPassword(value, for: id)
         case .pluginField(let fieldId): storage.savePluginSecureField(value, fieldId: fieldId, for: id)
+        }
+    }
+
+    func storedSecret(_ item: SecretWritePlan.Item, for id: UUID) -> String? {
+        switch item {
+        case .password: storage.loadPassword(for: id)
+        case .sshPassword: storage.loadSSHPassword(for: id)
+        case .sshKeyPassphrase: storage.loadKeyPassphrase(for: id)
+        case .totpSecret: storage.loadTOTPSecret(for: id)
+        case .sslClientKeyPassphrase: storage.loadSSLClientKeyPassphrase(for: id)
+        case .cloudflareTokenId: storage.loadCloudflareTokenId(for: id)
+        case .cloudflareTokenSecret: storage.loadCloudflareTokenSecret(for: id)
+        case .cloudSQLServiceAccountKey: storage.loadCloudSQLProxyServiceAccountKey(for: id)
+        case .socksPassword: storage.loadSOCKSProxyPassword(for: id)
+        case .pluginField(let fieldId): storage.loadPluginSecureField(fieldId: fieldId, for: id)
         }
     }
 
@@ -281,11 +338,6 @@ extension ConnectionEditorStore {
             return
         }
         WindowManager.shared.closeWindow(for: connection.id)
-        if case PluginError.pluginNotInstalled = error {
-            logger.info("Plugin not installed for \(connection.type.rawValue, privacy: .public)")
-            WelcomeRouter.shared.routePluginInstall(connection)
-            return
-        }
         logger.error("Failed to connect: \(error.publicLogShape, privacy: .public)")
         WelcomeRouter.shared.routeError(error, for: connection)
     }

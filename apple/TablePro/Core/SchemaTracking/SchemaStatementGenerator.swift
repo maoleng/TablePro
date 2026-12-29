@@ -6,9 +6,9 @@
 import Foundation
 import TableProPluginKit
 
-/// `carriesCredentials` marks statements whose SQL embeds a plaintext password, so they are never
-/// written to the on-disk query history. `setsComment` marks a statement that changes nothing but
-/// the object's comment, so a save made only of those reports a comment change.
+// `carriesCredentials` marks statements whose SQL embeds a plaintext password, so they are never
+// written to the on-disk query history. `setsComment` marks a statement that changes nothing but
+// the object's comment, so a save made only of those reports a comment change.
 struct SchemaStatement {
     let sql: String
     let description: String
@@ -22,7 +22,7 @@ struct SchemaStatementGenerator {
     private let schema: String?
     private let objectType: TableInfo.TableType
 
-    /// Queried from the database, for engines that drop a primary key by name (PostgreSQL).
+    // Queried from the database, for engines that drop a primary key by name (PostgreSQL).
     private let primaryKeyConstraintName: String?
 
     private let pluginDriver: any PluginDatabaseDriver
@@ -50,6 +50,9 @@ struct SchemaStatementGenerator {
         if let reason = refusals.first {
             throw SchemaOperationRefusedError(reason: reason)
         }
+        if let name = Self.unenforcedCheckInNameSwap(changes) {
+            throw SchemaOperationRefusedError(reason: SchemaOperationRefusal.unenforcedCheck(name))
+        }
         let sortedChanges = sortByDependency(changes)
 
         for change in sortedChanges {
@@ -75,8 +78,8 @@ struct SchemaStatementGenerator {
         return statements
     }
 
-    /// Every operation the changes carry out, in the order `generate(changes:)` runs their
-    /// statements, which is the order a driver's save-level questions are asked in.
+    // Every operation the changes carry out, in the order `generate(changes:)` runs their
+    // statements, which is the order a driver's save-level questions are asked in.
     func orderedOperations(for changes: [SchemaChange]) -> [PluginSchemaOperation] {
         sortByDependency(changes).flatMap(SchemaOperationRefusal.operations(for:))
     }
@@ -90,7 +93,8 @@ struct SchemaStatementGenerator {
         //    replaces it in one statement and no column changes in the same save)
         // 3. Drop columns
         // 4. Table character set: after the drops a convert trips on, before the columns added under a new default
-        // 5. Modify columns, then add columns
+        // 5. Modify columns, then add columns. `ColumnChangeOrdering` moves one of 3 to 5 whose expression, or whose
+        //    name, another one needs
         // 6. Modify primary key
         // 7. AUTO_INCREMENT counter, after a MODIFY that turns AUTO_INCREMENT on, which resets it
         // 8. Add indexes
@@ -137,10 +141,10 @@ struct SchemaStatementGenerator {
             case .deleteForeignKey:
                 fkDeletes.append(change)
             case .modifyForeignKey(let old, let new):
-                /// Split for the same reason a modified check constraint is: the replacement may
-                /// reference a column this save adds and the old one may reference a column it
-                /// drops, so the two halves belong on opposite sides of the column work. Keeping
-                /// them contiguous fails whenever either is true.
+                // Split for the same reason a modified check constraint is: the replacement may
+                // reference a column this save adds and the old one may reference a column it
+                // drops, so the two halves belong on opposite sides of the column work. Keeping
+                // them contiguous fails whenever either is true.
                 fkDeletes.append(.deleteForeignKey(old))
                 fkAdds.append(.addForeignKey(new))
             case .deleteIndex:
@@ -178,8 +182,9 @@ struct SchemaStatementGenerator {
         let keyHandoff = Self.keyDropsBeforeColumnDrops(pkChanges, columnDeletes: columnDeletes)
 
         return constraintDeletes + constraintHandoffs.drops + constraintHandoffs.ordered + fkDeletes
-            + indexDeletes + indexHandoffs.drops + keyHandoff.drops + columnDeletes + characterSetChanges
-            + columnModifies + columnAdds + keyHandoff.adds + autoIncrementChanges + indexHandoffs.ordered + fkAdds
+            + indexDeletes + indexHandoffs.drops + keyHandoff.drops
+            + ColumnChangeOrdering.ordered(columnDeletes + characterSetChanges + columnModifies + columnAdds)
+            + keyHandoff.adds + autoIncrementChanges + indexHandoffs.ordered + fkAdds
             + constraintAdds + commentChanges
     }
 
@@ -214,15 +219,15 @@ struct SchemaStatementGenerator {
         return (drops, adds)
     }
 
-    /// Orders changes that each give up one name and take another in a single step, a rename or a
-    /// one-statement index replacement, so that none takes a name before the change holding it has
-    /// let it go. Staging order is kept wherever nothing forces another.
-    ///
-    /// Changes that hold each other's names in a cycle, such as two indexes trading names, cannot run
-    /// whole in any order, so each is split into a drop, returned to run with the other drops, and an
-    /// add that then waits for nothing. Measured on MariaDB 13.0.2: renaming `c` to `b` before `b` to
-    /// `a` fails with ERROR 1061 or 1826 after the drops in the same save have run, and a swap fails
-    /// at its first `ALTER TABLE`.
+    // Orders changes that each give up one name and take another in a single step, a rename or a
+    // one-statement index replacement, so that none takes a name before the change holding it has
+    // let it go. Staging order is kept wherever nothing forces another.
+    //
+    // Changes that hold each other's names in a cycle, such as two indexes trading names, cannot run
+    // whole in any order, so each is split into a drop, returned to run with the other drops, and an
+    // add that then waits for nothing. Measured on MariaDB 13.0.2: renaming `c` to `b` before `b` to
+    // `a` fails with ERROR 1061 or 1826 after the drops in the same save have run, and a swap fails
+    // at its first `ALTER TABLE`.
     private static func inNameOrder(_ changes: [SchemaChange]) -> (drops: [SchemaChange], ordered: [SchemaChange]) {
         var pending = changes
         var drops: [SchemaChange] = []
@@ -233,6 +238,19 @@ struct SchemaStatementGenerator {
             drops += halves.map(\.drop)
             pending = handoff.ordered + handoff.cyclic.filter { splitIntoDropAndAdd($0) == nil } + halves.map(\.add)
         }
+    }
+
+    // Renames that trade names are dropped and added back (`inNameOrder`), which would enforce a check the server
+    // holds unenforced.
+    private static func unenforcedCheckInNameSwap(_ changes: [SchemaChange]) -> String? {
+        let renames = changes.filter { change in
+            guard case .modifyCheckConstraint(let old, let new) = change else { return false }
+            return old.expression == new.expression
+        }
+        return orderedByNameHandoff(renames).cyclic.lazy.compactMap { change -> String? in
+            guard case .modifyCheckConstraint(let old, _) = change, !old.isValidated else { return nil }
+            return old.name
+        }.first
     }
 
     private static func orderedByNameHandoff(
@@ -246,9 +264,9 @@ struct SchemaStatementGenerator {
         return (ordered, pending)
     }
 
-    /// Names compare without regard to case, as MySQL, MariaDB and SQLite resolve index and check
-    /// constraint names. On PostgreSQL, which keeps `c` and `C` apart, that only adds an ordering
-    /// nothing needed.
+    // Names compare without regard to case, as MySQL, MariaDB and SQLite resolve index and check
+    // constraint names. On PostgreSQL, which keeps `c` and `C` apart, that only adds an ordering
+    // nothing needed.
     private static func takesAHeldName(at position: Int, in pending: [SchemaChange]) -> Bool {
         guard let taken = nameHandoff(of: pending[position]).taken?.lowercased() else { return false }
         return pending.indices.contains { other in
@@ -299,14 +317,14 @@ struct SchemaStatementGenerator {
         }
     }
 
-    /// An index deleted and another added under its name in the same save replace that index, which
-    /// is what `.modifyIndex` describes. Each add takes the first unpaired delete of its name, so a
-    /// second pass finds nothing left to pair.
-    ///
-    /// Paired, the save asks the driver about a replacement rather than a drop and an unrelated add,
-    /// and a driver that replaces an index in one statement does so: MySQL and MariaDB run
-    /// `DROP INDEX idx_a, ADD INDEX idx_a (…)` as one `ALTER TABLE`, and keep the old index when the
-    /// server refuses the new one. Everywhere else it splits back into the drop and the add.
+    // An index deleted and another added under its name in the same save replace that index, which
+    // is what `.modifyIndex` describes. Each add takes the first unpaired delete of its name, so a
+    // second pass finds nothing left to pair.
+    //
+    // Paired, the save asks the driver about a replacement rather than a drop and an unrelated add,
+    // and a driver that replaces an index in one statement does so: MySQL and MariaDB run
+    // `DROP INDEX idx_a, ADD INDEX idx_a (…)` as one `ALTER TABLE`, and keep the old index when the
+    // server refuses the new one. Everywhere else it splits back into the drop and the add.
     static func replacingIndexesInPlace(_ changes: [SchemaChange]) -> [SchemaChange] {
         var unpairedDrops: [EditableIndexDefinition] = changes.compactMap { change in
             guard case .deleteIndex(let index) = change else { return nil }
@@ -336,9 +354,9 @@ struct SchemaStatementGenerator {
     private func generateStatements(for change: SchemaChange) throws -> [SchemaStatement] {
         switch change {
         case .addColumn(let column):
-            return generateAddColumn(column).map { [$0] } ?? []
+            return generateAddColumn(column)
         case .modifyColumn(let old, let new):
-            return generateModifyColumn(old: old, new: new).map { [$0] } ?? []
+            return generateModifyColumn(old: old, new: new)
         case .deleteColumn(let column):
             return generateDeleteColumn(column).map { [$0] } ?? []
         case .addIndex(let index):
@@ -358,7 +376,7 @@ struct SchemaStatementGenerator {
         case .addCheckConstraint(let constraint):
             return generateAddCheckConstraint(constraint).map { [$0] } ?? []
         case .modifyCheckConstraint(let old, let new):
-            return generateModifyCheckConstraint(old: old, new: new)
+            return try generateModifyCheckConstraint(old: old, new: new)
         case .deleteCheckConstraint(let constraint):
             return generateDeleteCheckConstraint(constraint).map { [$0] } ?? []
         case .modifyTableComment(_, let new):
@@ -372,27 +390,27 @@ struct SchemaStatementGenerator {
 
     // MARK: - Column Operations
 
-    private func generateAddColumn(_ column: EditableColumnDefinition) -> SchemaStatement? {
-        guard let sql = pluginDriver.generateAddColumnSQL(table: tableName, schema: schema, column: column.toPlugin()) else {
-            return nil
+    private func generateAddColumn(_ column: EditableColumnDefinition) -> [SchemaStatement] {
+        let sqls = pluginDriver.generateAddColumnStatements(table: tableName, schema: schema, column: column.toPlugin())
+        return (sqls ?? []).map { sql in
+            SchemaStatement(sql: sql, description: "Add column '\(column.name)'", isDestructive: false)
         }
-        return SchemaStatement(sql: sql, description: "Add column '\(column.name)'", isDestructive: false)
     }
 
-    private func generateModifyColumn(old: EditableColumnDefinition, new: EditableColumnDefinition) -> SchemaStatement? {
-        guard let sql = pluginDriver.generateModifyColumnSQL(
+    private func generateModifyColumn(old: EditableColumnDefinition, new: EditableColumnDefinition) -> [SchemaStatement] {
+        let sqls = pluginDriver.generateModifyColumnStatements(
             table: tableName,
             schema: schema,
             oldColumn: old.toPlugin(),
             newColumn: new.toPlugin()
-        ) else {
-            return nil
-        }
-        return SchemaStatement(
-            sql: sql,
-            description: "Modify column '\(old.name)' to '\(new.name)'",
-            isDestructive: old.dataType != new.dataType
         )
+        return (sqls ?? []).map { sql in
+            SchemaStatement(
+                sql: sql,
+                description: "Modify column '\(old.name)' to '\(new.name)'",
+                isDestructive: old.dataType != new.dataType
+            )
+        }
     }
 
     private func generateDeleteColumn(_ column: EditableColumnDefinition) -> SchemaStatement? {
@@ -422,7 +440,9 @@ struct SchemaStatementGenerator {
     }
 
     private func generateDeleteIndex(_ index: EditableIndexDefinition) -> SchemaStatement? {
-        guard let sql = pluginDriver.generateDropIndexSQL(table: tableName, schema: schema, indexName: index.name) else {
+        guard let sql = pluginDriver.generateDropIndexSQL(
+            table: tableName, schema: schema, index: index.toPlugin(asRead: true)
+        ) else {
             return nil
         }
         return SchemaStatement(sql: sql, description: "Drop index '\(index.name)'", isDestructive: false)
@@ -472,13 +492,13 @@ struct SchemaStatementGenerator {
         )
     }
 
-    /// A pure rename is one cheap statement on every engine that offers it, so it never becomes a
-    /// drop and re-add: re-adding rescans the whole table and fails outright if any existing row
-    /// violates the constraint, which is the wrong outcome for changing a name.
+    // A pure rename is one cheap statement on every engine that offers it, so it never becomes a
+    // drop and re-add: re-adding rescans the whole table and fails outright if any existing row
+    // violates the constraint, which is the wrong outcome for changing a name.
     private func generateModifyCheckConstraint(
         old: EditableCheckConstraintDefinition,
         new: EditableCheckConstraintDefinition
-    ) -> [SchemaStatement] {
+    ) throws -> [SchemaStatement] {
         if old.expression == new.expression, old.name != new.name,
            let renameSql = pluginDriver.generateRenameCheckConstraintSQL(
                table: tableName, schema: schema, from: old.name, to: new.name
@@ -490,6 +510,10 @@ struct SchemaStatementGenerator {
             )]
         }
 
+        // A rename the driver cannot spell is a drop and an add as well.
+        guard old.isValidated else {
+            throw SchemaOperationRefusedError(reason: SchemaOperationRefusal.unenforcedCheck(old.name))
+        }
         guard let dropSql = pluginDriver.generateDropCheckConstraintSQL(table: tableName, schema: schema, constraintName: old.name),
               let addSql = pluginDriver.generateAddCheckConstraintSQL(table: tableName, schema: schema, constraint: new.toPlugin())
         else {

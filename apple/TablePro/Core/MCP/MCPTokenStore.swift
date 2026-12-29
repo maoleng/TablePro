@@ -507,6 +507,20 @@ actor MCPTokenStore {
         tokens.first { $0.id == id }
     }
 
+    // Settings lists tokens while the server is stopped. It never writes, so it cannot race the store a start builds.
+    nonisolated static func storedUserTokens(
+        credentialStore: any MCPTokenCredentialStoring = MCPTokenKeychainStore()
+    ) -> [MCPAuthToken]? {
+        switch credentialStore.read() {
+        case .found(let data):
+            return decodeStored(data).tokens.filter { $0.isUserManaged && !isStaleBridge($0) }
+        case .missing:
+            return []
+        case .unreadable:
+            return nil
+        }
+    }
+
     func loadFromDisk() {
         undecodedEntries = []
         switch credentialStore.read() {
@@ -771,7 +785,7 @@ struct MCPTokenKeychainStore: MCPTokenCredentialStoring {
     private static let logger = Logger(subsystem: "com.TablePro", category: "MCPTokenKeychainStore")
 
     private static var isolatedStore: (any KeychainStoring)? {
-        AppStorageEnvironment.shared.isIsolated ? AppStorageEnvironment.shared.keychain : nil
+        AppStorageEnvironment.shared.isProductionStore ? nil : AppStorageEnvironment.shared.keychain
     }
 
     func read() -> MCPTokenBlob {

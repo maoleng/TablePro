@@ -146,19 +146,34 @@ struct DatabaseTypeTests {
         #expect(DatabaseType.trino.requiresCACertificate(for: .verifyIdentity) == false)
         #expect(DatabaseType.clickhouse.requiresCACertificate(for: .verifyIdentity) == false)
         #expect(DatabaseType.postgresql.requiresCACertificate(for: .verifyIdentity) == false)
+        #expect(DatabaseType.oracle.requiresCACertificate(for: .verifyIdentity) == false)
         #expect(DatabaseType.mysql.requiresCACertificate(for: .verifyIdentity) == true)
         #expect(DatabaseType(rawValue: "FutureDB").requiresCACertificate(for: .verifyIdentity) == true)
     }
 
-    @Test("Verify CA checks no hostname, so it always needs a CA file where the form shows one")
+    @Test("Verify CA checks no hostname, so it always needs a CA file")
     func testVerifyCAAlwaysRequiresTheCAFile() {
         #expect(DatabaseType.trino.requiresCACertificate(for: .verifyCa) == true)
         #expect(DatabaseType.clickhouse.requiresCACertificate(for: .verifyCa) == true)
         #expect(DatabaseType.postgresql.requiresCACertificate(for: .verifyCa) == true)
-        #expect(DatabaseType.mssql.supportsPerConnectionCertificatePaths == false)
-        #expect(DatabaseType.mssql.requiresCACertificate(for: .verifyCa) == false)
+        #expect(DatabaseType.mssql.supportsClientCertificates == false)
+        #expect(DatabaseType.mssql.requiresCACertificate(for: .verifyCa) == true)
         #expect(DatabaseType.mssql.requiresCACertificate(for: .verifyIdentity) == false)
         #expect(DatabaseType.trino.requiresCACertificate(for: .required) == false)
+    }
+
+    @Test("The form offers a client certificate only where the driver sends it", arguments: [
+        (DatabaseType.elasticsearch, true), (.influxdb, true), (.surrealdb, true), (.typesense, true), (.weaviate, true),
+        (.teradata, false), (.mssql, false)
+    ])
+    func testClientCertificateSupport(type: DatabaseType, isSupported: Bool) {
+        #expect(type.supportsClientCertificates == isSupported)
+    }
+
+    @Test("InfluxDB checks a public certificate with Verify Identity and no CA file")
+    func testInfluxDBSystemTrust() {
+        #expect(DatabaseType.influxdb.requiresCACertificate(for: .verifyIdentity) == false)
+        #expect(DatabaseType.influxdb.requiresCACertificate(for: .verifyCa) == true)
     }
 
     @Test("Unknown type round-trips via rawValue")

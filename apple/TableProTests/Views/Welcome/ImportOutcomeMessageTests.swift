@@ -61,8 +61,40 @@ struct ImportOutcomeMessageTests {
     func savedQueriesFailedAlone() {
         let message = ImportOutcomeMessage(ImportOutcome(failure: .savedQueriesNotSaved))
 
-        #expect(message.title == String(localized: "Import Failed"))
+        #expect(message.title == String(localized: "Couldn't Import"))
         #expect(message.message == String(localized: "The saved queries could not be saved."))
+    }
+
+    @Test("Passwords the Keychain refused make the import incomplete and are counted")
+    func passwordsNotKept() {
+        let one = ImportOutcomeMessage(ImportOutcome(connectionsAdded: 2, passwordsNotKept: 1))
+        let several = ImportOutcomeMessage(ImportOutcome(connectionsAdded: 1, passwordsNotKept: 3, savedQueriesNotImported: 2))
+
+        #expect(one.title == String(localized: "Import Incomplete"))
+        #expect(one.message == "\(String(format: String(localized: "%d connections were imported."), 2)) "
+            + String(localized: "1 password could not be kept in the Keychain."))
+        #expect(several.title == String(localized: "Import Incomplete"))
+        #expect(several.message == [
+            String(localized: "1 connection was imported."),
+            String(format: String(localized: "%d passwords could not be kept in the Keychain."), 3),
+            Self.queriesNotImported(2),
+        ].joined(separator: " "))
+    }
+
+    @Test("A query store failure still reports the passwords the Keychain refused")
+    func passwordsNotKeptWithQueryFailure() {
+        let message = ImportOutcomeMessage(ImportOutcome(
+            connectionsAdded: 1,
+            passwordsNotKept: 1,
+            failure: .savedQueriesNotSaved
+        ))
+
+        #expect(message.title == String(localized: "Import Incomplete"))
+        #expect(message.message == [
+            String(localized: "1 connection was imported."),
+            String(localized: "1 password could not be kept in the Keychain."),
+            String(localized: "The saved queries could not be saved."),
+        ].joined(separator: " "))
     }
 
     @Test("A library or connection failure reports the failure only", arguments: [
@@ -72,7 +104,7 @@ struct ImportOutcomeMessageTests {
     func storeFailures(failure: ImportFailure) {
         let message = ImportOutcomeMessage(ImportOutcome(failure: failure))
 
-        #expect(message.title == String(localized: "Import Failed"))
+        #expect(message.title == String(localized: "Couldn't Import"))
         let expected = failure == .libraryUnreadable
             ? String(localized: "TablePro could not read your connection library, so nothing was imported.")
             : String(localized: "The connections could not be saved.")

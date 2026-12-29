@@ -223,7 +223,7 @@ struct RowOperationsManagerTests {
     func duplicateRowCopiesValues() {
         let (manager, _) = makeManager()
         var tableRows = makeTableRows(rowCount: 3)
-        let sourceValues = tableRows.rows[1].values
+        let sourceValues = tableRows.materializedRow(at: 1)!.values
 
         let result = manager.duplicateRow(
             sourceRowIndex: 1,
@@ -259,7 +259,7 @@ struct RowOperationsManagerTests {
     func duplicateRowResetsNonKeyIdentityColumn() {
         let (manager, _) = makeManager()
         var tableRows = makeTableRows(rowCount: 3, columnIdentity: ["email": .always])
-        let sourceValues = tableRows.rows[1].values
+        let sourceValues = tableRows.materializedRow(at: 1)!.values
 
         let result = manager.duplicateRow(sourceRowIndex: 1, tableRows: &tableRows)
 
@@ -295,6 +295,43 @@ struct RowOperationsManagerTests {
         #expect(statements.count == 1)
         #expect(statements.first?.sql.contains("`id`") == false)
         #expect(statements.first?.parameters.compactMap { $0 as? String } == ["__DEFAULT__", "DEFAULT"])
+    }
+
+    @Test("A duplicate carries the row it was copied from, as that row was read")
+    func duplicateCarriesTheRowAsRead() throws {
+        let (manager, changeManager) = makeManager()
+        var tableRows = makeTableRows(rowCount: 2)
+        let source = try #require(tableRows.materializedRow(at: 0))
+        let asRead = Array(source.values)
+        changeManager.recordCellChange(
+            rowID: source.id, columnIndex: 1, columnName: "name", oldValue: asRead[1], newValue: "staged",
+            originalRow: asRead
+        )
+        _ = tableRows.edit(row: 0, column: 1, value: "staged")
+
+        let copy = try #require(manager.duplicateRow(sourceRowIndex: 0, tableRows: &tableRows))
+        #expect(copy.values[1] == "staged")
+        changeManager.recordCellChange(
+            rowID: copy.rowID, columnIndex: 1, columnName: "name", oldValue: "staged", newValue: "edited"
+        )
+        #expect(changeManager.pending.change(forRow: copy.rowID, type: .insert)?.originalRow == asRead)
+        #expect(changeManager.pending.insertedRowData[copy.rowID]?[1] == "edited")
+
+        let copyIndex = try #require(tableRows.index(of: copy.rowID))
+        let second = try #require(manager.duplicateRow(sourceRowIndex: copyIndex, tableRows: &tableRows))
+        #expect(changeManager.pending.change(forRow: second.rowID, type: .insert)?.originalRow == asRead)
+    }
+
+    @Test("A blank new row and its duplicate have no row behind them")
+    func blankRowHasNoSource() throws {
+        let (manager, changeManager) = makeManager()
+        var tableRows = makeTableRows(rowCount: 0)
+        let blank = try #require(manager.addNewRow(tableRows: &tableRows))
+        let copy = try #require(manager.duplicateRow(sourceRowIndex: 0, tableRows: &tableRows))
+        for rowID in [blank.rowID, copy.rowID] {
+            let insert = try #require(changeManager.pending.change(forRow: rowID, type: .insert))
+            #expect(insert.originalRow == nil)
+        }
     }
 
     @Test("duplicateRow returns nil for invalid source index")
@@ -445,7 +482,7 @@ struct RowOperationsManagerTests {
     func deleteRowsUnderFilterMarksTheNamedRow() {
         let (manager, changeManager) = makeManager()
         var tableRows = makeTableRows(rowCount: 4)
-        let shownRow = Array(tableRows.rows[1].values)
+        let shownRow = Array(tableRows.materializedRow(at: 1)!.values)
 
         _ = manager.deleteRows([.existing(1)], selectedDisplayIndices: [1], displayCount: 2, tableRows: &tableRows)
 

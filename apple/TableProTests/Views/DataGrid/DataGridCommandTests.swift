@@ -41,9 +41,11 @@ final class CommandGridOwner: DataGridDataSource, DataGridActions {
     private(set) var addRowRequests = 0
     private(set) var setCellsToValueRequests: [[(rowID: RowID, column: String)]] = []
     private(set) var loadRequests: [[RowID]] = []
+    private(set) var navigatedSiblings: [[PluginCellValue?]] = []
     private(set) var navigations: [(value: String, table: String, intent: ReferenceOpenIntent)] = []
     private(set) var hiddenColumns: [String] = []
     private(set) var showAllColumnsRequests = 0
+    private(set) var revealMaskedValuesRequests = 0
     private(set) var rowsShownAsJSON: [[RowID]] = []
     private(set) var displayOrderRequests = 0
 
@@ -127,8 +129,13 @@ final class CommandGridOwner: DataGridDataSource, DataGridActions {
         showAllColumnsRequests += 1
     }
 
-    func gridNavigateForeignKey(value: String, info: ForeignKeyInfo, intent: ReferenceOpenIntent) {
-        navigations.append((value, info.referencedTable, intent))
+    func gridRevealMaskedValues() {
+        revealMaskedValuesRequests += 1
+    }
+
+    func gridNavigateForeignKey(value: String, reference: JSONForeignKeyRef, intent: ReferenceOpenIntent) {
+        navigations.append((value, reference.referencedTable, intent))
+        navigatedSiblings.append(reference.siblings.map(\.value))
     }
 
     func gridShowRowsAsJSON(_ rowIDs: [RowID]) {
@@ -190,20 +197,20 @@ final class RecordingSQLExporter: DataGridSQLExporting {
     private(set) var requests: [(update: Bool, rowIDs: [RowID], columns: [String])] = []
 
     func canCopyAsInsert(_ rows: TableRows) -> Bool { allowsInsert }
-    func canCopyAsUpdate(_ rows: TableRows) -> Bool { allowsUpdate }
+    func canCopyAsUpdate(_ rows: TableRows, columns: [DataGridColumn]) -> Bool { allowsUpdate }
 
-    func insertStatements(for rowIDs: [RowID], columns: [DataGridColumn], in rows: TableRows) -> String? {
+    func insertStatements(for rowIDs: [RowID], columns: [DataGridColumn], in rows: TableRows) -> DataGridStatementBuilder? {
         requests.append((false, rowIDs, columns.map { $0.name }))
-        return "INSERT \(rowIDs.count)"
+        return { "INSERT \(rowIDs.count)" }
     }
 
-    func updateStatements(for rowIDs: [RowID], columns: [DataGridColumn], in rows: TableRows) -> String? {
+    func updateStatements(for rowIDs: [RowID], columns: [DataGridColumn], in rows: TableRows) -> DataGridStatementBuilder? {
         requests.append((true, rowIDs, columns.map { $0.name }))
-        return "UPDATE \(rowIDs.count)"
+        return { "UPDATE \(rowIDs.count)" }
     }
 
-    func inClause(values: [PluginCellValue], column: DataGridColumn) -> String? {
-        "IN " + values.compactMap { $0.asText }.joined(separator: ",")
+    func inClause(values: [PluginCellValue], column: DataGridColumn) -> DataGridStatementBuilder? {
+        { "IN " + values.compactMap { $0.asText }.joined(separator: ",") }
     }
 }
 
@@ -412,7 +419,7 @@ struct DataGridRowMenuTests {
         let titles = CommandRows.titles(grid.rowMenu(row: 0, displayColumn: nil))
 
         #expect(titles.contains(String(localized: "Copy")))
-        #expect(titles.contains(String(localized: "Copy as")))
+        #expect(titles.contains(String(localized: "Copy Special")))
         #expect(titles.contains(String(localized: "Show Row as JSON")))
         #expect(titles.contains(String(localized: "Delete")))
         #expect(!titles.contains(String(localized: "Copy Cell Value")))
@@ -510,12 +517,41 @@ struct DataGridRowMenuTests {
         #expect(titles.contains(String(format: String(localized: "Choose %@ Row…"), "customers")))
         #expect(titles.contains(String(localized: "Preview Referenced Row")))
 
-        grid.perform(try #require(CommandRows.item(String(format: String(localized: "Open %@"), "customers"), in: menu)))
-        grid.perform(try #require(CommandRows.item(String(format: String(localized: "Open %@ in New Tab"), "customers"), in: menu)))
+        grid.perform(try #require(CommandRows.item(String(localized: "Go to Referenced Row"), in: menu)))
+        grid.perform(try #require(CommandRows.item(String(localized: "Go to Referenced Row in New Tab"), in: menu)))
 
         let navigations = grid.owner.navigations
         #expect(navigations.map { $0.value } == ["7", "7"])
         #expect(navigations.map { $0.intent } == [.follow, .newTab])
+    }
+
+    private static let tenantOrders = TableRows.from(
+        queryRows: [[.text("3"), .text("7")], [.null, .text("7")]],
+        columns: ["tenant_id", "customer_id"],
+        columnTypes: [.integer(rawType: "INT"), .integer(rawType: "INT")],
+        columnForeignKeys: ForeignKeyConstraintSpan.byColumn([
+            ForeignKeyInfo(name: "fk", column: "tenant_id", referencedTable: "customers", referencedColumn: "tenant"),
+            ForeignKeyInfo(name: "fk", column: "customer_id", referencedTable: "customers", referencedColumn: "id")
+        ])
+    )
+
+    @Test("A key of several columns is followed with the whole key of its row, and not where one of them is NULL")
+    func compositeForeignKeyIsFollowedWhole() {
+        var configuration = CommandGrid.editable()
+        configuration.commands.insert(.navigateForeignKey)
+        let grid = CommandGrid(Self.tenantOrders, configuration: configuration)
+        let action = #selector(DataGridViewController.goToReferencedRow(_:))
+
+        grid.selectCell(0, 1)
+        #expect(grid.isEnabled(action))
+        grid.controller.goToReferencedRow(NSMenuItem(title: "", action: action, keyEquivalent: ""))
+        #expect(grid.owner.navigations.map { $0.value } == ["7"])
+        #expect(grid.owner.navigatedSiblings == [[.text("3")]])
+
+        grid.selectCell(1, 1)
+        #expect(!grid.isEnabled(action))
+        let choose = String(format: String(localized: "Choose %@ Row…"), "customers")
+        #expect(!CommandRows.titles(grid.rowMenu(row: 0, displayColumn: 1)).contains(choose))
     }
 
     @Test("An empty key offers only Choose, and a read-only grid nothing to follow without the command")
@@ -529,7 +565,51 @@ struct DataGridRowMenuTests {
         let readOnly = CommandGrid(Self.orders, configuration: CommandGrid.readOnly())
         let readOnlyTitles = CommandRows.titles(readOnly.rowMenu(row: 0, displayColumn: 1))
         #expect(!readOnlyTitles.contains(String(format: String(localized: "Choose %@ Row…"), "customers")))
-        #expect(!readOnlyTitles.contains(String(format: String(localized: "Open %@"), "customers")))
+        #expect(!readOnlyTitles.contains(String(localized: "Go to Referenced Row")))
+    }
+
+    @Test("Navigate's Go to Referenced Row follows the active cell, and dims where there is no row to go to")
+    func goToReferencedRowFollowsTheActiveCell() {
+        var configuration = CommandGrid.editable()
+        configuration.commands.insert(.navigateForeignKey)
+        let grid = CommandGrid(Self.orders, configuration: configuration)
+        let action = #selector(DataGridViewController.goToReferencedRow(_:))
+        #expect(!grid.isEnabled(action))
+
+        grid.selectCell(0, 0)
+        #expect(!grid.isEnabled(action), "id is no foreign key")
+        grid.selectCell(1, 1)
+        #expect(!grid.isEnabled(action), "an empty key references no row")
+
+        grid.selectCell(0, 1)
+        #expect(grid.isEnabled(action))
+        grid.controller.goToReferencedRow(NSMenuItem(title: "", action: action, keyEquivalent: ""))
+        #expect(grid.owner.navigations.map { $0.value } == ["7"])
+        #expect(grid.owner.navigations.map { $0.intent } == [.follow])
+
+        let readOnly = CommandGrid(Self.orders, configuration: CommandGrid.readOnly())
+        readOnly.selectCell(0, 1)
+        #expect(!readOnly.isEnabled(action))
+    }
+
+    @Test("Navigate's Go to Referenced Row in New Tab follows the active cell, and dims with Go to Referenced Row")
+    func goToReferencedRowInNewTabFollowsTheActiveCell() {
+        var configuration = CommandGrid.editable()
+        configuration.commands.insert(.navigateForeignKey)
+        let grid = CommandGrid(Self.orders, configuration: configuration)
+        let action = #selector(DataGridViewController.openForeignKeyInNewTabFromMenu(_:))
+        #expect(!grid.isEnabled(action))
+
+        grid.selectCell(0, 0)
+        #expect(!grid.isEnabled(action), "id is no foreign key")
+        grid.selectCell(1, 1)
+        #expect(!grid.isEnabled(action), "an empty key references no row")
+
+        grid.selectCell(0, 1)
+        #expect(grid.isEnabled(action))
+        grid.controller.openForeignKeyInNewTabFromMenu(NSMenuItem(title: "", action: action, keyEquivalent: ""))
+        #expect(grid.owner.navigations.map { $0.value } == ["7"])
+        #expect(grid.owner.navigations.map { $0.intent } == [.newTab])
     }
 }
 
@@ -548,6 +628,40 @@ struct DataGridResponderCommandTests {
 
         #expect(grid.owner.rowCopies == [[.existing(0), .existing(1)]])
         #expect(grid.owner.deletions == [[.existing(0), .existing(1)]])
+    }
+
+    @Test("Data > Undo Delete takes back the deleted rows of the selection, and dims over rows that stay")
+    func undoDeleteTakesTheSelection() {
+        let manager = DataChangeManager()
+        let grid = CommandGrid(CommandRows.people, changeManager: manager)
+        manager.recordRowDeletion(rowID: .existing(1), originalRow: [.text("2"), .text("Bob")])
+        let action = #selector(DataGridViewController.undoDeleteFromMenu(_:))
+        #expect(!grid.isEnabled(action))
+
+        grid.selectRows(0...0)
+        #expect(!grid.isEnabled(action))
+
+        grid.selectRows(0...1)
+        #expect(grid.isEnabled(action))
+        grid.controller.undoDeleteFromMenu(NSMenuItem(title: "", action: action, keyEquivalent: ""))
+        #expect(grid.owner.undoneDeletions == [[.existing(1)]])
+    }
+
+    @Test("Data > Column > Reveal Masked Values is for the active column, and dims over one that hides nothing")
+    func revealMaskedValuesNeedsAMaskedColumn() {
+        var rows = CommandRows.people
+        rows.addMasks(ColumnMasks(styles: [1: .full]))
+        let grid = CommandGrid(rows)
+        let action = #selector(DataGridViewController.revealMaskedValuesFromMenu(_:))
+        #expect(!grid.isEnabled(action))
+
+        grid.selectCell(0, 0)
+        #expect(!grid.isEnabled(action))
+
+        grid.selectCell(0, 1)
+        #expect(grid.isEnabled(action))
+        grid.controller.revealMaskedValuesFromMenu(nil)
+        #expect(grid.owner.revealMaskedValuesRequests == 1)
     }
 
     @Test("Copy Rows is enabled over a range and dimmed with nothing selected")
@@ -637,6 +751,22 @@ struct DataGridResponderCommandTests {
         #expect(item.string(forType: .string) == "2\tBob")
         #expect(item.string(forType: .html)?.contains("Bob") == true)
         #expect(item.string(forType: DataGridViewController.rowDragType) == nil)
+    }
+
+    @Test("A row dragged out names a value left on the server instead of dropping its first characters")
+    func rowDragNamesCutValue() throws {
+        let rows = TableRows.from(
+            queryRows: [[.text("1"), .text("lorem ipsum"), .null]],
+            columns: ["id", "body", "data"],
+            columnTypes: [.integer(rawType: "INT"), .text(rawType: "LONGTEXT"), .blob(rawType: "LONGBLOB")],
+            unloadedCells: [0: [1: 5_242_880, 2: 70_000]]
+        )
+        let grid = CommandGrid(rows)
+        let item = try #require(grid.controller.rowDragPasteboardItem(forRow: 0))
+
+        let text = UnloadedValueText.notLoaded(byteCount: 5_242_880)
+        let binary = UnloadedValueText.notLoaded(byteCount: 70_000)
+        #expect(item.string(forType: .string) == "1\t\(text)\t\(binary)")
     }
 
     @Test("A focused grid answers Find itself; Find Next waits for a term")
@@ -761,7 +891,7 @@ struct DataGridHeaderMenuTests {
     @Test("Value filter items follow the command, and Clear Value Filter clears that column")
     func valueFilterItems() throws {
         let plain = CommandGrid(CommandRows.people)
-        #expect(!CommandRows.titles(plain.headerMenu("name")).contains(String(localized: "Filter Values…")))
+        #expect(!CommandRows.titles(plain.headerMenu("name")).contains(String(localized: "Filter by Value…")))
 
         var configuration = CommandGrid.editable()
         configuration.commands.insert(.valueFilter)
@@ -770,7 +900,7 @@ struct DataGridHeaderMenuTests {
         filter.set(ColumnValueFilter(selectedValues: ["Bob"], includesNull: false), columnName: "name", forColumn: 1)
         grid.model.setValueFilter(filter)
         let titles = CommandRows.titles(grid.headerMenu("name"))
-        #expect(titles.contains(String(localized: "Filter Values…")))
+        #expect(titles.contains(String(localized: "Filter by Value…")))
         #expect(titles.contains(String(localized: "Clear All Value Filters")))
 
         grid.perform(try #require(CommandRows.item(String(localized: "Clear Value Filter"), in: grid.headerMenu("name"))))
@@ -897,6 +1027,43 @@ struct DataGridHeaderMenuTests {
         #expect(grid.owner.staged(2, 1)?.value == .text("x"))
     }
 
+    // G4b reuses one grid controller across tabs, so a Fill Column sheet confirmed after an MCP-driven tab
+    // switch must drop rather than fill the tab now on screen. confirmFillColumn carries the adoption epoch.
+    @Test("A Fill Column confirm from before an adopt() fills neither model; a current one fills the grid on screen")
+    func fillColumnConfirmHonorsTheAdoptionEpoch() throws {
+        let grid = CommandGrid(TableRows.from(
+            queryRows: [[.text("1"), .text("old")]],
+            columns: ["id", "body"],
+            columnTypes: [.integer(rawType: "INT"), .text(rawType: "TEXT")]
+        ))
+        grid.host()
+        defer { grid.close() }
+        let outgoingColumnID = try #require(grid.model.columns.column(at: 1)).id
+        let staleEpoch = grid.controller.adoptionEpoch
+
+        let otherOwner = CommandGridOwner(TableRows.from(
+            queryRows: [[.text("1"), .text("other")]],
+            columns: ["id", "body"],
+            columnTypes: [.integer(rawType: "INT"), .text(rawType: "TEXT")]
+        ))
+        let other = DataGridModel(configuration: CommandGrid.editable())
+        other.dataSource = otherOwner
+        other.actions = otherOwner
+        otherOwner.model = other
+        other.reloadRows()
+        grid.controller.adopt(other)
+
+        grid.controller.confirmFillColumn(columnID: outgoingColumnID, choice: .value, text: "filled", epoch: staleEpoch)
+        #expect(grid.owner.commits.isEmpty)
+        #expect(otherOwner.commits.isEmpty)
+
+        let currentColumnID = try #require(other.columns.column(at: 1)).id
+        grid.controller.confirmFillColumn(columnID: currentColumnID, choice: .value, text: "filled", epoch: grid.controller.adoptionEpoch)
+        #expect(grid.owner.commits.isEmpty)
+        #expect(!otherOwner.commits.isEmpty)
+        withExtendedLifetime(otherOwner) {}
+    }
+
     @Test("Freeze Up to This Column and Unfreeze Columns write the frozen count")
     func freezeColumns() throws {
         var configuration = CommandGrid.editable()
@@ -927,6 +1094,84 @@ struct DataGridHeaderMenuTests {
     }
 }
 
+// MARK: - Data > Column
+
+@MainActor
+struct DataGridColumnMenuBarTests {
+    // An item from the menu bar names no column.
+    private func item(_ action: Selector) -> NSMenuItem {
+        NSMenuItem(title: "", action: action, keyEquivalent: "")
+    }
+
+    @Test("The menu bar's column commands act on the active cell's column")
+    func commandsActOnTheActiveColumn() {
+        var configuration = CommandGrid.editable()
+        configuration.commands.formUnion([.hideColumns, .freezeColumns])
+        let grid = CommandGrid(CommandRows.people, configuration: configuration)
+        grid.host()
+        defer { grid.close() }
+        let hide = #selector(DataGridViewController.hideColumnFromMenu(_:))
+        let select = #selector(DataGridViewController.selectColumnFromMenu(_:))
+        #expect(!grid.isEnabled(hide))
+        #expect(!grid.isEnabled(select))
+
+        grid.selectCell(0, 1)
+        #expect(grid.isEnabled(hide))
+        grid.controller.hideColumnFromMenu(item(hide))
+        #expect(grid.owner.hiddenColumns == ["name"])
+
+        #expect(grid.isEnabled(select))
+        grid.controller.selectColumnFromMenu(item(select))
+        #expect(grid.model.selection.columns == IndexSet(integer: 1))
+
+        grid.selectRows(0...1)
+        #expect(!grid.isEnabled(hide), "a row selection names no column")
+    }
+
+    @Test("A command the grid does not offer dims instead of staying lit")
+    func unofferedCommandsDim() {
+        let grid = CommandGrid(CommandRows.people, configuration: CommandGrid.readOnly())
+        grid.selectCell(0, 1)
+        let dimmed: [Selector] = [
+            #selector(DataGridViewController.fillColumnFromMenu(_:)),
+            #selector(DataGridViewController.filterWithColumnFromMenu(_:)),
+            #selector(DataGridViewController.filterValuesFromMenu(_:)),
+            #selector(DataGridViewController.clearValueFilterFromMenu(_:)),
+            #selector(DataGridViewController.clearAllValueFiltersFromMenu(_:)),
+            #selector(DataGridViewController.hideColumnFromMenu(_:)),
+            #selector(DataGridViewController.freezeColumnsFromMenu(_:)),
+            #selector(DataGridViewController.unfreezeColumnsFromMenu(_:)),
+        ]
+        for action in dimmed {
+            #expect(!grid.isEnabled(action), "\(NSStringFromSelector(action))")
+        }
+        #expect(grid.isEnabled(#selector(DataGridViewController.copyColumnNameFromMenu(_:))))
+        #expect(grid.isEnabled(#selector(DataGridViewController.sizeColumnToFitFromMenu(_:))))
+    }
+
+    @Test("Display As lists the header's formats for the active column, and one dimmed line with no column picked")
+    func displayAsFollowsTheActiveColumn() throws {
+        var configuration = CommandGrid.editable()
+        configuration.commands.insert(.displayAs)
+        let rows = TableRows.from(
+            queryRows: [[.text("1"), .text("{}")]],
+            columns: ["id", "payload"],
+            columnTypes: [.integer(rawType: "INT"), .blob(rawType: "BYTEA")]
+        )
+        let grid = CommandGrid(rows, configuration: configuration)
+        let menu = NSMenu()
+        ColumnDisplayFormatMenuDelegate.fill(menu, from: grid.controller)
+        #expect(menu.items.count == 1)
+        #expect(menu.items.first?.isEnabled == false)
+
+        grid.selectCell(0, 1)
+        ColumnDisplayFormatMenuDelegate.fill(menu, from: grid.controller)
+        let header = try #require(CommandRows.item(String(localized: "Display As"), in: grid.headerMenu("payload"))?.submenu)
+        #expect(header.items.count > 1)
+        #expect(CommandRows.titles(menu) == CommandRows.titles(header))
+    }
+}
+
 // MARK: - Selection summary
 
 extension GlobalStateSuites {
@@ -948,22 +1193,22 @@ extension GlobalStateSuites {
             return grid
         }
 
-        @Test("The cell menu offers Copy Sum and Copy Average right after Copy as, as plain text")
+        @Test("The cell menu offers Copy Sum and Copy Average right after Copy Special, as plain text")
         func cellMenuCopiesTheSummary() async throws {
             let grid = try await summarized(column: 0)
             defer { grid.close() }
             let menu = grid.rowMenu(row: 0, displayColumn: 0)
             let titles = CommandRows.titles(menu)
-            let copyAs = try #require(titles.firstIndex(of: String(localized: "Copy as")))
-            #expect(Array(titles.dropFirst(copyAs + 1).prefix(2)) == [
+            let copySpecial = try #require(titles.firstIndex(of: String(localized: "Copy Special")))
+            #expect(Array(titles.dropFirst(copySpecial + 1).prefix(2)) == [
                 String(localized: "Copy Sum"),
                 String(localized: "Copy Average"),
             ])
 
             let clipboard = try #require(RecordingClipboard.current)
-            grid.perform(try #require(menu?.items[copyAs + 1]))
+            grid.perform(try #require(menu?.items[copySpecial + 1]))
             #expect(clipboard.text == "6")
-            grid.perform(try #require(menu?.items[copyAs + 2]))
+            grid.perform(try #require(menu?.items[copySpecial + 2]))
             #expect(clipboard.text == "2")
         }
 
@@ -1089,12 +1334,13 @@ extension GlobalStateSuites {
         }
 
         @Test("Copy from the row numbers copies the row even with a cell selected", .appSettings { $0.dataGrid.rowCopyFormat = .rows })
-        func rowNumberCopyCopiesTheRow() throws {
+        func rowNumberCopyCopiesTheRow() async throws {
             let clipboard = try #require(RecordingClipboard.current)
             let grid = CommandGrid(CommandRows.people)
             grid.selectCell(0, 1)
 
             grid.controller.copy(grid.contextItem(row: 0, displayColumn: nil))
+            await GridRowsCopy.drainForTesting()
 
             #expect(clipboard.text == "1\tAlice")
             #expect(clipboard.gridRows?.rows.count == 1)
@@ -1133,6 +1379,154 @@ extension GlobalStateSuites {
 
             #expect(grid.owner.loadRequests.count == 1)
             #expect(clipboard.text == nil)
+        }
+
+        @Test("A copy still fetching its values gives way to one made meanwhile")
+        func laterCopyWinsOverAFetch() throws {
+            let clipboard = try #require(RecordingClipboard.current)
+            let grid = CommandGrid(TableRows.from(
+                queryRows: [[.text("1"), .null]],
+                columns: ["id", "body"],
+                columnTypes: [.integer(rawType: "INT"), .text(rawType: "TEXT")],
+                unloadedCells: [0: [1: 2_000_000]]
+            ))
+            grid.owner.loadableValues = [.existing(0): [1: .text("the whole body")]]
+            grid.owner.defersLoads = true
+            grid.selectCell(0, 1)
+            grid.controller.copy(nil)
+            #expect(clipboard.text == nil)
+
+            clipboard.writeText("copied since")
+            grid.owner.finishLoads()
+
+            #expect(clipboard.text == "copied since")
+        }
+
+        @Test("A copy that has to fetch its values first takes the clipboard at once, and keeps it when the fetch fails")
+        func fetchingCopyTakesTheClipboardAtOnce() throws {
+            let clipboard = try #require(RecordingClipboard.current)
+            clipboard.writeText("copied before")
+            let grid = CommandGrid(TableRows.from(
+                queryRows: [[.text("1"), .null], [.text("2"), .null]],
+                columns: ["id", "body"],
+                columnTypes: [.integer(rawType: "INT"), .text(rawType: "TEXT")],
+                unloadedCells: [0: [1: 2_000_000], 1: [1: 2_000_000]]
+            ))
+            grid.owner.defersLoads = true
+            grid.selectCell(0, 1)
+
+            grid.controller.copy(nil)
+            #expect(clipboard.text == nil)
+            grid.owner.finishLoads()
+            #expect(clipboard.text == nil)
+
+            clipboard.writeText("copied before")
+            grid.owner.loadableValues = [.existing(0): [1: .text("the whole body")]]
+            grid.controller.copy(nil)
+            #expect(clipboard.text == nil)
+            grid.owner.finishLoads()
+            #expect(clipboard.text == "the whole body")
+        }
+
+        @Test("Columns moved while a copy fetches its values are not copied in place of the ones it was asked for")
+        func fetchingCopyIsDroppedWhenTheColumnsMove() throws {
+            let clipboard = try #require(RecordingClipboard.current)
+            let grid = CommandGrid(TableRows.from(
+                queryRows: [[.text("1"), .null, .text("private")]],
+                columns: ["id", "body", "note"],
+                columnTypes: [.integer(rawType: "INT"), .text(rawType: "TEXT"), .text(rawType: "TEXT")],
+                unloadedCells: [0: [1: 2_000_000]]
+            ))
+            grid.owner.loadableValues = [.existing(0): [1: .text("the whole body")]]
+            grid.owner.defersLoads = true
+            grid.select(rows: 0...0, columns: 0...1)
+            grid.controller.copy(nil)
+
+            grid.model.updateColumnLayout { $0.columnOrder = ["id", "note", "body"] }
+            grid.owner.finishLoads()
+
+            #expect(clipboard.text == nil)
+        }
+
+        @Test("A column copy that fetches its values never takes in rows a cleared filter brings back meanwhile")
+        func fetchingColumnCopyKeepsToTheFilteredRows() throws {
+            let clipboard = try #require(RecordingClipboard.current)
+            let grid = CommandGrid(TableRows.from(
+                queryRows: [[.text("1"), .text("alice"), .null], [.text("2"), .text("bob"), .text("private")]],
+                columns: ["id", "name", "body"],
+                columnTypes: [.integer(rawType: "INT"), .text(rawType: "TEXT"), .text(rawType: "TEXT")],
+                unloadedCells: [0: [2: 2_000_000]]
+            ))
+            grid.owner.loadableValues = [.existing(0): [2: .text("the whole body")]]
+            grid.owner.defersLoads = true
+            grid.model.setValueFilter(GridFixtureRows.nameFilter(["alice"]))
+            #expect(grid.model.rowCount == 1)
+            grid.commands.copyColumnValues(try #require(grid.model.columns.column(at: 2)))
+
+            grid.model.setValueFilter(GridValueFilterState())
+            grid.owner.finishLoads()
+
+            #expect(grid.model.rowCount == 2)
+            #expect(clipboard.text == nil)
+        }
+
+        @Test("A copy refused before any value is fetched leaves the clipboard as it was")
+        func refusedCopyKeepsTheClipboard() throws {
+            let clipboard = try #require(RecordingClipboard.current)
+            clipboard.writeText("copied before")
+            let grid = CommandGrid(
+                TableRows.from(
+                    queryRows: [[.text("1"), .null]],
+                    columns: ["id", "body"],
+                    columnTypes: [.integer(rawType: "INT"), .text(rawType: "TEXT")],
+                    unloadedCells: [0: [1: 2_000_000]]
+                ),
+                configuration: CommandGrid.editable(commands: [])
+            )
+            grid.selectCell(0, 1)
+
+            grid.controller.copy(nil)
+
+            #expect(grid.owner.loadRequests.isEmpty)
+            #expect(clipboard.text == "copied before")
+        }
+
+        // The grid reuses one controller across tabs (G4b), so a load in flight when the user switches would otherwise
+        // complete against the newly adopted model and copy its cells.
+        @Test("A deferred load that finishes after the grid adopts another model is dropped, not run against it")
+        func deferredLoadAfterAdoptIsDropped() throws {
+            let clipboard = try #require(RecordingClipboard.current)
+            let grid = CommandGrid(TableRows.from(
+                queryRows: [[.text("1"), .null]],
+                columns: ["id", "body"],
+                columnTypes: [.integer(rawType: "INT"), .text(rawType: "TEXT")],
+                unloadedCells: [0: [1: 2_000_000]]
+            ))
+            grid.host()
+            defer { grid.close() }
+            grid.owner.loadableValues = [.existing(0): [1: .text("A body")]]
+            grid.owner.defersLoads = true
+            grid.selectCell(0, 1)
+            grid.controller.copy(nil)
+            #expect(clipboard.text == nil)
+
+            let otherOwner = CommandGridOwner(TableRows.from(
+                queryRows: [[.text("1"), .text("B body")]],
+                columns: ["id", "body"],
+                columnTypes: [.integer(rawType: "INT"), .text(rawType: "TEXT")]
+            ))
+            let other = DataGridModel(configuration: CommandGrid.editable())
+            other.dataSource = otherOwner
+            other.actions = otherOwner
+            otherOwner.model = other
+            other.reloadRows()
+            other.setSelection(GridSelectionReducer.single(GridCoord(row: 0, displayColumn: 1)))
+            grid.controller.adopt(other)
+
+            grid.owner.finishLoads()
+
+            #expect(clipboard.text == nil)
+            withExtendedLifetime(otherOwner) {}
         }
 
         @Test("Copy Column Values copies every displayed value of the column, NULL spelled out")

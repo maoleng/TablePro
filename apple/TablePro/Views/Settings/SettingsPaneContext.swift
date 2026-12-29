@@ -26,7 +26,9 @@ internal final class SettingsWindowModels {
         editors: ThemeEditorWindows.shared
     )
 
-    internal private(set) lazy var account = AccountSettingsModel(services: .shared)
+    internal private(set) lazy var account = AccountSettingsModel(services: .shared, deviceKeys: accountKeys)
+
+    internal private(set) lazy var accountKeys = AccountKeysModel(environment: .live)
 }
 
 // A class, so a pane entry holding it compares equal across renders and keeps its body.

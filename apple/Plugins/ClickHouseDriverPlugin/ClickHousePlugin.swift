@@ -232,12 +232,18 @@ nonisolated final class ClickHousePluginDriver: PluginDatabaseDriver, @unchecked
 
     static let logger = Logger(subsystem: "com.TablePro", category: "ClickHousePluginDriver")
 
-    /// The columns the last schema read found under a kind other than DEFAULT, by name. It is the
-    /// driver's own record of what the server told it, because the kind has nowhere to ride on a
-    /// column definition and `generateModifyColumnSQL` is synchronous, so it cannot ask again.
-    var nonDefaultColumnKinds: Set<String> = []
-
     var serverVersion: String? { lock.withLock { _serverVersion } }
+
+    var serverIdentity: PluginServerIdentity? {
+        serverVersion.map(Self.identity(versionText:))
+    }
+
+    // `version()` is four numbers, which a vendor build can follow with its own name: "23.8.11.29.altinitystable".
+    static func identity(versionText: String) -> PluginServerIdentity {
+        let version = ClickHouseServerVersion(versionText).map { $0.components.map(String.init).joined(separator: ".") }
+        let reported = versionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return PluginServerIdentity(product: "ClickHouse", version: version, report: reported == version ? nil : reported)
+    }
 
     var serverProfile: ClickHouseServerProfile {
         get { lock.withLock { _serverProfile } }
@@ -312,10 +318,16 @@ nonisolated final class ClickHousePluginDriver: PluginDatabaseDriver, @unchecked
             session = URLSession(configuration: urlConfig, delegate: delegate, delegateQueue: nil)
         }
 
+        // The first request opens the connection and reads where a request naming no database lands, so the start
+        // costs one request fewer. Parallel requests would not save it: each opens its own HTTP/1.1 connection.
         let versionText: String?
+        let reportedDatabase: String?
         do {
-            let result = try await executeRaw("SELECT version()", requestTimeout: deadline.remainingSeconds())
+            let result = try await executeRaw(
+                ClickHouseServerProfile.openingQuery, requestTimeout: deadline.remainingSeconds()
+            )
             versionText = result.rows.first?.first?.asText
+            reportedDatabase = result.rows.first?[safe: 1]?.asText
         } catch {
             lock.withLock {
                 session?.invalidateAndCancel()
@@ -327,7 +339,6 @@ nonisolated final class ClickHousePluginDriver: PluginDatabaseDriver, @unchecked
 
         report(.preparingSession)
         let profile: ClickHouseServerProfile
-        let startingDatabase: String?
         do {
             let settings = try await probe(ClickHouseServerProfile.settingsProbeQuery, deadline: deadline)
             let catalog = try await probe(ClickHouseServerProfile.catalogProbeQuery, deadline: deadline)
@@ -336,20 +347,17 @@ nonisolated final class ClickHousePluginDriver: PluginDatabaseDriver, @unchecked
                 settings: settings.map { (columns: $0.columns, rows: $0.rows) },
                 catalogRow: catalog?.rows.first
             )
-            // A request naming no database runs in the user's default, which `ALTER USER ... DEFAULT DATABASE` moves,
-            // so the connect names the one it starts in on every request after it. Unread, nothing is reported.
-            startingDatabase = lock.withLock({ _currentDatabase.isEmpty })
-                ? try await probe("SELECT currentDatabase()", deadline: deadline)?.rows.first?.first?.asText
-                : nil
         } catch {
             disconnect()
             throw error
         }
+        // A request naming no database runs in the user's default, which `ALTER USER ... DEFAULT DATABASE` moves,
+        // so the connect names the one it starts in on every request after it. Unread, nothing is reported.
         lock.withLock {
             _serverVersion = versionText
             _serverProfile = profile
-            if let startingDatabase, !startingDatabase.isEmpty, _currentDatabase.isEmpty {
-                _currentDatabase = startingDatabase
+            if let reportedDatabase, !reportedDatabase.isEmpty, _currentDatabase.isEmpty {
+                _currentDatabase = reportedDatabase
             }
         }
 
@@ -662,26 +670,35 @@ nonisolated final class ClickHousePluginDriver: PluginDatabaseDriver, @unchecked
         readOnly: ClickHouseReadOnlyReason?,
         byteLimit: Int?
     ) async throws -> PluginQueryResult {
+        // The read runs in a task of its own, which this one's cancellation reaches only once the stream is abandoned,
+        // so a Stop reaches its request through the box instead, whether or not the request exists yet.
+        try Task.checkCancellation()
         let started = Date()
         let isOutputCut = OSAllocatedUnfairLock(initialState: false)
-        let stream = PluginRowStream.make { continuation, abort in
-            let streamTask = Task {
-                do {
-                    try await self.performBoundedStreamRows(
-                        query: query,
-                        rowCap: rowCap,
-                        readOnly: readOnly,
-                        byteLimit: byteLimit,
-                        isOutputCut: isOutputCut,
-                        continuation: continuation
-                    )
-                } catch {
-                    continuation.finish(throwing: error)
+        let requestBox = PluginURLSessionTaskBox()
+        let result = try await withTaskCancellationHandler {
+            let stream = PluginRowStream.make { continuation, abort in
+                let streamTask = Task {
+                    do {
+                        try await self.performBoundedStreamRows(
+                            query: query,
+                            rowCap: rowCap,
+                            readOnly: readOnly,
+                            byteLimit: byteLimit,
+                            isOutputCut: isOutputCut,
+                            requestBox: requestBox,
+                            continuation: continuation
+                        )
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
                 }
+                abort.onAbort { streamTask.cancel() }
             }
-            abort.onAbort { streamTask.cancel() }
+            return try await PluginBoundedStream.collect(stream, rowCap: rowCap, startedAt: started)
+        } onCancel: {
+            requestBox.cancel()
         }
-        let result = try await PluginBoundedStream.collect(stream, rowCap: rowCap, startedAt: started)
         guard isOutputCut.withLock({ $0 }) else { return result }
         return PluginQueryResult(
             columns: result.columns,
@@ -699,6 +716,7 @@ nonisolated final class ClickHousePluginDriver: PluginDatabaseDriver, @unchecked
         readOnly: ClickHouseReadOnlyReason?,
         byteLimit: Int?,
         isOutputCut: OSAllocatedUnfairLock<Bool>,
+        requestBox: PluginURLSessionTaskBox,
         continuation: AsyncThrowingStream<PluginStreamElement, Error>.Continuation
     ) async throws {
         let queryId = UUID().uuidString
@@ -720,6 +738,7 @@ nonisolated final class ClickHousePluginDriver: PluginDatabaseDriver, @unchecked
                     rowLimit: min(PluginRowBatcher.defaultRowLimit, rowCap + 1),
                     boundedOutputCut: isOutputCut,
                     byteLimit: byteLimit,
+                    requestBox: requestBox,
                     sink: .stream(continuation)
                 )
             } catch {
@@ -743,6 +762,7 @@ nonisolated final class ClickHousePluginDriver: PluginDatabaseDriver, @unchecked
         rowLimit: Int,
         boundedOutputCut: OSAllocatedUnfairLock<Bool>? = nil,
         byteLimit: Int? = nil,
+        requestBox: PluginURLSessionTaskBox? = nil,
         sink: ClickHouseRowSink
     ) async throws {
         var decoder = ClickHouseTabSeparatedRowDecoder()
@@ -782,7 +802,7 @@ nonisolated final class ClickHousePluginDriver: PluginDatabaseDriver, @unchecked
             return false
         }
 
-        let chunks = ClickHouseHTTPChunks(session: session, request: request)
+        let chunks = ClickHouseHTTPChunks(session: session, request: request, requestBox: requestBox)
         do {
             try await chunks.forEachChunk { chunk in
                 try Task.checkCancellation()
@@ -963,22 +983,33 @@ nonisolated final class ClickHousePluginDriver: PluginDatabaseDriver, @unchecked
     }
 
     private func clickhouseColumnDefinition(_ col: PluginColumnDefinition) -> String {
-        var dataType = col.dataType
-        if col.isNullable {
-            let upper = dataType.uppercased()
-            if !upper.hasPrefix("NULLABLE(") {
-                dataType = "Nullable(\(dataType))"
-            }
-        }
+        clickhouseColumnDefinition(col, dataType: clickhouseDataType(col), value: ClickHouseColumnValue(col)?.clause)
+    }
 
+    private func clickhouseColumnDefinition(_ col: PluginColumnDefinition, dataType: String, value: String?) -> String {
         var def = "\(quoteIdentifier(col.name)) \(dataType)"
-        if let defaultValue = col.defaultValue {
-            def += " DEFAULT \(defaultValue)"
+        if let value {
+            def += " \(value)"
         }
         if let comment = col.comment, !comment.isEmpty {
             def += " COMMENT '\(escapeStringLiteral(comment))'"
         }
         return def
+    }
+
+    // `system.columns` spells a nullable column's type `Nullable(…)`, so a column that stops allowing NULL still carries
+    // the wrapper in its type: `unwrapsNullable` takes it off.
+    private func clickhouseDataType(_ col: PluginColumnDefinition, unwrapsNullable: Bool = false) -> String {
+        let dataType = col.dataType
+        let wrapper = "Nullable("
+        let isWrapped = dataType.uppercased().hasPrefix(wrapper.uppercased()) && dataType.hasSuffix(")")
+        if col.isNullable, !isWrapped {
+            return "\(wrapper)\(dataType))"
+        }
+        if !col.isNullable, unwrapsNullable, isWrapped {
+            return String(dataType.dropFirst(wrapper.count).dropLast())
+        }
+        return dataType
     }
 
     // MARK: - ALTER TABLE DDL
@@ -987,31 +1018,45 @@ nonisolated final class ClickHousePluginDriver: PluginDatabaseDriver, @unchecked
         "ALTER TABLE \(quoteIdentifier(table)) ADD COLUMN \(clickhouseColumnDefinition(column))"
     }
 
-    /// A column whose kind is MATERIALIZED, EPHEMERAL or ALIAS has no default, so a statement that
-    /// gives it one converts it and its stored values stop being computed. The kind reaches the app
-    /// as `extra` and does not survive the round trip back into a column definition, so the driver
-    /// answers from what it read from `system.columns` itself.
-    func generateModifyColumnSQL(table: String, oldColumn: PluginColumnDefinition, newColumn: PluginColumnDefinition) -> String? {
-        if newColumn.defaultValue != nil, nonDefaultColumnKinds.contains(newColumn.name) {
-            Self.logger.warning("Refusing to set a default on a non-DEFAULT ClickHouse column kind")
-            return nil
-        }
+    /// The HTTP interface refuses a request that holds two statements, so each one is sent on its own.
+    func generateModifyColumnStatements(
+        table: String,
+        schema: String?,
+        oldColumn: PluginColumnDefinition,
+        newColumn: PluginColumnDefinition
+    ) -> [String]? {
         let tableName = quoteIdentifier(table)
+        let column = quoteIdentifier(newColumn.name)
         var stmts: [String] = []
         if oldColumn.name != newColumn.name {
-            stmts.append("ALTER TABLE \(tableName) RENAME COLUMN \(quoteIdentifier(oldColumn.name)) TO \(quoteIdentifier(newColumn.name))")
+            stmts.append("ALTER TABLE \(tableName) RENAME COLUMN \(quoteIdentifier(oldColumn.name)) TO \(column)")
+        }
+        let oldComment = oldColumn.comment ?? ""
+        let newComment = newColumn.comment ?? ""
+        let oldValue = ClickHouseColumnValue(oldColumn)
+        let newValue = ClickHouseColumnValue(newColumn)
+        let dataType = clickhouseDataType(newColumn, unwrapsNullable: oldColumn.isNullable)
+        // MODIFY COLUMN changes only the properties it spells out, so an omitted expression or comment stays, and one the
+        // edit leaves alone is not restated: the catalog hides a secret in it, which would be written back as `[HIDDEN]`.
+        var value = newValue == oldValue ? nil : newValue?.clause
+        var removed = newValue == nil ? oldValue?.keyword : nil
+        // There is no REMOVE EPHEMERAL, so the column passes through a DEFAULT, which can be removed.
+        if removed == ClickHouseColumnValue.keyword(for: .ephemeral) {
+            value = "DEFAULT defaultValueOfTypeName('\(escapeStringLiteral(dataType))')"
+            removed = "DEFAULT"
         }
         if oldColumn.dataType != newColumn.dataType || oldColumn.isNullable != newColumn.isNullable
-            || oldColumn.defaultValue != newColumn.defaultValue || oldColumn.comment != newColumn.comment {
-            stmts.append("ALTER TABLE \(tableName) MODIFY COLUMN \(clickhouseColumnDefinition(newColumn))")
+            || value != nil || (!newComment.isEmpty && oldComment != newComment) {
+            let definition = clickhouseColumnDefinition(newColumn, dataType: dataType, value: value)
+            stmts.append("ALTER TABLE \(tableName) MODIFY COLUMN \(definition)")
         }
-        // MODIFY COLUMN changes only the properties it spells out, so omitting the clause leaves the
-        // old default in place and the save reports a removal that never happened.
-        if oldColumn.defaultValue != nil, newColumn.defaultValue == nil {
-            let column = quoteIdentifier(newColumn.name)
-            stmts.append("ALTER TABLE \(tableName) MODIFY COLUMN \(column) REMOVE DEFAULT")
+        if let removed {
+            stmts.append("ALTER TABLE \(tableName) MODIFY COLUMN \(column) REMOVE \(removed)")
         }
-        return stmts.isEmpty ? nil : stmts.joined(separator: ";\n")
+        if !oldComment.isEmpty, newComment.isEmpty {
+            stmts.append("ALTER TABLE \(tableName) MODIFY COLUMN \(column) REMOVE COMMENT")
+        }
+        return stmts.isEmpty ? nil : stmts
     }
 
     func generateDropColumnSQL(table: String, columnName: String) -> String? {

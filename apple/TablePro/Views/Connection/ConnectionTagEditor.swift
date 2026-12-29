@@ -7,13 +7,15 @@ import AppKit
 import os
 import SwiftUI
 
-// Tags are a set the person names, so they edit as tokens: type to complete or create one, Delete to
-// remove one. The pull-down beside it keeps the tag colors, creation with a color and deletion.
+// Tags are a set the person names, so they edit as tokens: type to complete or create one, Delete to remove one. A
+// token's menu holds Finder's tag commands; the pull-down beside the field turns tags on and off.
 struct ConnectionTagEditor: View {
     @Binding var tagIds: [UUID]
+    // Rename asks for a name in a sheet, which is the window's to present.
+    let onRename: (ConnectionTag) -> Void
     @State private var allTags: [ConnectionTag] = []
-    @State private var showingCreateSheet = false
     @State private var pendingDeletion: TagDeletion?
+    @State private var focusRequest = 0
 
     private let tagStorage = TagStorage.shared
     private static let logger = Logger(subsystem: "com.TablePro", category: "ConnectionTagEditor")
@@ -27,34 +29,23 @@ struct ConnectionTagEditor: View {
             ConnectionTagTokenField(
                 tokens: selectedTags.map(\.name),
                 completions: allTags.map(\.name),
-                onChange: applyTokens
+                focusRequest: focusRequest,
+                menuTag: { name in allTags.first { $0.name == name } },
+                onChange: applyTokens,
+                onCommand: perform
             )
             tagMenu
         }
         .task { allTags = tagStorage.loadTags() }
-        .sheet(isPresented: $showingCreateSheet) {
-            CreateTagSheet { tagName, tagColor in
-                let tag = ConnectionTag(name: tagName.lowercased(), isPreset: false, color: tagColor)
-                try tagStorage.addTag(tag)
-                allTags = tagStorage.loadTags()
-                toggleOn(tag.id)
-            }
-        }
-        .alert(
-            pendingDeletion.map { String(format: String(localized: "Delete the tag “%@”?"), $0.tag.name) } ?? "",
-            isPresented: Binding(
-                get: { pendingDeletion != nil },
-                set: { if !$0 { pendingDeletion = nil } }
-            ),
-            presenting: pendingDeletion
-        ) { deletion in
-            Button(String(localized: "Delete"), role: .destructive) { deleteTag(deletion.tag) }
-            Button(String(localized: "Cancel"), role: .cancel) {}
-        } message: { deletion in
-            if deletion.connectionCount > 0 {
-                Text("It is removed from ^[\(deletion.connectionCount) connection](inflect: true). This cannot be undone.")
-            } else {
-                Text("No saved connection uses it. This cannot be undone.")
+        // A rename or delete in another window reaches these tokens, which resolve by id, before the next edit here.
+        .onReceive(AppEvents.shared.connectionUpdated) { _ in allTags = tagStorage.loadTags() }
+        .messageAlert($pendingDeletion) { deletion in
+            .command(
+                String(format: String(localized: "Delete the Tag “%@”?"), deletion.tag.name),
+                message: deletion.consequence,
+                verb: String(localized: "Delete")
+            ) {
+                deleteTag(deletion.tag)
             }
         }
     }
@@ -89,64 +80,18 @@ struct ConnectionTagEditor: View {
         }
     }
 
+    // AppKit on purpose: a SwiftUI menu drops a toggle's icon, and the tag's color is half of what the item says.
     private var tagMenu: some View {
-        Menu {
-            ForEach(allTags) { tag in
-                Button {
-                    toggle(tag)
-                } label: {
-                    HStack {
-                        Image(nsImage: Self.tagSymbol(tag.color))
-                        Text(tag.name)
-                        if tagIds.contains(tag.id) {
-                            Spacer()
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-
-            Divider()
-
-            Button {
-                showingCreateSheet = true
-            } label: {
-                Label("Create New Tag…", systemImage: "plus.circle")
-            }
-
-            if allTags.contains(where: { !$0.isPreset }) {
-                Divider()
-
-                Menu("Manage Tags") {
-                    ForEach(allTags.filter { !$0.isPreset }) { tag in
-                        Button(role: .destructive) {
-                            confirmDeletion(of: tag)
-                        } label: {
-                            Label("Delete “\(tag.name)”…", systemImage: "trash")
-                        }
-                    }
-                }
-            }
-        } label: {
-            Image(systemName: "tag")
-        }
-        .menuStyle(.button)
-        .buttonStyle(.borderless)
-        .menuIndicator(.visible)
+        TagPullDownButton(
+            tags: allTags,
+            selected: Set(tagIds),
+            onToggle: { tag in tagIds.contains(tag.id) ? toggleOff(tag.id) : toggleOn(tag.id) },
+            onNewTag: { focusRequest += 1 },
+            onDelete: { tag in confirmDeletion(of: tag) }
+        )
         .fixedSize()
         .help(Text("Choose Tags"))
-        // An icon-only pull-down publishes no name of its own.
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text("Choose Tags"))
         .accessibilityIdentifier("connection-form-tags")
-    }
-
-    private func toggle(_ tag: ConnectionTag) {
-        if tagIds.contains(tag.id) {
-            tagIds = tagIds.filter { $0 != tag.id }
-        } else {
-            toggleOn(tag.id)
-        }
     }
 
     private func toggleOn(_ id: UUID) {
@@ -154,6 +99,37 @@ struct ConnectionTagEditor: View {
         var ids = tagIds
         ids.append(id)
         tagIds = ids
+    }
+
+    private func toggleOff(_ id: UUID) {
+        tagIds = tagIds.filter { $0 != id }
+    }
+
+    private func perform(_ command: TagTokenCommand) {
+        allTags = tagStorage.loadTags()
+        switch command {
+        case .remove(let name):
+            guard let tag = allTags.first(where: { $0.name == name }) else { return }
+            toggleOff(tag.id)
+        case .setColor(let name, let color):
+            guard let tag = allTags.first(where: { $0.name == name }) else { return }
+            update(tag) { $0.color = color }
+        case .rename(let name):
+            guard let tag = allTags.first(where: { $0.name == name }) else { return }
+            onRename(tag)
+        case .delete(let name):
+            guard let tag = allTags.first(where: { $0.name == name }) else { return }
+            confirmDeletion(of: tag)
+        }
+    }
+
+    private func update(_ tag: ConnectionTag, _ change: (inout ConnectionTag) -> Void) {
+        do {
+            try tagStorage.updateTag(tag.id, change)
+        } catch {
+            AlertHelper.showError(error, title: String(format: String(localized: "Couldn't Change the Tag “%@”"), tag.name), window: NSApp.keyWindow)
+        }
+        allTags = tagStorage.loadTags()
     }
 
     // The tag goes from every connection at once and Cancel in the editor cannot bring it back.
@@ -167,78 +143,99 @@ struct ConnectionTagEditor: View {
         tagStorage.deleteTag(tag, clearingFrom: .shared)
         allTags = tagStorage.loadTags()
     }
-
-    // A menu draws a SwiftUI symbol as a template and drops its tint, so the colored tag is an image.
-    private static func tagSymbol(_ color: ConnectionColor) -> NSImage {
-        let configuration = NSImage.SymbolConfiguration(paletteColors: [NSColor(color.color)])
-        let image = NSImage(systemSymbolName: "tag.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(configuration) ?? NSImage()
-        image.isTemplate = false
-        return image
-    }
 }
 
 private struct TagDeletion {
     let tag: ConnectionTag
     let connectionCount: Int
+
+    var consequence: String {
+        guard connectionCount > 0 else { return String(localized: "No saved connection uses it. This cannot be undone.") }
+        return String(AttributedString(
+            localized: "It is removed from ^[\(connectionCount) connection](inflect: true). This cannot be undone."
+        ).characters)
+    }
 }
 
-// MARK: - Create Tag Sheet
+// A pull-down whose items carry a checkmark for a tag on this connection and the tag's color, as Finder's Tags menu does.
+private struct TagPullDownButton: NSViewRepresentable {
+    let tags: [ConnectionTag]
+    let selected: Set<UUID>
+    let onToggle: (ConnectionTag) -> Void
+    let onNewTag: () -> Void
+    let onDelete: (ConnectionTag) -> Void
 
-private struct CreateTagSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var tagName: String = ""
-    @State private var tagColor: ConnectionColor = .gray
-    @State private var errorMessage: String?
-    // Throws on a name the library holds, so the sheet stays open instead of applying the old tag's colour.
-    let onSave: (String, ConnectionColor) throws -> Void
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
 
-    var body: some View {
-        VStack(spacing: 16) {
-            Text("Create New Tag")
-                .font(.headline)
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: true)
+        button.isBordered = false
+        button.setAccessibilityLabel(String(localized: "Choose Tags"))
+        return button
+    }
 
-            TextField("Tag name", text: $tagName)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 200)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Color")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                ColorPaletteView(selectedColor: $tagColor, includesNone: false, size: .compact)
-            }
-
-            if let errorMessage {
-                NoticeLabel(errorMessage, severity: .error)
-                    .font(.caption)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            HStack {
-                Button("Cancel") {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Button("Create") {
-                    do {
-                        try onSave(tagName, tagColor)
-                        dismiss()
-                    } catch {
-                        errorMessage = error.localizedDescription
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(tagName.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        context.coordinator.onToggle = onToggle
+        context.coordinator.onNewTag = onNewTag
+        context.coordinator.onDelete = onDelete
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let title = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        title.image = NSImage(systemSymbolName: "tag", accessibilityDescription: String(localized: "Choose Tags"))
+        menu.addItem(title)
+        for tag in tags {
+            let item = NSMenuItem(title: tag.name, action: #selector(Coordinator.toggle(_:)), keyEquivalent: "")
+            item.target = context.coordinator
+            item.representedObject = tag
+            item.state = selected.contains(tag.id) ? .on : .off
+            item.setInformativeImage(ConnectionLibrarySymbols.tagImage(for: tag.color))
+            menu.addItem(item)
         }
-        .padding(20)
-        .frame(width: 300)
-        .onChange(of: tagName) { _ in errorMessage = nil }
-        .onExitCommand {
-            dismiss()
+        menu.addItem(.separator())
+        let newTag = NSMenuItem(title: String(localized: "New Tag…"), action: #selector(Coordinator.newTag(_:)), keyEquivalent: "")
+        newTag.target = context.coordinator
+        menu.addItem(newTag)
+        // A tag no connection here carries can still be deleted, with its usage count asked first.
+        let custom = tags.filter { !$0.isPreset }
+        if !custom.isEmpty {
+            let deleteItem = NSMenuItem(title: String(localized: "Delete Tag"), action: nil, keyEquivalent: "")
+            let submenu = NSMenu()
+            for tag in custom {
+                let item = NSMenuItem(
+                    title: String(format: String(localized: "%@…"), tag.name),
+                    action: #selector(Coordinator.delete(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = context.coordinator
+                item.representedObject = tag
+                submenu.addItem(item)
+            }
+            deleteItem.submenu = submenu
+            menu.addItem(deleteItem)
+        }
+        button.menu = menu
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onToggle: (ConnectionTag) -> Void = { _ in }
+        var onNewTag: () -> Void = {}
+        var onDelete: (ConnectionTag) -> Void = { _ in }
+
+        @objc func delete(_ sender: NSMenuItem) {
+            guard let tag = sender.representedObject as? ConnectionTag else { return }
+            onDelete(tag)
+        }
+
+        @objc func toggle(_ sender: NSMenuItem) {
+            guard let tag = sender.representedObject as? ConnectionTag else { return }
+            onToggle(tag)
+        }
+
+        @objc func newTag(_ sender: NSMenuItem) {
+            onNewTag()
         }
     }
 }
@@ -249,7 +246,7 @@ private struct CreateTagSheet: View {
 
         var body: some View {
             VStack(spacing: 20) {
-                ConnectionTagEditor(tagIds: $tagIds)
+                ConnectionTagEditor(tagIds: $tagIds, onRename: { _ in })
                 Text("Selected: \(tagIds.count)")
             }
             .padding()

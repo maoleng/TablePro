@@ -10,8 +10,10 @@ struct PluginDetailPage: View {
 
     var body: some View {
         Form {
-            Section {
-                PluginHeaderCard(iconName: entry.pluginIconName, name: entry.name, detail: headerDetail)
+            if !headerDetail.isEmpty {
+                Section {
+                    PluginDescriptionRow(iconName: entry.pluginIconName, detail: headerDetail)
+                }
             }
 
             PluginStatusSection(
@@ -44,6 +46,9 @@ struct PluginDetailPage: View {
                 LabeledContent(String(localized: "Bundle ID")) {
                     Text(verbatim: entry.id)
                         .textSelection(.enabled)
+                }
+                if entry.source == .userInstalled {
+                    PluginLocationRow(url: entry.url)
                 }
             }
 
@@ -116,28 +121,50 @@ struct PluginLoadedInstance {
     }
 }
 
-struct PluginHeaderCard: View {
+// The page's first row: the window title already names the plugin, so the row holds only its icon and what it does.
+struct PluginDescriptionRow: View {
     let iconName: String
-    let name: String
     let detail: String
 
     var body: some View {
-        HStack(spacing: 12) {
-            PluginIconView(name: iconName, size: 32)
+        Label {
+            Text(verbatim: detail)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            PluginIconView(name: iconName, size: 20)
                 .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: name)
-                    .font(.headline)
-                if !detail.isEmpty {
-                    Text(verbatim: detail)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 0)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+// Where the plugin is on disk, with Show in Finder.
+struct PluginLocationRow: View {
+    let url: URL
+    @EnvironmentObject private var model: ExtensionsPaneModel
+
+    var body: some View {
+        LabeledContent {
+            Button {
+                model.showInFinder(url)
+            } label: {
+                Image(systemName: "arrow.forward")
+                    .iconControlArea()
+            }
+            .buttonStyle(.borderless)
+            .help(String(localized: "Show in Finder"))
+            .accessibilityLabel(String(localized: "Show in Finder"))
+        } label: {
+            Text("Location")
+            Text(verbatim: location)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(location)
+        }
+    }
+
+    private var location: String {
+        (url.path as NSString).abbreviatingWithTildeInPath
     }
 }
 
@@ -186,7 +213,7 @@ struct PluginStatusSection: View {
                     }
                 case .staged:
                     LabeledContent {
-                        Button(String(localized: "Relaunch")) {
+                        Button(UpdateStatus.installActionTitle) {
                             UpdateCenter.shared.relaunch()
                         }
                     } label: {

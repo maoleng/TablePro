@@ -6,6 +6,13 @@ name: Release Windows
 # as a pull request to microsoft/winget-pkgs. Run by dispatch, it builds, checks, installs, updates
 # and starts the packages as a tag does and publishes nothing. windows/RELEASING.md has the steps.
 #
+# With store=true, the dispatch builds with the Microsoft Store identity from WINDOWS_STORE_NAME and
+# WINDOWS_STORE_PUBLISHER: the bundle is an artifact to upload to Partner Center. The Store re-signs
+# the package, so signing vars are not checked and no GitHub release is published.
+#
+# POSTHOG_PROJECT_KEY, a repository variable the macOS and Linux releases use too, is the public key
+# the packages send usage data with (windows/docs/decisions/0062-usage-data.md).
+#
 # Signing uses Azure Artifact Signing through OpenID Connect, in the windows-release environment.
 # It runs once these repository variables are set, and the packages stay unsigned without them:
 # WINDOWS_SIGNING_ENDPOINT: the signing account's regional endpoint, https://<region>.codesigning.azure.net/.
@@ -19,6 +26,10 @@ name: Release Windows
 # The windows-winget environment, deploying from windows-v* tags with a required reviewer, holds
 # WINGET_TOKEN: a classic token with the public_repo scope, from an account outside TableProApp whose
 # only use is its fork of winget-pkgs.
+#
+# A Store build needs two more repository variables:
+# WINDOWS_STORE_NAME: the Store's Package/Identity/Name, such as TablePro.TablePro.
+# WINDOWS_STORE_PUBLISHER: the Store's Package/Identity/Publisher, a CN=<GUID> from Partner Center.
 
 on:
   push:
@@ -31,6 +42,11 @@ on:
         type: string
       sign:
         description: Sign the bundle; the windows-release environment has to allow main
+        required: false
+        type: boolean
+        default: false
+      store:
+        description: Build for the Microsoft Store; the bundle is an artifact to upload to Partner Center
         required: false
         type: boolean
         default: false
@@ -57,7 +73,17 @@ jobs:
       channel: ${{ steps.check.outputs.channel }}
       appinstaller: ${{ steps.check.outputs.appinstaller }}
       sign: ${{ steps.check.outputs.sign }}
+      store: ${{ steps.check.outputs.store }}
+      identity-name: ${{ steps.check.outputs.identity-name }}
     steps:
+      - name: The PostHog key is set
+        env:
+          POSTHOG_KEY: ${{ vars.POSTHOG_PROJECT_KEY }}
+        run: |
+          if [ -z "$POSTHOG_KEY" ]; then
+            echo "::error::Set the POSTHOG_PROJECT_KEY repository variable, the PostHog project key the packages send usage data to"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -69,10 +95,13 @@ jobs:
           TAG: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_SIGN: ${{ inputs.sign }}
+          INPUT_STORE: ${{ inputs.store }}
           WINDOWS_SIGNING_ENDPOINT: ${{ vars.WINDOWS_SIGNING_ENDPOINT }}
           WINDOWS_SIGNING_ACCOUNT: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
           WINDOWS_SIGNING_PROFILE: ${{ vars.WINDOWS_SIGNING_PROFILE }}
           WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
+          WINDOWS_STORE_NAME: ${{ vars.WINDOWS_STORE_NAME }}
+          WINDOWS_STORE_PUBLISHER: ${{ vars.WINDOWS_STORE_PUBLISHER }}
         run: |
           if [ "$EVENT" = push ]; then
             version="${TAG#windows-v}"
@@ -91,18 +120,38 @@ jobs:
           echo "$found" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-          missing=()
-          for name in WINDOWS_SIGNING_ENDPOINT WINDOWS_SIGNING_ACCOUNT WINDOWS_SIGNING_PROFILE WINDOWS_PUBLISHER; do
-            [ -n "${!name}" ] || missing+=("$name")
-          done
+          store=false
+          identity_name=TablePro
+          if [ "$EVENT" != push ] && [ "$INPUT_STORE" = true ]; then
+            store=true
+            if [ -z "$WINDOWS_STORE_NAME" ] || [ -z "$WINDOWS_STORE_PUBLISHER" ]; then
+              echo "::error::A Store build needs WINDOWS_STORE_NAME and WINDOWS_STORE_PUBLISHER (windows/RELEASING.md, Microsoft Store)"
+              exit 1
+            fi
+            identity_name="$WINDOWS_STORE_NAME"
+            # Store requires revision 0; the .99 convention is for the GitHub Releases channel only.
+            package="$(echo "$found" | sed -n 's/^package=//p')"
+            echo "package=${package%.*}.0" >> "$GITHUB_OUTPUT"
+          fi
+          echo "store=$store" >> "$GITHUB_OUTPUT"
+          echo "identity-name=$identity_name" >> "$GITHUB_OUTPUT"
+
           sign=false
-          if [ ${#missing[@]} -eq 4 ]; then
-            echo "::notice::Signing is not set up, so the packages stay unsigned and nothing is published (windows/RELEASING.md, Setup)"
-          elif [ ${#missing[@]} -gt 0 ]; then
-            echo "::error::Signing is half set up: set ${missing[*]}"
-            exit 1
-          elif [ "$EVENT" = push ] || [ "$INPUT_SIGN" = true ]; then
-            sign=true
+          if [ "$store" = true ]; then
+            echo "::notice::Store build: the Store re-signs the package, so signing is skipped"
+          else
+            missing=()
+            for name in WINDOWS_SIGNING_ENDPOINT WINDOWS_SIGNING_ACCOUNT WINDOWS_SIGNING_PROFILE WINDOWS_PUBLISHER; do
+              [ -n "${!name}" ] || missing+=("$name")
+            done
+            if [ ${#missing[@]} -eq 4 ]; then
+              echo "::notice::Signing is not set up, so the packages stay unsigned and nothing is published (windows/RELEASING.md, Setup)"
+            elif [ ${#missing[@]} -gt 0 ]; then
+              echo "::error::Signing is half set up: set ${missing[*]}"
+              exit 1
+            elif [ "$EVENT" = push ] || [ "$INPUT_SIGN" = true ]; then
+              sign=true
+            fi
           fi
           echo "sign=$sign" >> "$GITHUB_OUTPUT"
 
@@ -135,6 +184,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       PACKAGE: ${{ needs.version.outputs.package }}
       ARCHITECTURE: ${{ matrix.architecture }}
+      STORE: ${{ needs.version.outputs.store }}
     defaults:
       run:
         shell: pwsh
@@ -142,7 +192,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
           targets: ${{ matrix.target }}
@@ -154,17 +204,44 @@ jobs:
       - name: Set the package's version and publisher
         env:
           PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
+          STORE: ${{ needs.version.outputs.store }}
+          STORE_NAME: ${{ vars.WINDOWS_STORE_NAME }}
+          STORE_PUBLISHER: ${{ vars.WINDOWS_STORE_PUBLISHER }}
         run: |
           $path = Resolve-Path windows/src/TablePro.App/Package.appxmanifest
           [xml]$manifest = Get-Content -Raw $path
           $manifest.Package.Identity.Version = $env:PACKAGE
-          if ($env:PUBLISHER) { $manifest.Package.Identity.Publisher = $env:PUBLISHER }
+          if ($env:STORE -eq 'true') {
+            $manifest.Package.Identity.Name = $env:STORE_NAME
+            $manifest.Package.Identity.Publisher = $env:STORE_PUBLISHER
+            $manifest.Package.Properties.PublisherDisplayName = 'TablePro'
+            # The CLI entry's AppListEntry="none" needs a HeadlessAppBypass waiver the account does not have.
+            $nsm = New-Object Xml.XmlNamespaceManager $manifest.NameTable
+            $nsm.AddNamespace('uap', 'http://schemas.microsoft.com/appx/manifest/uap/windows10')
+            foreach ($app in $manifest.Package.Applications.Application) {
+              $ve = $app.SelectSingleNode('uap:VisualElements', $nsm)
+              if ($ve -and $ve.HasAttribute('AppListEntry') -and $ve.AppListEntry -eq 'none') {
+                $ve.RemoveAttribute('AppListEntry')
+              }
+            }
+          } elseif ($env:PUBLISHER) {
+            $manifest.Package.Identity.Publisher = $env:PUBLISHER
+          }
           $manifest.Save($path)
+      # No cache here, so build.rs builds libghostty-vt with Zig from the checked tarballs, about 3.5 minutes per
+      # architecture (core ADR 0132).
+      - name: Fetch libghostty-vt's sources and Zig
+        run: | # zizmor: ignore[github-env] the paths are in the workspace
+          scripts/ghostty-vt/fetch.ps1 | Add-Content -Encoding utf8 $env:GITHUB_ENV
+          if ($LASTEXITCODE) { throw "fetch.ps1 failed with $LASTEXITCODE" }
       - name: Build the MSIX
         working-directory: windows
+        env:
+          POSTHOG_KEY: ${{ vars.POSTHOG_PROJECT_KEY }}
         run: >-
           dotnet publish src/TablePro.App -c Release -r ${{ matrix.rid }} -p:Platform=${{ matrix.platform }}
-          "-p:Version=$env:VERSION" -p:WindowsPackageType=MSIX -p:GenerateAppxPackageOnBuild=true
+          "-p:Version=$env:VERSION" "-p:PostHogProjectKey=$env:POSTHOG_KEY"
+          -p:WindowsPackageType=MSIX -p:GenerateAppxPackageOnBuild=true
           "-p:AppxPackageDir=$env:RUNNER_TEMP/packages/"
       - name: The package's identity, floor and dependencies
         run: |
@@ -185,6 +262,11 @@ jobs:
           }
           # Native AOT leaves no IL assembly beside the executable.
           if (Test-Path (Join-Path $layout TablePro.dll)) { throw 'TablePro.dll is in the package: the app was not compiled ahead of time' }
+          # The terminal's pseudo console host; libghostty-vt is linked into the core, never a DLL of its own.
+          foreach ($hostFile in 'conpty.dll', "$env:ARCHITECTURE\OpenConsole.exe") {
+            if (-not (Test-Path (Join-Path $layout $hostFile))) { throw "The package lacks $hostFile" }
+          }
+          if (Get-ChildItem -Recurse -Path $layout -Filter 'ghostty-vt*.dll') { throw 'The package carries a ghostty-vt DLL' }
           # Self-contained: no Windows App SDK or VCLibs framework package to install first.
           $frameworks = @($manifest.Package.Dependencies.PackageDependency | ForEach-Object Name)
           if ($frameworks) { throw "The package depends on $($frameworks -join ', ')" }
@@ -218,6 +300,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PACKAGE: ${{ needs.version.outputs.package }}
+      STORE: ${{ needs.version.outputs.store }}
     defaults:
       run:
         shell: pwsh
@@ -275,6 +358,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       # Next to the bundle on the release; its Uri is the channel's file, so an install from it follows the channel.
       - name: Write the App Installer file
+        if: env.STORE != 'true'
         shell: bash
         env:
           APPINSTALLER: ${{ needs.version.outputs.appinstaller }}
@@ -291,7 +375,7 @@ jobs:
           path: |
             release/*.msixbundle
             release/*.appinstaller
-          if-no-files-found: error
+          if-no-files-found: warn
 
   # Windows Server 2022 (build 20348) is the oldest Windows a hosted runner has; the app's floor is 1809 (17763).
   install:
@@ -347,13 +431,21 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Export-Certificate -Cert $certificate -FilePath "$env:RUNNER_TEMP\test.cer" | Out-Null
           Import-Certificate -FilePath "$env:RUNNER_TEMP\test.cer" -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
+      # These packages carry the PostHog key, and a runner is nobody's use of the app.
+      - name: Turn usage data off by policy
+        shell: pwsh
+        run: |
+          $policy = New-Item -Force HKLM:\SOFTWARE\Policies\TablePro\TablePro
+          $policy | New-ItemProperty -Name UsageDataAllowed -PropertyType DWord -Value 0 | Out-Null
       - name: Install the bundle
         id: install
         shell: powershell
+        env:
+          IDENTITY_NAME: ${{ needs.version.outputs.identity-name }}
         run: |
           $build = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild
           Add-AppxPackage -Path (Get-ChildItem release\*.msixbundle).FullName
-          $package = Get-AppxPackage -Name TablePro
+          $package = Get-AppxPackage -Name $env:IDENTITY_NAME
           "$($package.PackageFullName) on $((Get-CimInstance Win32_OperatingSystem).Caption), build $build"
           if ("$($package.Architecture)" -ne '${{ matrix.architecture }}') { throw "Installed $($package.Architecture)" }
           [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "family=$($package.PackageFamilyName)`n")
@@ -385,7 +477,7 @@ jobs:
   winget:
     name: winget manifest
     needs: [version, bundle, install]
-    if: needs.version.outputs.channel == 'stable'
+    if: needs.version.outputs.channel == 'stable' && needs.version.outputs.store != 'true'
     runs-on: windows-2025
     timeout-minutes: 20
     env:
@@ -451,6 +543,7 @@ jobs:
   channels:
     name: Channel files
     needs: [version, bundle, install]
+    if: needs.version.outputs.store != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:

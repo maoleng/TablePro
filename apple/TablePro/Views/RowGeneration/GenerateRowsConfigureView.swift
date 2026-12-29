@@ -11,27 +11,29 @@ internal struct GenerateRowsConfigureView: View {
     internal var body: some View {
         VStack(spacing: 0) {
             runSettings
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
+                .padding(.bottom, 12)
             Divider()
             HStack(spacing: 0) {
                 GenerateRowsColumnList(session: session)
-                    .frame(width: 260)
+                    .frame(minWidth: 220, idealWidth: 260, maxWidth: 320)
                 Divider()
                 if let column = session.selectedColumn {
                     GenerateRowsColumnOptions(session: session, column: column)
                         .id(column.name)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    Text(String(localized: "Select a column"))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    StatePane(.unavailable(PaneState.Unavailable(
+                        title: String(localized: "No Column Selected"),
+                        message: String(localized: "Select a column to choose how its values are made."),
+                        systemImage: "tablecells"
+                    )))
                 }
             }
             .frame(maxHeight: .infinity)
             Divider()
             GenerateRowsPreviewView(session: session)
-                .frame(height: 170)
+                .frame(minHeight: 120, idealHeight: GenerateRowsPreviewView.fittingHeight)
+                .frame(maxHeight: GenerateRowsPreviewView.fittingHeight)
         }
     }
 
@@ -42,7 +44,8 @@ internal struct GenerateRowsConfigureView: View {
                 TextField(String(localized: "Rows"), value: $session.settings.rowCount, format: .number)
                     .textFieldStyle(.roundedBorder)
                     .labelsHidden()
-                    .frame(width: 110)
+                    .frame(minWidth: 80, idealWidth: 110)
+                    .fixedSize()
                     .accessibilityLabel(String(localized: "Rows"))
                     .accessibilityIdentifier("generate-rows-count")
             }
@@ -51,7 +54,8 @@ internal struct GenerateRowsConfigureView: View {
                 TextField(String(localized: "Seed"), value: $session.settings.seed, format: .number.grouping(.never))
                     .textFieldStyle(.roundedBorder)
                     .labelsHidden()
-                    .frame(width: 110)
+                    .frame(minWidth: 80, idealWidth: 110)
+                    .fixedSize()
                     .accessibilityLabel(String(localized: "Seed"))
                     .accessibilityIdentifier("generate-rows-seed")
                 Button {
@@ -65,7 +69,8 @@ internal struct GenerateRowsConfigureView: View {
             Text(String(localized: "The same seed and settings give the same rows."))
                 .font(.callout)
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
     }
@@ -100,6 +105,7 @@ internal struct GenerateRowsColumnList: View {
             }
         }
         .listStyle(.inset)
+        .accessibilityLabel(String(localized: "Columns"))
         .accessibilityIdentifier("generate-rows-columns")
     }
 }

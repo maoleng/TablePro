@@ -24,6 +24,9 @@ internal final class TypesensePluginDriver: PluginDatabaseDriver, @unchecked Sen
     var connection: TypesenseConnection? { lock.withLock { _connection } }
 
     var serverVersion: String? { connection?.serverVersion }
+    var serverIdentity: PluginServerIdentity? {
+        connection.map { PluginServerIdentity(product: "Typesense", version: $0.serverVersion) }
+    }
 
     var supportsTransactions: Bool { false }
 
@@ -139,7 +142,7 @@ internal final class TypesensePluginDriver: PluginDatabaseDriver, @unchecked Sen
             fields: collection.fieldsByName
         )
         let body = TypesenseQueryBuilder.countBody(collection: table, filterBy: filterBy)
-        return try await connection.multiSearch([body]).first?["found"] as? Int
+        return try await connection.multiSearch([body]).results.first?["found"] as? Int
     }
 
     func fetchTableDDL(table: String, schema: String?) async throws -> String {
@@ -157,8 +160,7 @@ internal final class TypesensePluginDriver: PluginDatabaseDriver, @unchecked Sen
             rowCount: Int64(collection.numDocuments),
             comment: collection.defaultSortingField.map {
                 String(format: String(localized: "Default sorting field: %@"), $0)
-            },
-            engine: "Typesense"
+            }
         )
     }
 

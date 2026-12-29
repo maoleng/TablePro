@@ -1,5 +1,8 @@
 use chrono::{DateTime, Days, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
-use tablepro_core::value::{OffsetTimestamp, SqlDecimal, SqlTime, Temporal, UndecodableReason, UndecodedValue, Value};
+use tablepro_core::value::{
+    OffsetTimestamp, SqlDecimal, SqlTime, Temporal, UndecodableReason, UndecodedValue, Value, ValueRef,
+};
+use tablepro_core::{ReadEmitter, ResultBatch};
 use tiberius::time::{Date, DateTime as TdsDateTime, DateTime2, DateTimeOffset, SmallDateTime, Time};
 use tiberius::{ColumnData, ColumnType as TdsType, Row};
 
@@ -21,6 +24,36 @@ pub(crate) fn decode_row(row: &Row) -> Vec<Value> {
         .collect()
 }
 
+// Returns whether the batch is full.
+pub(crate) fn push_row(row: &Row, batch: &mut ResultBatch) -> bool {
+    for (index, (column, data)) in row.cells().enumerate() {
+        match borrowed(data) {
+            Some(value) => batch.push(index, value),
+            None => batch.push_value(index, decode_cell(data, column.column_type())),
+        }
+    }
+    batch.end_row()
+}
+
+// The emitter takes cells by reference only, so a kind the batch keeps whole is copied there.
+pub(crate) fn push_cells(row: &Row, emitter: &mut ReadEmitter<'_>) {
+    for (index, (column, data)) in row.cells().enumerate() {
+        match borrowed(data) {
+            Some(value) => emitter.push(index, value),
+            None => emitter.push_value(index, decode_cell(data, column.column_type())),
+        }
+    }
+}
+
+// Text and bytes go into a batch from the row, as `decode_cell` would give them.
+fn borrowed<'a>(data: &'a ColumnData<'static>) -> Option<ValueRef<'a>> {
+    match data {
+        ColumnData::String(Some(text)) => Some(ValueRef::Text(text)),
+        ColumnData::Binary(Some(bytes)) => Some(ValueRef::Bytes(bytes)),
+        _ => None,
+    }
+}
+
 /// One cell, exactly. A NULL is the only thing that reads as `Null`; a
 /// value the driver cannot represent says so instead.
 pub(crate) fn decode_cell(data: &ColumnData<'static>, wire_type: TdsType) -> Value {
@@ -37,6 +70,12 @@ pub(crate) fn decode_cell(data: &ColumnData<'static>, wire_type: TdsType) -> Val
             _ => Value::Float64(real),
         }),
         ColumnData::String(value) => value.as_ref().map(|text| Value::Text(text.to_string())),
+        // A lone surrogate, or a byte the code page leaves undefined, that the
+        // login asks tiberius to hand over as is (login.rs).
+        ColumnData::UndecodedString(_) => Some(Value::Undecodable(Box::new(UndecodedValue {
+            type_name: type_name.to_owned(),
+            reason: UndecodableReason::InvalidEncoding,
+        }))),
         ColumnData::Guid(value) => value.map(Value::Uuid),
         // CLR types such as geography and hierarchyid arrive as their
         // serialised bytes.
@@ -209,6 +248,32 @@ mod tests {
             .signed_duration_since(NaiveDate::from_ymd_opt(1, 1, 1).unwrap())
             .num_days();
         Date::new(u32::try_from(days).unwrap())
+    }
+
+    #[test]
+    fn undecoded_text_is_undecodable_and_a_stored_replacement_character_is_text() {
+        let undecoded = ColumnData::UndecodedString(Cow::Borrowed(&[0x00, 0xD8]));
+        let stored = ColumnData::String(Some(Cow::Borrowed("A\u{FFFD}B")));
+
+        for wire_type in [
+            TdsType::BigChar,
+            TdsType::BigVarChar,
+            TdsType::Text,
+            TdsType::NVarchar,
+            TdsType::NText,
+            TdsType::SSVariant,
+        ] {
+            assert!(
+                matches!(
+                    decode_cell(&undecoded, wire_type),
+                    Value::Undecodable(value) if value.reason == UndecodableReason::InvalidEncoding
+                ),
+                "{wire_type:?}"
+            );
+            assert!(borrowed(&undecoded).is_none());
+            assert_eq!(decode_cell(&stored, wire_type), Value::Text("A\u{FFFD}B".to_owned()));
+            assert_eq!(borrowed(&stored), Some(ValueRef::Text("A\u{FFFD}B")));
+        }
     }
 
     #[test]

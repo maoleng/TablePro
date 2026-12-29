@@ -70,14 +70,18 @@ struct ExtensionsPaneModelTests {
         PluginManager(builtInPluginsURL: nil, userPluginsDir: root.appendingPathComponent("Plugins", isDirectory: true))
     }
 
-    private func makeContext(_ navigation: SettingsNavigationModel, registry: OfflineRegistry) -> SettingsPaneContext {
+    private func makeContext(
+        _ navigation: SettingsNavigationModel,
+        registry: OfflineRegistry,
+        presentError: @escaping (String, String) -> Void = { _, _ in }
+    ) -> SettingsPaneContext {
         SettingsPaneContext(
             pane: .plugins,
             settings: AppSettingsManager.shared,
             navigation: navigation,
             models: SettingsWindowModels(),
             registryClient: registry.client,
-            presentError: { _, _ in }
+            presentError: presentError
         )
     }
 
@@ -218,6 +222,50 @@ struct ExtensionsPaneModelTests {
         #expect(ExtensionsPaneModel.installableFiles(urls).map(\.lastPathComponent) == ["a.zip", "b.TablePlugin"])
     }
 
+    @Test("A catalog that can't be read says so, and trying again brings it in")
+    func catalogFailureIsShownUntilARetryWorks() async throws {
+        let defaults = try EphemeralDefaults()
+        let url = try #require(URL(string: "https://registry.invalid/\(UUID().uuidString)/plugins/v3.json"))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RegistryStubProtocol.self]
+        let client = SignedRegistryManifest.client(
+            manifestURL: url,
+            session: URLSession(configuration: configuration),
+            defaults: defaults.defaults
+        )
+        let model = ExtensionsPaneModel(manager: makeManager(), registryClient: client)
+        #expect(model.catalog == .loading)
+
+        await model.loadCatalog()
+        #expect(model.catalog == .failed)
+
+        await model.retryCatalog()
+        #expect(model.catalog == .failed)
+
+        try RegistryStubProtocol.enqueueSigned([(200, SignedRegistryManifest.manifest())], at: url)
+        await model.retryCatalog()
+        #expect(model.catalog == .loaded)
+    }
+
+    @Test("A picked file that can't install says why, and a cancelled pick says nothing")
+    func unusablePickIsReported() throws {
+        let registry = try OfflineRegistry()
+        let model = ExtensionsPaneModel(manager: makeManager(), registryClient: registry.client)
+        let navigation = SettingsNavigationModel(initial: .root(.plugins), isRouteAvailable: { _ in true })
+        var messages: [String] = []
+        let context = makeContext(navigation, registry: registry) { messages.append($1) }
+
+        model.installPicked(.failure(CocoaError(.userCancelled)), context: context)
+        #expect(messages.isEmpty)
+
+        let unreadable = CocoaError(.fileReadNoPermission)
+        model.installPicked(.failure(unreadable), context: context)
+        #expect(messages == [unreadable.localizedDescription])
+
+        model.installPicked(.success([URL(fileURLWithPath: "/tmp/notes.txt")]), context: context)
+        #expect(messages.count == 2)
+    }
+
     @Test("A reveal asked for before the plugin loaded opens its page once the plugin is listed")
     func revealBeforeLoadFinishes() async throws {
         let manager = makeManager()
@@ -353,5 +401,104 @@ struct ExtensionsPaneModelTests {
             let declared = PluginManager.declaredDisplayName(in: PluginManager.infoPlist(at: url))
             #expect(declared == principal.pluginName, "\(url.lastPathComponent)")
         }
+    }
+
+    private func registryPlugin(_ id: String, name: String? = nil, typeIds: [String] = [], formatIds: [String] = []) -> RegistryPlugin {
+        RegistryPlugin(id: id, name: name ?? id, databaseTypeIds: typeIds, exportFormatIds: formatIds, releases: [])
+    }
+
+    private func release(_ version: String) -> RegistryRelease {
+        RegistryRelease(
+            version: version,
+            build: 1,
+            channel: "stable",
+            pluginKit: 1,
+            minimumSystemVersion: "13.0",
+            url: "https://example.invalid/p.zip",
+            sha256: ""
+        )
+    }
+
+    private func available(
+        _ plugins: [RegistryPlugin],
+        installed: Set<String> = [],
+        rejected: [RejectedPlugin] = [],
+        newestRelease: (RegistryPlugin) throws -> RegistryRelease
+    ) -> [ExtensionsAvailableRow] {
+        ExtensionsPaneModel.availableRows(
+            manifest: RegistryManifest(schemaVersion: RegistryManifest.supportedSchemaVersion, plugins: plugins),
+            installedIds: installed,
+            rejected: rejected,
+            newestRelease: newestRelease
+        )
+    }
+
+    @Test("The catalog lists registry plugins this Mac does not have, sorted by name, with their newest version")
+    func catalogListsMissingPlugins() {
+        let rows = available(
+            [
+                registryPlugin("com.tablepro.oracle", name: "Oracle", typeIds: ["Oracle"]),
+                registryPlugin("com.tablepro.duckdb", name: "DuckDB", typeIds: ["DuckDB"]),
+                registryPlugin("com.tablepro.xlsx", name: "Excel", formatIds: ["xlsx"]),
+            ],
+            installed: ["com.tablepro.oracle"]
+        ) { _ in release("2.1.0") }
+
+        #expect(rows.map(\.id) == ["com.tablepro.duckdb", "com.tablepro.xlsx"])
+        #expect(rows.map(\.group) == [.drivers, .exports])
+        #expect(rows.allSatisfy { row in row.availability == .installable(version: "2.1.0") })
+    }
+
+    @Test("A plugin that failed to load keeps its own row and is not offered again")
+    func rejectedPluginIsNotOffered() {
+        let failed = RejectedPlugin(
+            url: URL(fileURLWithPath: "/tmp/old.tableplugin"),
+            bundleId: "com.tablepro.old",
+            registryId: nil,
+            name: "Old",
+            reason: "Built for an older PluginKit",
+            isOutdated: true,
+            providedDatabaseTypeIds: []
+        )
+        let rows = available([registryPlugin("com.tablepro.old")], rejected: [failed]) { _ in release("1.0") }
+
+        #expect(rows.isEmpty)
+    }
+
+    @Test("A plugin only a newer app can run is listed without Install; one with no release here is left out")
+    func compatibility() {
+        let rows = available([registryPlugin("newer"), registryPlugin("none")]) { plugin in
+            if plugin.id == "newer" { throw PluginError.appTooOldForPlugin(oldestPublishedKit: 9, appKit: 8) }
+            throw PluginError.noCompatibleRelease
+        }
+
+        #expect(rows.map(\.id) == ["newer"])
+        #expect(rows.first?.availability == .needsNewerApp)
+    }
+
+    @Test("No manifest, as under a policy that turns the registry off, lists nothing")
+    func noManifestListsNothing() {
+        let rows = ExtensionsPaneModel.availableRows(
+            manifest: nil,
+            installedIds: [],
+            rejected: [],
+            newestRelease: { _ in throw PluginError.noCompatibleRelease }
+        )
+
+        #expect(rows.isEmpty)
+    }
+
+    @Test("The search filter narrows the catalog by name and type id, and its ids count as tracked")
+    func filterNarrowsCatalog() {
+        var snapshot = ExtensionsSnapshot()
+        snapshot.available = available([
+            registryPlugin("duck", name: "DuckDB", typeIds: ["DuckDB"]),
+            registryPlugin("ora", name: "Oracle Database", typeIds: ["Oracle"]),
+        ]) { _ in release("1.0") }
+
+        #expect(snapshot.filtered("oracle").available.map(\.id) == ["ora"])
+        #expect(snapshot.filtered("DuckDB").available.map(\.id) == ["duck"])
+        #expect(snapshot.filtered("").available.count == 2)
+        #expect(snapshot.trackedIds.isSuperset(of: ["duck", "ora"]))
     }
 }

@@ -18,7 +18,7 @@ public sealed partial class ShellTests
     {
         using var app = AppSession.Launch(theme);
 
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         var tree = app.Find("ObjectTree");
         app.FindByName("Track", tree);
         app.TypeInto("Query 1", CreateTrigger);
@@ -57,7 +57,7 @@ public sealed partial class ShellTests
     {
         using var app = AppSession.Launch(theme);
 
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.FindByName("Track", app.Find("ObjectTree"));
         app.TypeInto("Query 1", CountTracks);
         app.Chord(
@@ -77,8 +77,8 @@ public sealed partial class ShellTests
         app.CloseDialog();
         Assert.True(Retry.WhileTrue(() => app.TryFind("PrimaryButton") is not null, AppSession.Wait, throwOnTimeout: false).Success);
 
-        app.Click(app.Find("ViewMenu"), () => app.TryFindMenuItem("Show query history") is not null);
-        app.Click(app.FindMenuItem("Show query history"), () => app.TryFind("HistoryList") is { IsOffscreen: false });
+        app.Click(app.Find("ViewMenu"), () => app.TryFindMenuItem("Query history") is not null);
+        app.Click(app.FindMenuItem("Query history"), () => app.TryFind("HistoryList") is { IsOffscreen: false });
         var run = app.FindByNamePrefix(CountTracks, app.Find("HistoryList"));
         app.Screenshot("54-query-history");
 

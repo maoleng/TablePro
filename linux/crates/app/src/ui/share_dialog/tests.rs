@@ -9,7 +9,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use tablepro_account::{
     Account, AccountSettings, AccountStatus, AppClient, BrowserLauncher, CallbackPage, DeviceDescription, Endpoints,
-    MachineId, Url, fakes,
+    FixedServer, InstallId, MachineId, ServerSettings, Url, fakes,
 };
 use tablepro_core::Value;
 use tablepro_core::column::{ColumnType, ResultColumn};
@@ -224,6 +224,7 @@ impl Harness {
         let handle = AccountHandle {
             status: receiver,
             start: watch::channel(AccountStart::Ready(account)).1,
+            restored: watch::channel(true).1,
             portal: stub.url.clone(),
         };
         let window = OwnedWindow::presented(adw::Window::builder().default_width(720).default_height(800).build());
@@ -339,19 +340,24 @@ impl Drop for Harness {
 fn settings(stub: &CloudStub, machine: MachineId, dir: &tempfile::TempDir) -> AccountSettings {
     AccountSettings {
         client: AppClient::LINUX,
-        endpoints: Endpoints::new(&stub.url, &format!("{}/v2", stub.url)).expect("the endpoints"),
+        server: ServerSettings::Fixed(FixedServer {
+            endpoints: Endpoints::new(&stub.url, &format!("{}/v2", stub.url)).expect("the endpoints"),
+            keys: fakes::keys().expect("the test key"),
+            issuer: fakes::ISSUER.to_owned(),
+        }),
         device: DeviceDescription {
             name: "Ada's laptop".to_owned(),
             app_version: "0.1.0".to_owned(),
             os_version: "Ubuntu 26.04".to_owned(),
         },
+        install_id: InstallId::derive(&machine, b"1000"),
         machine_id: machine,
-        keys: fakes::keys().expect("the test key"),
         account_file: dir.path().join("account.json"),
         callback_page: CallbackPage {
             finished: String::new(),
             unknown: String::new(),
         },
+        legacy_entitlement_file: None,
     }
 }
 
@@ -386,7 +392,8 @@ fn signed_out_the_sheet_offers_sign_in_and_nothing_else() {
     let harness = Harness::new(Cloud::free(0), query(), false);
 
     assert_eq!(harness.page(), Some(SheetPage::SignedOut));
-    assert_eq!(harness.buttons("Sign In…").len(), 1);
+    assert_eq!(harness.buttons("_Sign In…").len(), 1);
+    crate::test_support::assert_button_access_keys(&harness.dialog);
     assert!(!harness.chrome().create.is_visible());
     assert!(harness.row_titles().is_empty());
     assert!(harness.stub.requests().iter().all(|request| !request.contains("share")));
@@ -408,7 +415,7 @@ fn a_free_result_shows_its_fields_pro_tags_preview_and_footer() {
             "Expires",
             "Hide SQL",
             "Password",
-            "Allow viewers to download",
+            "Allow Viewers to Download",
             "id",
             "password",
             "Some columns may hold secrets: password.",
@@ -473,13 +480,13 @@ fn create_copies_the_link_once_however_often_it_is_pressed() {
         })
     );
     assert_eq!(harness.posts(), 1);
-    assert_eq!(harness.buttons("Copy").len(), 1);
+    assert_eq!(harness.buttons("_Copy").len(), 1);
     assert_eq!(
         harness.dialog.focus(),
-        harness.buttons("Copy").first().map(|copy| copy.clone().upcast()),
+        harness.buttons("_Copy").first().map(|copy| copy.clone().upcast()),
         "Copy does not take the focus"
     );
-    assert_eq!(harness.buttons("Open in Browser").len(), 1);
+    assert_eq!(harness.buttons("_Open in Browser").len(), 1);
     let clipboard = harness.dialog.clipboard();
     let copied = finish_on_main(WAIT, async move { clipboard.read_text_future().await })
         .expect("the clipboard to answer")
@@ -541,7 +548,7 @@ fn an_unverified_email_offers_the_account_page_and_no_create() {
 
     harness.wait_for(|page| *page == SheetPage::Unverified);
 
-    assert_eq!(harness.buttons("Open Account").len(), 1);
+    assert_eq!(harness.buttons("_Open Account").len(), 1);
     assert!(!harness.chrome().create.is_visible());
     assert_eq!(harness.posts(), 0);
 }
@@ -556,7 +563,7 @@ fn a_query_share_has_no_hide_sql_and_pro_gets_its_own_options() {
 
     assert_eq!(
         harness.row_titles(),
-        ["Title", "Note", "Expires", "Password", "Allow viewers to download"]
+        ["Title", "Note", "Expires", "Password", "Allow Viewers to Download"]
     );
     assert!(harness.buttons("Pro").is_empty());
     assert_eq!(harness.chrome().footer.label(), "Pro · 12 links");
@@ -577,7 +584,7 @@ fn offline_the_sheet_says_so_and_try_again_reads_the_limits_again() {
         ))
     );
     harness.cloud.offline.store(false, Ordering::SeqCst);
-    harness.buttons("Try Again")[0].emit_clicked();
+    harness.buttons("_Try Again")[0].emit_clicked();
     harness.wait_for(|page| *page == SheetPage::Form);
 
     assert_eq!(harness.requested("GET /v2/share-limits"), 2);
@@ -641,7 +648,7 @@ fn a_read_that_lands_after_the_sheet_left_its_page_changes_nothing() {
 fn a_sign_in_a_later_one_replaced_leaves_the_later_one_waiting() {
     let harness = Harness::with_browser(Cloud::free(0), query(), false, Arc::new(Silent));
 
-    harness.buttons("Sign In…")[0].emit_clicked();
+    harness.buttons("_Sign In…")[0].emit_clicked();
     harness.wait_for(|page| *page == SheetPage::SigningIn);
     harness.dialog.sign_in();
     let _ = wait_until(Duration::from_millis(500), || false);
@@ -667,7 +674,7 @@ fn a_create_refused_for_an_unverified_email_moves_to_that_page() {
     harness.chrome().create.emit_clicked();
     harness.wait_for(|page| *page == SheetPage::Unverified);
 
-    assert_eq!(harness.buttons("Open Account").len(), 1);
+    assert_eq!(harness.buttons("_Open Account").len(), 1);
 }
 
 #[gtk4::test]
@@ -727,7 +734,7 @@ fn a_link_the_clipboard_did_not_take_is_shown_as_created_not_copied() {
         status.description().as_deref(),
         Some("The link could not be copied to the clipboard. Copy it with the button below.")
     );
-    assert_eq!(harness.buttons("Copy").len(), 1);
+    assert_eq!(harness.buttons("_Copy").len(), 1);
 }
 
 fn wide_result(columns: usize) -> ShareSubject {
@@ -861,7 +868,9 @@ fn a_table_view_is_read_up_to_the_plans_rows_before_the_form_shows() {
     let mut script = ConnectionScript::default();
     script.stream_read.always(FakeReply::ok(vec![
         tablepro_core::ResultEvent::ResultSetStarted { columns },
-        tablepro_core::ResultEvent::Rows((0..7).map(|row| vec![Value::Text(format!("n{row}"))]).collect()),
+        tablepro_core::ResultEvent::Rows(tablepro_core::ResultBatch::from_rows(
+            (0..7).map(|row| vec![Value::Text(format!("n{row}"))]).collect(),
+        )),
         tablepro_core::ResultEvent::ResultSetFinished {
             retained: 7,
             total_rows: Some(7),

@@ -20,6 +20,7 @@ internal struct CustomValueContentView: View {
         case expression
     }
 
+    internal let heading: PopoverEditorHeading
     internal let initialValue: String
     /// The connected driver's own escaping, so a value is escaped the way the engine reads it.
     /// MySQL doubles backslashes as well as quotes, which the shared helper does not.
@@ -30,23 +31,28 @@ internal struct CustomValueContentView: View {
     internal let stringLiteralPrefix: String
     internal let onCommit: (String) -> Void
     internal let onDismiss: () -> Void
+    internal var onDraftChange: ((String) -> Void)?
 
     @State private var mode: Mode
     @State private var text: String
     @FocusState private var isFieldFocused: Bool
 
     internal init(
+        heading: PopoverEditorHeading,
         initialValue: String,
         escapeStringLiteral: @escaping (String) -> String,
         stringLiteralPrefix: String = "",
         onCommit: @escaping (String) -> Void,
-        onDismiss: @escaping () -> Void
+        onDismiss: @escaping () -> Void,
+        onDraftChange: ((String) -> Void)? = nil
     ) {
+        self.heading = heading
         self.initialValue = initialValue
         self.escapeStringLiteral = escapeStringLiteral
         self.stringLiteralPrefix = stringLiteralPrefix
         self.onCommit = onCommit
         self.onDismiss = onDismiss
+        self.onDraftChange = onDraftChange
         let initial = Self.initialMode(
             of: initialValue, escapeStringLiteral: escapeStringLiteral, stringLiteralPrefix: stringLiteralPrefix
         )
@@ -71,14 +77,18 @@ internal struct CustomValueContentView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        PopoverEditorShell(
+            heading,
+            actions: PopoverEditorActions(canDone: !resolvedSQL.isEmpty, onCancel: onDismiss, onDone: commit)
+        ) {
             Picker(String(localized: "Value"), selection: $mode) {
                 Text("Text").tag(Mode.text)
                 Text("SQL expression").tag(Mode.expression)
             }
-            .pickerStyle(.segmented)
+            .viewSwitcherStyle()
             .labelsHidden()
-
+            .fixedSize()
+        } content: {
             TextField(placeholder, text: $text)
                 .textFieldStyle(.roundedBorder)
                 .font(mode == .expression ? themeEngine.valueFontSwiftUI : nil)
@@ -90,19 +100,10 @@ internal struct CustomValueContentView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
                 .truncationMode(.middle)
-
-            HStack {
-                Spacer()
-                Button(String(localized: "Cancel"), role: .cancel, action: onDismiss)
-                    .keyboardShortcut(.cancelAction)
-                Button(String(localized: "Set"), action: commit)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(text.isEmpty && mode == .expression)
-            }
         }
-        .padding(12)
-        .frame(width: 300)
+        .frame(width: 320)
         .onAppear { isFieldFocused = true }
+        .onChange(of: resolvedSQL) { sql in onDraftChange?(sql) }
     }
 
     private var placeholder: String {

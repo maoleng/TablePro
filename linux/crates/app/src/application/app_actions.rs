@@ -2,12 +2,16 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use libadwaita::prelude::*;
+use tablepro_account::support::{AskAnswer, Purchase, Referrer};
 use uuid::Uuid;
 
 use super::TableProApplication;
 use super::about_dialog::build_about_dialog;
+use super::support_dialog::{present_support, referrer_of};
 use crate::runtime::DeliverInput;
 use crate::ui::{PreferencesDialog, SessionWindowInput};
+
+const DOCS_URL: &str = "https://docs.tablepro.app";
 
 pub fn install_app_actions(app: &TableProApplication) {
     let new_window = gio::ActionEntry::builder("new-window")
@@ -22,9 +26,21 @@ pub fn install_app_actions(app: &TableProApplication) {
     let about = gio::ActionEntry::builder("about")
         .activate(|app: &TableProApplication, _, _| present_about(app))
         .build();
+    let shortcuts = gio::ActionEntry::builder("shortcuts")
+        .activate(|app: &TableProApplication, _, _| present_shortcuts(app))
+        .build();
+    let help = gio::ActionEntry::builder("help")
+        .activate(|app: &TableProApplication, _, _| open_page(app, DOCS_URL))
+        .build();
     // The license ask's Buy a License.
     let buy_license = gio::ActionEntry::builder("buy-license")
-        .activate(|app: &TableProApplication, _, _| open_pricing(app))
+        .activate(|app: &TableProApplication, _, _| open_purchase(app))
+        .build();
+    // Support TablePro: the primary menu's item, the ask a person can find whenever they look for it, the link at the
+    // foot of the picker and the heart in the sidebar header.
+    let support = gio::ActionEntry::builder("support")
+        .parameter_type(Some(&String::static_variant_type()))
+        .activate(|app: &TableProApplication, _, target| present_support(app, referrer_of(target)))
         .build();
     let shared_links = gio::ActionEntry::builder("manage-shared-links")
         .activate(|app: &TableProApplication, _, _| open_shared_links(app))
@@ -40,7 +56,10 @@ pub fn install_app_actions(app: &TableProApplication) {
         quit,
         preferences,
         about,
+        shortcuts,
+        help,
         buy_license,
+        support,
         shared_links,
         focus_tab,
     ]);
@@ -83,25 +102,31 @@ fn present_preferences(app: &TableProApplication) {
         services.ai.clone(),
         services.account(),
         services.telemetry(),
+        services.policy().watch(),
     )
     .present(app.active_window().as_ref());
 }
 
-fn open_pricing(app: &TableProApplication) {
-    if let Some(services) = app.services() {
-        let telemetry = services.telemetry();
-        telemetry.support_ask_answered("buy");
-        telemetry.upgrade_clicked("app-ask");
-    }
-    gtk4::UriLauncher::new(super::license_ask_prompt::PRICING).launch(
-        app.active_window().as_ref(),
-        gio::Cancellable::NONE,
-        |launched| {
-            if let Err(error) = launched {
-                tracing::warn!(%error, "the pricing page was not opened");
-            }
-        },
-    );
+fn open_purchase(app: &TableProApplication) {
+    let purchase = match app.services() {
+        Some(services) => {
+            let telemetry = services.telemetry();
+            telemetry.support_ask_answered(AskAnswer::Buy);
+            telemetry.upgrade_clicked(&Referrer::Ask.code());
+            services.account().purchase(&Referrer::Ask)
+        }
+        None => Purchase::signed_out(&Referrer::Ask),
+    };
+    open_page(app, &purchase.url);
+}
+
+pub(super) fn open_page(app: &TableProApplication, uri: &str) {
+    let shown = uri.to_owned();
+    gtk4::UriLauncher::new(uri).launch(app.active_window().as_ref(), gio::Cancellable::NONE, move |launched| {
+        if let Err(error) = launched {
+            tracing::warn!(%error, uri = %shown, "the page was not opened");
+        }
+    });
 }
 
 // The account portal the build signs in to keeps the list of links.
@@ -119,6 +144,24 @@ fn open_shared_links(app: &TableProApplication) {
             tracing::warn!(%error, "the shared links page was not opened");
         }
     });
+}
+
+// Built again on each activation, so it shows the keys of the preset chosen since.
+fn present_shortcuts(app: &TableProApplication) {
+    let builder = gtk4::Builder::from_resource(&format!(
+        "{}/builder/shortcuts-dialog.ui",
+        crate::config::RESOURCE_BASE_PATH
+    ));
+    let Some(dialog) = builder.object::<libadwaita::ShortcutsDialog>("shortcuts_dialog") else {
+        tracing::error!("the keyboard shortcuts dialog is not in the resources");
+        return;
+    };
+    let terminal_on = cfg!(feature = "terminal")
+        && app
+            .services()
+            .is_some_and(|services| services.settings.terminal_enabled());
+    super::keymap::fill_shortcuts_dialog(&builder, terminal_on);
+    dialog.present(app.active_window().as_ref());
 }
 
 fn present_about(app: &TableProApplication) {

@@ -16,7 +16,7 @@ struct HighlightRuleRow: View {
     let onRemove: () -> Void
     let onCancel: () -> Void
 
-    // Narrower than the filter bar's 160: a row gets 523pt inside this popover's list.
+    // Narrower than the filter bar's 160, so a row fits the Highlight Rules sheet at its minimum width.
     private static let columnPickerMaximumWidth: CGFloat = 140
 
     private var isColumnMissing: Bool {
@@ -37,7 +37,7 @@ struct HighlightRuleRow: View {
                     .accessibilityIdentifier("highlight-rule-enabled")
                     .help(String(localized: "Apply this rule"))
                 conditionEditor
-                    .opacity(rule.isEnabled ? 1 : 0.5)
+                    .opacity(rule.isEnabled ? 1 : 0.7)
             }
             HStack(spacing: 8) {
                 colorPicker
@@ -53,29 +53,34 @@ struct HighlightRuleRow: View {
                 removeButton
             }
             .padding(.leading, 22)
-            .opacity(rule.isEnabled ? 1 : 0.5)
+            .opacity(rule.isEnabled ? 1 : 0.7)
         }
         .controlSize(.small)
         .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(HighlightRuleDescription.condition(of: rule))
-        .accessibilityActions {
-            if canMoveUp {
-                Button(String(localized: "Move Rule Up"), action: onMoveUp)
-            }
-            if canMoveDown {
-                Button(String(localized: "Move Rule Down"), action: onMoveDown)
-            }
+        .contextMenu { moveCommands }
+        .accessibilityActions { moveCommands }
+    }
+
+    // Dragging the row is the other way to move it.
+    @ViewBuilder
+    private var moveCommands: some View {
+        if canMoveUp {
+            Button(String(localized: "Move Rule Up"), action: onMoveUp)
+        }
+        if canMoveDown {
+            Button(String(localized: "Move Rule Down"), action: onMoveDown)
         }
     }
 
     private var conditionEditor: some View {
         FilterRowLayout(spacing: 6, fillMinimum: FilterRowView.valueCellMinimumWidth(spacing: 6)) {
             columnPicker
-                .fillsReservedWidth()
+                .flexibleButtonSizing()
                 .filterRowRole(.reserved(columnCellWidth, minimum: FilterControlMetrics.popUpMinimumWidth))
             operatorMenu
-                .fillsReservedWidth()
+                .flexibleButtonSizing()
                 .filterRowRole(.reserved(
                     FilterControlMetrics.operatorWidth(reservesCaseIndicator: true),
                     minimum: FilterControlMetrics.operatorMinimumWidth(reservesCaseIndicator: true)
@@ -132,15 +137,7 @@ struct HighlightRuleRow: View {
 
     private var operatorMenu: some View {
         Menu {
-            Picker("", selection: operatorSelection) {
-                ForEach(FilterOperator.allCases) { filterOperator in
-                    Text(Self.operatorLabel(filterOperator))
-                        .accessibilityLabel(filterOperator.displayName)
-                        .tag(filterOperator)
-                }
-            }
-            .pickerStyle(.inline)
-            .labelsHidden()
+            FilterOperatorChoices(selection: operatorSelection)
 
             if rule.filterOperator.supportsCaseSensitivity {
                 Divider()
@@ -232,11 +229,5 @@ struct HighlightRuleRow: View {
             .labelStyle(.iconOnly)
             .buttonStyle(.bordered)
             .help(String(localized: "Remove this rule"))
-    }
-
-    private static func operatorLabel(_ filterOperator: FilterOperator) -> String {
-        filterOperator.symbol.isEmpty
-            ? filterOperator.displayName
-            : "\(filterOperator.symbol)  \(filterOperator.displayName)"
     }
 }

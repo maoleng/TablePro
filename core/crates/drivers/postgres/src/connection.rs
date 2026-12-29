@@ -13,16 +13,16 @@ use tablepro_core::meta::{
 use tablepro_core::statement::Statement;
 use tablepro_core::{
     CallOptions, CommitResolution, CommitToken, Connection, DriverError, EditorSession, EditorSessionOptions,
-    ErrorCategory, ForeignKeyInfo, LinkState, LinkWatch, LivenessPolicy, LossPhase, OwnedCalls, QueryResult,
-    ReadStatement, ResultSink, RowLimit, ServerInfo, StreamSummary, TimeoutPhase, WorkspaceSettings, WriteAtomicity,
-    WriteBatch, WriteKind, WriteLedger, WriteReport,
+    ErrorCategory, ForeignKeyInfo, LinkState, LinkWatch, LivenessPolicy, LoginTimeout, LossPhase, OwnedCalls,
+    QueryResult, ReadStatement, ResultSink, RowLimit, ServerInfo, StreamSummary, TimeoutPhase, WorkspaceSettings,
+    WriteBatch, WriteLedger, WriteReport, bridged_sink,
 };
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tokio_util::task::TaskTracker;
 
 use crate::cancel::{PgStop, StopProgress};
-use crate::catalog;
+use crate::catalog_release::CatalogRelease;
 use crate::commit_resolution::resolve_op;
 use crate::dialect::PgDialect;
 use crate::dump;
@@ -32,12 +32,14 @@ use crate::metadata;
 use crate::pg_call::PgCall;
 use crate::physical::PgEndpoint;
 use crate::pool::{PgObject, PgPool, probe_timeouts, workspace_timeouts};
+use crate::server_product::ServerProduct;
 use crate::standalone::Standalone;
 use crate::stream_read::stream;
 use crate::workspace_call::{
     Access, BoxFuture, CATALOG_PATH, Preamble, ReadOp, count_op, flight, query_bound_op, read_op, statement_bound,
+    stream_bound_op,
 };
-use crate::write_batch::{WritePlan, perform, precheck};
+use crate::write_batch::{CommitRecord, WritePlan, atomicity, perform, precheck};
 
 /// A workspace's link to one PostgreSQL server: a pool of four
 /// connections behind the sidebar, the grid and every save.
@@ -49,6 +51,7 @@ pub(crate) struct PgConnection {
     settings: WorkspaceSettings,
     server: ServerInfo,
     dialect: Arc<PgDialect>,
+    release: CatalogRelease,
     link: LinkWatch,
     closed: AtomicBool,
 }
@@ -69,6 +72,7 @@ impl PgConnection {
             calls: OwnedCalls::new(grace),
             tracker,
             settings,
+            release: CatalogRelease::of(&server),
             server,
             dialect,
             link: LinkWatch::new(),
@@ -89,16 +93,13 @@ impl PgConnection {
         Ok(())
     }
 
+    fn product(&self) -> ServerProduct {
+        ServerProduct::of(&self.server)
+    }
+
     /// The table's name as `::regclass` resolves it.
     fn relation(&self, table: &TableRef) -> String {
         self.dialect.qualify(table)
-    }
-
-    fn columns_sql(&self) -> &'static str {
-        match self.server.at_least(14, 0, 0) {
-            true => catalog::COLUMNS_SQL,
-            false => catalog::COLUMNS_SQL_BEFORE_14,
-        }
     }
 
     /// Run one read of the user's data, whose names resolve through the
@@ -197,8 +198,7 @@ impl PgConnection {
             Ok(value) => return Ok(value),
             Err(error) => self.endpoint.explain(error).await,
         };
-        // A save reports its outcome around what stopped it.
-        if !suspects_link(error.cause()) {
+        if !suspects_link(&error) {
             return Err(error);
         }
         let lost = match stop.progress() {
@@ -206,7 +206,7 @@ impl PgConnection {
             StopProgress::Delivered => false,
             StopProgress::NotSent | StopProgress::NothingToStop => {
                 let checked = self.endpoint.check(self.liveness().cancel_grace, &self.tracker).await;
-                checked.is_err_and(|failure| means_link_lost(&failure))
+                checked.is_err_and(|failure| failure.means_link_lost())
             }
         };
         if !lost {
@@ -258,37 +258,10 @@ impl Drop for Asking {
     }
 }
 
-/// A failure that may mean the route is gone rather than one statement:
-/// a lost connection, a transport error, or a timeout the server never
-/// acknowledged.
+/// A call may log in for its pool, so a login nobody answered is the
+/// route's silence too. A save reports its outcome around what stopped it.
 fn suspects_link(error: &DriverError) -> bool {
-    match error {
-        DriverError::ConnectionLost { .. } | DriverError::Transport(_) => true,
-        DriverError::Timeout {
-            server_cancelled: false,
-            phase,
-        } => matches!(
-            phase,
-            TimeoutPhase::Statement | TimeoutPhase::Probe | TimeoutPhase::Login
-        ),
-        _ => false,
-    }
-}
-
-/// A database is created or dropped outside any transaction, so each
-/// statement that lands stays.
-fn atomicity(kind: WriteKind) -> WriteAtomicity {
-    match kind {
-        WriteKind::RowChanges | WriteKind::SchemaChanges => WriteAtomicity::Transactional,
-        WriteKind::DatabaseChanges => WriteAtomicity::StatementByStatement,
-    }
-}
-
-fn means_link_lost(error: &DriverError) -> bool {
-    matches!(
-        error.category(),
-        ErrorCategory::Network | ErrorCategory::ConnectionLost | ErrorCategory::Timeout
-    )
+    error.cause().suspects_link(LoginTimeout::SuspectsLink)
 }
 
 #[async_trait]
@@ -348,8 +321,12 @@ impl Connection for PgConnection {
     }
 
     async fn list_databases(&self, options: CallOptions) -> Result<Vec<SchemaInfo>, DriverError> {
-        self.catalog_read(options, read_op(|client| Box::pin(metadata::list_databases(client))))
-            .await
+        let release = self.release;
+        self.catalog_read(
+            options,
+            read_op(move |client| Box::pin(metadata::list_databases(client, release))),
+        )
+        .await
     }
 
     async fn fetch_database_choices(&self, options: CallOptions) -> Result<DatabaseChoices, DriverError> {
@@ -358,15 +335,20 @@ impl Connection for PgConnection {
     }
 
     async fn list_schemas(&self, options: CallOptions) -> Result<Vec<SchemaInfo>, DriverError> {
-        self.catalog_read(options, read_op(|client| Box::pin(metadata::list_schemas(client))))
-            .await
+        let release = self.release;
+        self.catalog_read(
+            options,
+            read_op(move |client| Box::pin(metadata::list_schemas(client, release))),
+        )
+        .await
     }
 
     async fn list_objects(&self, scope: &ObjectScope, options: CallOptions) -> Result<Vec<ObjectInfo>, DriverError> {
+        let release = self.release;
         let scope = scope.clone();
         self.catalog_read(
             options,
-            read_op(move |client| Box::pin(async move { metadata::list_objects(client, &scope).await })),
+            read_op(move |client| Box::pin(async move { metadata::list_objects(client, release, &scope).await })),
         )
         .await
     }
@@ -376,10 +358,13 @@ impl Connection for PgConnection {
         object: &ObjectInfo,
         options: CallOptions,
     ) -> Result<Option<ObjectDefinition>, DriverError> {
+        let release = self.release;
         let object = object.clone();
         self.catalog_read(
             options,
-            read_op(move |client| Box::pin(async move { metadata::fetch_object_definition(client, &object).await })),
+            read_op(move |client| {
+                Box::pin(async move { metadata::fetch_object_definition(client, release, &object).await })
+            }),
         )
         .await
     }
@@ -388,29 +373,30 @@ impl Connection for PgConnection {
     /// path, under which the server names every object with its schema.
     async fn read_dump_catalog(&self, scope: &DumpScope, options: CallOptions) -> Result<DumpCatalog, DriverError> {
         let scope = scope.clone();
-        let sql_bodies = self.server.at_least(14, 0, 0);
+        let release = self.release;
         let begin = self.read_preamble(&options).with_dependent_queries();
         self.read_in(
             options,
             begin,
-            read_op(move |client| Box::pin(async move { dump::read_dump_catalog(client, &scope, sql_bodies).await })),
+            read_op(move |client| Box::pin(async move { dump::read_dump_catalog(client, &scope, release).await })),
         )
         .await
     }
 
     async fn fetch_columns(&self, table: &TableRef, options: CallOptions) -> Result<Vec<ColumnInfo>, DriverError> {
         let relation = self.relation(table);
-        let columns_sql = self.columns_sql();
+        let release = self.release;
         self.catalog_relation_read(options, relation, move |client, relation| {
-            Box::pin(async move { metadata::fetch_columns(client, columns_sql, &relation).await })
+            Box::pin(async move { metadata::fetch_columns(client, release, &relation).await })
         })
         .await
     }
 
     async fn fetch_indexes(&self, table: &TableRef, options: CallOptions) -> Result<Vec<IndexInfo>, DriverError> {
+        let release = self.release;
         let relation = self.relation(table);
         self.catalog_relation_read(options, relation, move |client, relation| {
-            Box::pin(async move { metadata::fetch_indexes(client, &relation).await })
+            Box::pin(async move { metadata::fetch_indexes(client, release, &relation).await })
         })
         .await
     }
@@ -420,9 +406,10 @@ impl Connection for PgConnection {
         table: &TableRef,
         options: CallOptions,
     ) -> Result<Vec<ForeignKeyInfo>, DriverError> {
+        let release = self.release;
         let relation = self.relation(table);
         self.catalog_relation_read(options, relation, move |client, relation| {
-            Box::pin(async move { metadata::fetch_foreign_keys(client, &relation).await })
+            Box::pin(async move { metadata::fetch_foreign_keys(client, release, &relation).await })
         })
         .await
     }
@@ -432,9 +419,10 @@ impl Connection for PgConnection {
         table: &TableRef,
         options: CallOptions,
     ) -> Result<Vec<OutboundForeignKey>, DriverError> {
+        let release = self.release;
         let relation = self.relation(table);
         self.catalog_relation_read(options, relation, move |client, relation| {
-            Box::pin(async move { metadata::fetch_outbound_foreign_keys(client, &relation).await })
+            Box::pin(async move { metadata::fetch_outbound_foreign_keys(client, release, &relation).await })
         })
         .await
     }
@@ -444,9 +432,10 @@ impl Connection for PgConnection {
         table: &TableRef,
         options: CallOptions,
     ) -> Result<Vec<InboundForeignKey>, DriverError> {
+        let release = self.release;
         let relation = self.relation(table);
         self.catalog_relation_read(options, relation, move |client, relation| {
-            Box::pin(async move { metadata::fetch_inbound_foreign_keys(client, &relation).await })
+            Box::pin(async move { metadata::fetch_inbound_foreign_keys(client, release, &relation).await })
         })
         .await
     }
@@ -457,35 +446,37 @@ impl Connection for PgConnection {
         options: CallOptions,
     ) -> Result<TableDefinition, DriverError> {
         let relation = self.relation(table);
-        let columns_sql = self.columns_sql();
+        let release = self.release;
         let table = table.clone();
         self.catalog_relation_read(options, relation, move |client, relation| {
-            Box::pin(async move { metadata::fetch_table_definition(client, columns_sql, &table, &relation).await })
+            Box::pin(async move { metadata::fetch_table_definition(client, release, &table, &relation).await })
         })
         .await
     }
 
     async fn row_identity(&self, table: &TableRef, options: CallOptions) -> Result<RowIdentity, DriverError> {
+        let release = self.release;
         let relation = self.relation(table);
         self.catalog_relation_read(options, relation, move |client, relation| {
-            Box::pin(async move { metadata::row_identity(client, &relation).await })
+            Box::pin(async move { metadata::row_identity(client, release, &relation).await })
         })
         .await
     }
 
     async fn table_estimate(&self, table: &TableRef, options: CallOptions) -> Result<TableEstimate, DriverError> {
+        let release = self.release;
         let relation = self.relation(table);
         self.catalog_relation_read(options, relation, move |client, relation| {
-            Box::pin(async move { metadata::table_estimate(client, &relation).await })
+            Box::pin(async move { metadata::table_estimate(client, release, &relation).await })
         })
         .await
     }
 
     async fn table_info(&self, table: &TableRef, options: CallOptions) -> Result<TableInfo, DriverError> {
+        let release = self.release;
         let relation = self.relation(table);
-        let partition_tree = self.server.at_least(12, 0, 0);
         self.catalog_relation_read(options, relation, move |client, relation| {
-            Box::pin(async move { metadata::table_info(client, &relation, partition_tree).await })
+            Box::pin(async move { metadata::table_info(client, release, &relation).await })
         })
         .await
     }
@@ -501,6 +492,24 @@ impl Connection for PgConnection {
             .await
     }
 
+    // The `query_typed_raw` rows decode straight into the sink as they arrive inside the read-only
+    // flight, so a large page streams in batches instead of being gathered whole and replayed. The
+    // sink bounds what one batch of large values keeps, and a gone sink ends the read.
+    async fn stream_bound(
+        &self,
+        statement: &Statement,
+        limit: RowLimit,
+        sink: &mut dyn ResultSink,
+        options: CallOptions,
+    ) -> Result<(), DriverError> {
+        let begin = self.read_preamble(&options);
+        let statement = statement.clone();
+        bridged_sink(sink, |relay| {
+            self.read(options, stream_bound_op(statement, limit, begin, relay))
+        })
+        .await
+    }
+
     async fn count_rows(&self, statement: &Statement, options: CallOptions) -> Result<u64, DriverError> {
         self.read(options, count_op(statement.clone())).await
     }
@@ -514,6 +523,7 @@ impl Connection for PgConnection {
         self.ensure_open()?;
         let stop = Arc::new(PgStop::new(self.endpoint.clone()));
         let endpoint = self.endpoint.clone();
+        let product = self.product();
         let tracker = self.tracker.clone();
         let read = read.clone();
         let work_stop = stop.clone();
@@ -528,7 +538,10 @@ impl Connection for PgConnection {
                         return (link, Err(error));
                     }
                     let result = match link.client() {
-                        Ok(client) => stream(client, link.standard_conforming_strings(), &read, sink.as_mut()).await,
+                        Ok(client) => {
+                            let conforming = link.standard_conforming_strings();
+                            stream(client, product, conforming, &read, sink.as_mut()).await
+                        }
                         Err(error) => Err(error),
                     };
                     (link, result)
@@ -540,16 +553,20 @@ impl Connection for PgConnection {
 
     async fn write_batch(&self, batch: &WriteBatch, options: CallOptions) -> Result<WriteReport, DriverError> {
         self.ensure_open()?;
-        precheck(batch, self.settings.read_only)?;
+        let product = self.product();
+        let atomicity = atomicity(batch.kind, product);
+        precheck(batch, atomicity, self.settings.read_only)?;
         let stop = Arc::new(PgStop::new(self.endpoint.clone()));
-        let ledger = Arc::new(WriteLedger::new(atomicity(batch.kind)));
+        let ledger = Arc::new(WriteLedger::new(atomicity));
         let pool = self.pool.clone();
         let timeouts = workspace_timeouts(self.liveness());
         let plan = WritePlan {
             batch: batch.clone(),
             settings: self.settings,
             ledger: ledger.clone(),
-            legacy_txid: !self.server.at_least(13, 0, 0),
+            atomicity,
+            product,
+            commit_record: CommitRecord::of(&self.server),
         };
         let work_stop = stop.clone();
         let outcome = self
@@ -576,7 +593,7 @@ impl Connection for PgConnection {
     }
 
     async fn resolve_commit(&self, token: &CommitToken, options: CallOptions) -> Result<CommitResolution, DriverError> {
-        self.catalog_read(options, resolve_op(token)?).await
+        self.catalog_read(options, resolve_op(token, self.product())?).await
     }
 
     async fn open_editor_session(
@@ -591,7 +608,7 @@ impl Connection for PgConnection {
             Some(database) => Arc::new(self.endpoint.in_database(database)),
             None => self.endpoint.clone(),
         };
-        let session = PgEditorSession::open(endpoint, self.settings.read_only, options, cancel).await?;
+        let session = PgEditorSession::open(endpoint, self.product(), self.settings.read_only, options, cancel).await?;
         Ok(session)
     }
 
@@ -612,12 +629,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_database_change_lands_statement_by_statement() {
-        assert_eq!(
-            atomicity(WriteKind::DatabaseChanges),
-            WriteAtomicity::StatementByStatement
-        );
-        assert_eq!(atomicity(WriteKind::SchemaChanges), WriteAtomicity::Transactional);
-        assert_eq!(atomicity(WriteKind::RowChanges), WriteAtomicity::Transactional);
+    fn only_route_failures_are_suspected() {
+        assert!(suspects_link(&DriverError::ConnectionLost {
+            during: LossPhase::Statement
+        }));
+        assert!(suspects_link(&DriverError::Timeout {
+            phase: TimeoutPhase::Statement,
+            server_cancelled: false
+        }));
+        assert!(!suspects_link(&DriverError::Timeout {
+            phase: TimeoutPhase::Statement,
+            server_cancelled: true
+        }));
+        assert!(!suspects_link(&DriverError::Cancelled));
+        assert!(!suspects_link(&DriverError::server("refused")));
+    }
+
+    #[test]
+    fn a_login_timeout_suspects_the_link() {
+        assert!(suspects_link(&DriverError::Timeout {
+            phase: TimeoutPhase::Login,
+            server_cancelled: false
+        }));
+    }
+
+    #[test]
+    fn a_save_the_link_cut_short_suspects_it() {
+        assert!(suspects_link(&DriverError::RolledBack {
+            statement_index: 0,
+            source: Box::new(DriverError::ConnectionLost {
+                during: LossPhase::Statement
+            }),
+        }));
     }
 }

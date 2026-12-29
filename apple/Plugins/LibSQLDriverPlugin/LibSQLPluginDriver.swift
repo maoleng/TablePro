@@ -22,6 +22,7 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     private let localDatabaseRuntime: any LibSQLLocalDatabaseRuntime
     private var backend: Backend?
     private var _serverVersion: String?
+    private var _serverIdentity: PluginServerIdentity?
     private var _connectionWarning: String?
     nonisolated(unsafe) private var _dbHandleForInterrupt: OpaquePointer?
     private let lock = NSLock()
@@ -35,6 +36,9 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _serverVersion
+    }
+    var serverIdentity: PluginServerIdentity? {
+        lock.withLock { backend == nil ? nil : _serverIdentity }
     }
     var connectionWarning: String? {
         lock.lock()
@@ -102,7 +106,8 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         try await localBackend.open(path: path, loading: extensions)
         let rawHandle = await localBackend.dbHandleForInterrupt
         let versionResult = try await localBackend.executeQuery("SELECT sqlite_version()")
-        let version = versionResult.rows.first?.first?.asText ?? "SQLite"
+        let sqliteVersion = versionResult.rows.first?.first?.asText
+        let version = sqliteVersion ?? "SQLite"
         let failures = await AttachedDatabaseAttacher.attach(attachments) { database in
             _ = try await localBackend.executeParameterizedQuery(
                 "ATTACH DATABASE ? AS ?",
@@ -113,6 +118,8 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         lock.withLock {
             _dbHandleForInterrupt = rawHandle != 0 ? OpaquePointer(bitPattern: rawHandle) : nil
             _serverVersion = version
+            // A local file is opened with the SQLite library TablePro links, not a libSQL server.
+            _serverIdentity = PluginServerIdentity(product: "SQLite", version: sqliteVersion, kind: .library)
             _connectionWarning = AttachedDatabaseAttacher.warning(for: failures)
             backend = .local(localBackend)
         }
@@ -150,11 +157,16 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
                 sql: "SELECT sqlite_version()",
                 requestTimeout: deadline.remainingSeconds()
             )
-            let version = libsqlVersion?.rows.first?.first?.cell.asText
+            let libsqlRelease = libsqlVersion?.rows.first?.first?.cell.asText
+            let version = libsqlRelease
                 ?? sqliteVersion.rows.first?.first?.cell.asText
                 ?? "libSQL"
+            let product = Self.isTursoHost(baseUrl) ? "Turso" : "libSQL"
 
-            lock.withLock { _serverVersion = version }
+            lock.withLock {
+                _serverVersion = version
+                _serverIdentity = PluginServerIdentity(product: product, version: libsqlRelease)
+            }
         } catch {
             client.invalidateSession()
             Self.logger.error("Connection test failed: \(error.localizedDescription)")
@@ -164,6 +176,11 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         lock.withLock { backend = .remote(client) }
 
         Self.logger.debug("Connected to libSQL database: \(normalized)")
+    }
+
+    private static func isTursoHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "turso.io" || host.hasSuffix(".turso.io")
     }
 
     func disconnect() {
@@ -285,6 +302,40 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
 
     // MARK: - Streaming
 
+    // A server answers each request whole, so a read under a byte limit asks it for its leading rows, and again for more
+    // while they fall short of the limit. A local read stops stepping.
+    func executeUserQuery(
+        query: String,
+        rowCap: Int?,
+        parameters: [PluginCellValue]?,
+        context: PluginStatementContext
+    ) async throws -> PluginQueryResult {
+        guard let byteLimit = context.resultByteLimit, parameters?.isEmpty ?? true else {
+            return try await PluginParameterBinder.withHostContext(context) {
+                try await executeUserQuery(query: query, rowCap: rowCap, parameters: parameters)
+            }
+        }
+        guard case .remote = getBackend() else {
+            return try await PluginBoundedStream.collect(
+                rowStream(query: query, bound: LibSQLReadBound(rowCap: rowCap, byteLimit: byteLimit)),
+                rowCap: rowCap,
+                byteLimit: byteLimit,
+                startedAt: Date()
+            )
+        }
+        if let statement = SQLStatementRowLimit.boundableRead(query, grammar: Self.lexicalGrammar),
+           !SQLStatementRowLimit.hasExplicitRowLimit(statement, countsTop: false, grammar: Self.lexicalGrammar) {
+            return try await PluginBoundedStream.collectRerunning(rowCap: rowCap, byteLimit: byteLimit) { limit in
+                try await execute(query: SQLStatementRowLimit.appendingLimit(limit, to: statement))
+            }
+        }
+        let sent = rowCap.flatMap {
+            SQLStatementRowLimit.boundedRead(query, rowCap: $0, grammar: Self.lexicalGrammar)
+        }
+        let result = try await execute(query: sent ?? query)
+        return PluginBoundedStream.trimmed(result, rowCap: rowCap, byteLimit: byteLimit)
+    }
+
     // A server answers a pipeline request with the whole result, so a remote read carries its own limit. A local
     // read stops stepping once the reader has its rows.
     func executeBoundedQuery(query: String, rowCap: Int) async throws -> PluginQueryResult? {
@@ -306,18 +357,27 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
                 columnMeta: result.columnMeta
             )
         case .local:
-            return try await boundedQueryFromStream(query: query, rowCap: rowCap)
+            return try await PluginBoundedStream.collect(
+                rowStream(query: query, bound: LibSQLReadBound(rowCap: rowCap, byteLimit: nil)),
+                rowCap: rowCap,
+                startedAt: Date()
+            )
         case nil:
             throw LibSQLError.notConnected
         }
     }
 
     func streamRows(query: String) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        rowStream(query: query, bound: nil)
+    }
+
+    // A local read with `bound` stops stepping at the row the reader keeps last. A server's reply arrives whole.
+    private func rowStream(query: String, bound: LibSQLReadBound?) -> AsyncThrowingStream<PluginStreamElement, Error> {
         PluginRowStream.makeBounded { continuation, abort in
             let spill = PluginRowSpill(continuation: continuation)
             let streamTask = Task {
                 do {
-                    try await self.performStreamRows(query: query, into: spill)
+                    try await self.performStreamRows(query: query, into: spill, bound: bound)
                 } catch {
                     spill.finish(throwing: error)
                 }
@@ -330,7 +390,7 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         }
     }
 
-    private func performStreamRows(query: String, into spill: PluginRowSpill) async throws {
+    private func performStreamRows(query: String, into spill: PluginRowSpill, bound: LibSQLReadBound?) async throws {
         switch getBackend() {
         case .remote(let client):
             let result = try await client.execute(sql: query)
@@ -352,7 +412,7 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
 
             spill.finish()
         case .local(let localBackend):
-            try await localBackend.streamQuery(query, into: spill)
+            try await localBackend.streamQuery(query, into: spill, bound: bound)
         case nil:
             throw LibSQLError.notConnected
         }
@@ -575,11 +635,7 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             return Int64(countStr)
         }()
 
-        return PluginTableMetadata(
-            tableName: table,
-            rowCount: rowCount,
-            engine: "libSQL"
-        )
+        return PluginTableMetadata(tableName: table, rowCount: rowCount)
     }
 
     // MARK: - Database Operations
@@ -748,6 +804,14 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         return def
     }
 
+    func generateModifyColumnSQL(
+        table: String,
+        oldColumn: PluginColumnDefinition,
+        newColumn: PluginColumnDefinition
+    ) -> String? {
+        SQLiteTableDDL.modifyColumnStatement(table: table, oldColumn: oldColumn, newColumn: newColumn)
+    }
+
     func generateDropColumnSQL(table: String, columnName: String) -> String? {
         "ALTER TABLE \(quoteIdentifier(table)) DROP COLUMN \(quoteIdentifier(columnName))"
     }
@@ -823,6 +887,11 @@ final class LibSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         switch operation {
         case .addColumn(let column):
             return Self.columnRefusal(column)
+        case .modifyColumn(let old, let new) where SQLiteTableDDL.needsRebuild(oldColumn: old, newColumn: new):
+            return String(
+                format: String(localized: "Only the name of %@ can be changed here. The rest needs the table to be created again."),
+                old.name
+            )
         case .addIndex(let index):
             return Self.indexRefusal(index)
         default:

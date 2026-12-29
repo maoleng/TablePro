@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using TablePro.App.Model;
 using TablePro.App.Services;
+using TablePro.Graphics;
 using TablePro.DataGrid;
 using TablePro.DataGrid.Model;
 using TablePro.Interop;
@@ -120,6 +121,11 @@ internal sealed class ShareSheet
         _subject = subject;
         _closing = closing;
         _content = new SharedContent(subject.Sql, subject.Rows, subject.Columns, subject.TotalRows, null);
+        foreach (var tag in new[] { _expiresPro, _passwordPro, _downloadPro })
+        {
+            tag.Click += OnProTag;
+        }
+
         _dialog = new ContentDialog
         {
             RequestedTheme = owner.ActualTheme,
@@ -275,11 +281,10 @@ internal sealed class ShareSheet
         AutomationProperties.SetAutomationId(_error, "ShareError");
         _form.Children.Add(_error);
 
-        _url.Header = Strings.Get("ShareLinkCopied");
         AutomationProperties.SetAutomationId(_url, "ShareUrl");
         var copy = new Button { Content = Strings.Get("ShareCopy") };
         AutomationProperties.SetAutomationId(copy, "ShareCopy");
-        copy.Click += (_, _) => WorkspaceView.CopyText(_url.Text);
+        copy.Click += (_, _) => CopyLink(_url.Text);
         var open = new Button { Content = Strings.Get("ShareOpenInBrowser") };
         AutomationProperties.SetAutomationId(open, "ShareOpenInBrowser");
         open.Click += async (_, _) => await OpenAsync(_url.Text).ConfigureAwait(true);
@@ -321,7 +326,6 @@ internal sealed class ShareSheet
         var tag = new HyperlinkButton
         {
             Content = Strings.Get("ProTag"),
-            NavigateUri = AccountSetup.Pricing("app-share"),
             VerticalAlignment = VerticalAlignment.Bottom,
             Visibility = Visibility.Collapsed,
         };
@@ -340,6 +344,10 @@ internal sealed class ShareSheet
         row.Children.Add(tag);
         return row;
     }
+
+    // Read at the click: a sign-in from this sheet moves it from the pricing page to the account's checkout.
+    private async void OnProTag(object sender, RoutedEventArgs e) =>
+        await _workbench.OpenPurchaseAsync(SupportReferrer.Share);
 
     // A sign-in or sign-out changes what the sheet can offer; a refresh that keeps the stage changes nothing here.
     private void OnAccountChanged(object? sender, EventArgs e)
@@ -1168,7 +1176,7 @@ internal sealed class ShareSheet
                 .ConfigureAwait(true);
             _created = true;
             // The link exists, so it is copied even when the sheet closed while it was made.
-            WorkspaceView.CopyText(created.Url);
+            CopyLink(created.Url);
             if (!_closed)
             {
                 ShowCreated(created);
@@ -1208,6 +1216,9 @@ internal sealed class ShareSheet
             }
         }
     }
+
+    private void CopyLink(string url) =>
+        _url.Header = Strings.Get(ClipboardText.TrySet(url) ? "ShareLinkCopied" : "ShareLinkNotCopied");
 
     private void ShowCreated(CreatedShare created)
     {

@@ -12,8 +12,9 @@ use secrecy::SecretString;
 use tablepro_ffi::{
     ColumnSort, CombinatorTag, Core, CoreError, DatabaseSession, FileOpenRequest, FilterOpTag, FilterRuleArg,
     FilterValueArg, FollowedReference, HostConfig, HostSecretError, HostSecrets, ObjectEntry, ObjectKindTag,
-    ObjectScopeArg, ReferenceRefusal, RowEstimate, RowReferenceChoice, RunEvent, RunListener, RunOutcome, RunSettings,
-    SecretItemTag, SecretKindTag, TableFilterArg, TableName, TablePageRead, TransactionStateTag, TruncationTag,
+    ObjectScopeArg, ProfileKindTag, ReferenceRefusal, RowEstimate, RowReferenceChoice, RunEvent, RunListener,
+    RunOutcome, RunSettings, SecretDeletionTag, SecretItemTag, SecretKindTag, ServerKind, TableFilterArg, TableName,
+    TablePageRead, TransactionStateTag, TruncationTag,
 };
 
 struct NoSecrets;
@@ -37,6 +38,10 @@ impl HostSecrets for NoSecrets {
 
     fn delete_connection(&self, _: String) -> Result<(), HostSecretError> {
         Ok(())
+    }
+
+    fn delete_profile(&self, _: String, _: ProfileKindTag) -> Result<SecretDeletionTag, HostSecretError> {
+        Ok(SecretDeletionTag::Deleted)
     }
 
     fn load_item(&self, _: SecretItemTag) -> Result<Option<SecretString>, HostSecretError> {
@@ -84,6 +89,7 @@ async fn fixture(dir: &Path, sql: &str) -> (Arc<Core>, Arc<DatabaseSession>) {
         driver_id: None,
         read_only: false,
         create: true,
+        key: None,
     };
     let session = core.open_file(request, None).await.unwrap();
     execute(&session, sql).await;
@@ -195,7 +201,7 @@ async fn a_page_s_view_sql_selects_every_page_with_its_filter_written_in() {
     assert_eq!(names, texts(&["Barbara"]));
     assert_eq!(
         sql,
-        r#"SELECT "id", "name", "age" FROM "people" WHERE "age" > 40 AND "name" LIKE '%a%' ESCAPE '!' ORDER BY "people"."name" DESC, "people"."id" ASC"#
+        r#"SELECT "id", "name", "age" FROM "people" WHERE "age" > 40 AND "name" LIKE '%a%' ESCAPE '!' ORDER BY "people"."name" DESC, "people"."id" DESC"#
     );
     assert!(matches!(outcome, RunOutcome::Completed { .. }), "{outcome:?}");
     assert_eq!(every, texts(&["Grace", "Barbara"]));
@@ -302,14 +308,68 @@ async fn a_tables_info_has_its_estimate_and_its_size_but_sqlite_keeps_no_comment
 
     assert_eq!(info.rows, RowEstimate::Approximate { rows: 7 });
     assert_eq!(info.comment, None);
-    // A system SQLite may be built without dbstat, so only the bundled one is sure to report sizes.
-    if cfg!(not(target_os = "linux")) {
-        assert!(info.data_bytes.is_some_and(|bytes| bytes > 0), "{info:?}");
-        assert!(info.index_bytes.is_some_and(|bytes| bytes > 0), "{info:?}");
-    }
-    if let (Some(data), Some(index), Some(total)) = (info.data_bytes, info.index_bytes, info.total_bytes) {
-        assert_eq!(total, data + index);
-    }
+    let (data, index) = (info.data_bytes.unwrap(), info.index_bytes.unwrap());
+    assert!(data > 0 && index > 0, "{info:?}");
+    assert_eq!(info.total_bytes, Some(data + index));
+}
+
+#[tokio::test]
+async fn a_session_names_the_file_it_opened_which_reaches_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_core, session) = fixture(dir.path(), PEOPLE).await;
+
+    let file = session.file_path();
+    let reaches_others = session.allows_file_access();
+    session.close().await.unwrap();
+
+    assert_eq!(file, Some(dir.path().join("browse.sqlite").display().to_string()));
+    assert!(!reaches_others);
+}
+
+#[tokio::test]
+async fn a_file_engine_names_the_library_it_runs_on_in_this_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let (core, sqlite) = fixture(dir.path(), PEOPLE).await;
+    let duckdb = core
+        .open_file(
+            FileOpenRequest {
+                path: dir.path().join("browse.duckdb").display().to_string(),
+                driver_id: Some("duckdb".to_owned()),
+                read_only: false,
+                create: true,
+                key: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let sqlite_server = sqlite.server().unwrap();
+    let duckdb_server = duckdb.server().unwrap();
+    sqlite.close().await.unwrap();
+    duckdb.close().await.unwrap();
+
+    assert_eq!(sqlite_server.product, "SQLite");
+    assert_eq!(sqlite_server.kind, ServerKind::Library);
+    assert!(
+        sqlite_server
+            .version
+            .as_deref()
+            .is_some_and(|version| version.starts_with("3.")),
+        "{sqlite_server:?}"
+    );
+    assert_eq!(sqlite_server.report, None);
+    assert_eq!(duckdb_server.product, "DuckDB");
+    assert_eq!(duckdb_server.kind, ServerKind::Library);
+    assert!(
+        duckdb_server
+            .version
+            .as_deref()
+            .is_some_and(|version| version.starts_with(|first: char| first.is_ascii_digit())),
+        "the v stayed: {duckdb_server:?}"
+    );
+    assert_eq!(duckdb_server.report, None, "{duckdb_server:?}");
+    assert_eq!(sqlite.server(), None, "a closed session kept its server");
 }
 
 #[tokio::test]
@@ -561,7 +621,14 @@ async fn a_trigger_reads_back_and_a_function_is_unsupported_on_sqlite() {
     let CoreError::Failed { info } = function else {
         unreachable!("a function was read: {function:?}")
     };
-    assert_eq!(info.codes, ["operation.driver", "driver.unsupported"]);
+    assert_eq!(
+        info.codes,
+        [
+            "operation.driver",
+            "driver.unsupported",
+            "unsupported.object_definitions"
+        ]
+    );
     assert_eq!(key.code(), "ffi.no_definition");
 }
 
@@ -576,7 +643,7 @@ async fn an_editor_moves_to_a_database_only_where_the_engine_switches_one() {
     editor.close().await.unwrap();
     session.close().await.unwrap();
 
-    assert_eq!(refused.code(), "driver.unsupported");
+    assert_eq!(refused.code(), "unsupported.database_switching");
 }
 
 const REFERENCES: &str = "CREATE TABLE parent (code TEXT NOT NULL, region INTEGER NOT NULL, \
@@ -687,7 +754,7 @@ async fn a_null_part_leads_nowhere_an_empty_text_is_a_value_and_a_sorted_set_rea
             .is_empty()
     );
     // Descending by id, so the sorted set's first row is the last one read.
-    let sorted = children.sorted(0, false).unwrap();
+    let sorted = children.sorted(0, false, None).await.unwrap();
     let first = keys.row_references(sorted.clone(), 0, None).unwrap();
     let (_, filter) = filter_of(followed(&keys, sorted, 0, &first.referenced[0])).unwrap();
     assert_eq!(filter.rules[0], rule("code", FilterOpTag::Eq, Some("")));

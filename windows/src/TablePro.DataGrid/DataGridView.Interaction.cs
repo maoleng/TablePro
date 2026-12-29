@@ -17,14 +17,46 @@ namespace TablePro.DataGrid;
 public sealed partial class DataGridView
 {
     private CancellationTokenSource? _copy;
+    private int _copyGeneration;
     private bool _dragging;
     private bool _dragFrozen;
 
     public int Copies { get; private set; }
 
+    // Called on the UI thread with the range a copy takes and whether it has headers; the work it returns runs with the
+    // copy on the pool and gives the cells a paste reads back exactly, offered beside the text. Null where there are none.
+    public Func<CellRange, bool, Func<string?>?>? CopyCells { get; set; }
+
+    // Ctrl+V and Shift+Insert in an editable grid, which the host answers with the clipboard's rows.
+    public event EventHandler? PasteRequested;
+
+    // Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z or Y, in an editable grid, for the host's pending row edits.
+    public event EventHandler? UndoRequested;
+
+    public event EventHandler? RedoRequested;
+
     // Moves the focused cell for a key, as OnKeyDown does; false when the key is not the grid's or an editor is open.
     public bool HandleKey(VirtualKey key, bool control, bool shift)
     {
+        // An empty table takes these too: a paste into it, an undo of the rows it lost.
+        if (_data is not null && ColumnCount > 0 && !IsEditing && IsEditable)
+        {
+            if ((key == VirtualKey.V && control && !shift) || (key == VirtualKey.Insert && shift && !control))
+            {
+                PasteRequested?.Invoke(this, EventArgs.Empty);
+                return true;
+            }
+            if (key == VirtualKey.Z && control && !shift)
+            {
+                UndoRequested?.Invoke(this, EventArgs.Empty);
+                return true;
+            }
+            if ((key == VirtualKey.Y && control) || (key == VirtualKey.Z && control && shift))
+            {
+                RedoRequested?.Invoke(this, EventArgs.Empty);
+                return true;
+            }
+        }
         if (_data is null || RowCount == 0 || ColumnCount == 0 || IsEditing)
         {
             return false;
@@ -59,8 +91,9 @@ public sealed partial class DataGridView
             case VirtualKey.A when control:
                 SelectAll();
                 return true;
-            case VirtualKey.C when control:
-            case VirtualKey.Insert when control:
+            // Ctrl+Shift+C is Copy with headers, the menu's key.
+            case VirtualKey.C when control && !shift:
+            case VirtualKey.Insert when control && !shift:
                 _ = CopySelectionAsync();
                 return true;
             // Typing does not start an edit, as on macOS.
@@ -169,8 +202,19 @@ public sealed partial class DataGridView
         }
     }
 
+    // A copy the host renders itself takes its turn as the grid's own copies do: the latest of either kind wins the
+    // clipboard, and one still running loses it.
+    public int BeginCopy()
+    {
+        _copy?.Cancel();
+        return ++_copyGeneration;
+    }
+
+    public bool IsLatestCopy(int generation) => generation == _copyGeneration;
+
     // On a pool thread with a reader of its own, so a selection of any size copies without blocking the UI thread.
-    public async Task<bool> CopySelectionAsync()
+    // With headers, the columns' names make the first line.
+    public async Task<bool> CopySelectionAsync(bool withHeaders = false)
     {
         if (_data is null)
         {
@@ -181,24 +225,33 @@ public sealed partial class DataGridView
         {
             return false;
         }
+        string[]? headers = withHeaders
+            ? [.. Enumerable.Range(range.FirstColumn, range.ColumnCount).Select(_data.GetColumnName)]
+            : null;
+        var cells = CopyCells?.Invoke(range, withHeaders);
         if (_copy is not null)
         {
             await _copy.CancelAsync().ConfigureAwait(true);
         }
         using var cancel = new CancellationTokenSource();
         _copy = cancel;
+        var generation = ++_copyGeneration;
         var data = _data;
         var edited = _edited;
         // Taken with the range, so a later swap of the edits cannot move the rows it names.
         var edits = edited?.Edits ?? GridEdits.None;
         try
         {
-            var text = await Task.Run(() =>
+            var (text, json) = await Task.Run(() =>
             {
                 using var reader = edited is null ? data.OpenReader() : edited.OpenReader(edits);
-                return GridCopy.Tsv(reader, range, cancel.Token);
+                var tsv = GridCopy.Tsv(reader, range, headers, cancel.Token);
+                return (tsv, cells?.Invoke());
             }, cancel.Token).ConfigureAwait(true);
-            if (cancel.IsCancellationRequested || !ClipboardText.TrySet(text))
+            // The cells read the host's edits as they are now; after an edit or another page they would not match the text.
+            var same = ReferenceEquals(_data, data) && ReferenceEquals(_edited?.Edits ?? GridEdits.None, edits);
+            (string, string)? extra = json is null || !same ? null : (Interop.GridCopy.CellsFormat, json);
+            if (cancel.IsCancellationRequested || !IsLatestCopy(generation) || !ClipboardText.TrySet(text, extra))
             {
                 return false;
             }
@@ -374,6 +427,12 @@ public sealed partial class DataGridView
         if (e.Key == VirtualKey.Escape && IsMovingColumn)
         {
             CancelColumnMove();
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == VirtualKey.Escape && OpenRefusal is not null)
+        {
+            CloseRefusal();
             e.Handled = true;
             return;
         }
@@ -595,7 +654,7 @@ public sealed partial class DataGridView
             ((DrawnRow)row).Invalidate();
         }
         var highContrast = Painter.Colors.HighContrast;
-        if (highContrast || _edited is not null)
+        if (highContrast || _edited is not null || _tints is not null)
         {
             foreach (var (_, row) in _rowsLayout.Realized)
             {
@@ -616,6 +675,7 @@ public sealed partial class DataGridView
 
     private void RaiseFocusChanged()
     {
+        CloseRefusal();
         FocusedCellChanged?.Invoke(this, EventArgs.Empty);
         if (FocusState != FocusState.Unfocused && AutomationPeer.ListenerExists(AutomationEvents.AutomationFocusChanged)
             && FrameworkElementAutomationPeer.CreatePeerForElement(this) is DataGridAutomationPeer peer)

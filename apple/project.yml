@@ -49,8 +49,10 @@ packages:
     path: Packages/TableProCore
   TableProMacCore:
     path: Packages/TableProMacCore
-  TableProOracle:
-    path: Packages/TableProOracle
+  # The shared Rust core (core/docs/decisions/0010-macos-on-the-core.md). Its binary target comes from
+  # scripts/build-core.sh, which has to run before a package resolve or a build.
+  TableProFFI:
+    path: Packages/TableProFFI
   # Exact, because .github/actions/setup-sparkle installs the feed signing tools from this pin.
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
@@ -62,8 +64,7 @@ packages:
   PostHog:
     url: https://github.com/PostHog/posthog-ios
     exactVersion: 3.92.7
-  # Already in the graph through Packages/TableProOracle. Declared here so the Kafka plugin
-  # can link them directly: Kafka is a length-prefixed binary protocol over TCP, and NIOSSL
+  # The Kafka plugin's: Kafka is a length-prefixed binary protocol over TCP, and NIOSSL
   # reads the PEM paths SSLConfiguration already carries.
   swift-nio:
     url: https://github.com/apple/swift-nio
@@ -90,9 +91,12 @@ targetTemplates:
       - Plugins/Shared/PluginConnectTimeout.swift
       - Plugins/Shared/PluginQueryTimeout.swift
       - Plugins/Shared/PluginURLSessionTaskBox.swift
+      - Plugins/Shared/PluginURLSessionTaskRegistry.swift
       - Plugins/Shared/PluginRedirectRefusingDelegate.swift
+      - Plugins/Shared/PluginServerTrustDelegate.swift
       - Plugins/Shared/PluginNameSpellings.swift
       - Plugins/Shared/PluginRowBatcher.swift
+      - Plugins/Shared/PluginStatementTickets.swift
     dependencies:
       - target: TableProPluginKit
         embed: false
@@ -270,6 +274,8 @@ targetTemplates:
           - $(inherited)
           - -force_load
           - $(SRCROOT)/Libs/libsqlite3_vendored.a
+          - -framework
+          - Security
 
   # An export spills what its reader has not taken yet, as SQLite's does.
   ClickHouseLinkage:
@@ -331,6 +337,15 @@ targets:
         buildPhase: resources
       # The MCP client catalog, one file the Linux app reads too.
       - path: ../core/crates/mcp/clients.json
+        buildPhase: resources
+      # The AI model catalog, one file the Linux and Windows apps read too.
+      - path: ../core/crates/ai/ai-models.json
+        buildPhase: resources
+      # The sample database every app ships, one copy in the core.
+      - path: ../core/resources/Chinook.sqlite
+        buildPhase: resources
+      # The shortcut presets, one file the Linux and Windows apps read through the core.
+      - path: ../core/crates/core/keymaps.json
         buildPhase: resources
       - path: TablePro/CLI/tablepro
         buildPhase:
@@ -430,6 +445,10 @@ targets:
       - target: CSVImport
         embed: true
         copy: { destination: plugins }
+      - target: TableProDockTile
+        embed: true
+        codeSign: true
+        copy: { destination: plugins }
       - package: TableProEditor
         products: [TableProEditorKit, TableProTextEngine]
       - package: TableProGrammars
@@ -437,9 +456,10 @@ targets:
       - package: Yams
       - package: PostHog
       - package: TableProCore
-        products: [TableProAutocomplete, TableProConnectionLibrary, TableProCoreTypes, TableProEtcdCore, TableProFirebaseCore, TableProGeometry, TableProGoogleCloud, TableProGzip, TableProHTTP, TableProImport, TableProInfluxDBCore, TableProLogRedaction, TableProMemcachedCore, TableProNumberFormatting, TableProProcess, TableProQdrantCore, TableProRedisCore, TableProSQLFile, TableProSQLGrammar, TableProSQLQuoting, TableProSQLVocabulary, TableProSSHTransport, TableProSyncTransport, TableProTLSClientIdentity, TableProTabular, TableProTabularIO, TableProTheme, TableProWeaviateCore]
+        products: [TableProAutocomplete, TableProConnectionLibrary, TableProCoreTypes, TableProEtcdCore, TableProFirebaseCore, TableProGeometry, TableProGoogleCloud, TableProGzip, TableProHTTP, TableProImport, TableProInfluxDBCore, TableProLogRedaction, TableProMemcachedCore, TableProNumberFormatting, TableProProcess, TableProQdrantCore, TableProRedisCore, TableProSQLFile, TableProSQLGrammar, TableProSQLQuoting, TableProSQLVocabulary, TableProSSHTransport, TableProSyncTransport, TableProTLSClientIdentity, TableProTabular, TableProTabularIO, TableProTheme, TableProUIModels, TableProWeaviateCore]
       - package: TableProMacCore
         products: [TableProCloudAPI, TableProMCP, TableProMCPClients, TableProSSHConfig, TableProUtilities]
+      - package: TableProFFI
     # Writes nothing for a version CHANGELOG.md has no section for, so a 0.0.0-dev build ships no notes.
     postCompileScripts:
       - name: Write WhatsNew.md
@@ -501,6 +521,31 @@ targets:
           COPY_PHASE_STRIP: YES
           # Debug keeps its exports: the test bundle links against the app.
           EXPORTED_SYMBOLS_FILE: $(SRCROOT)/Configs/NoExportedSymbols.exp
+
+  # Loaded by macOS, independently of the app and its database plugins.
+  TableProDockTile:
+    type: bundle
+    platform: macOS
+    sources:
+      - TableProDockTile
+      - TablePro/Models/Settings/DockIcon.swift
+    settings:
+      base:
+        DEVELOPMENT_TEAM: $(TABLEPRO_DEVELOPMENT_TEAM)
+        ENABLE_HARDENED_RUNTIME: YES
+        EXPORTED_SYMBOLS_FILE: $(SRCROOT)/Configs/NoExportedSymbols.exp
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSPrincipalClass: $(PRODUCT_MODULE_NAME).TableProDockTile
+        # DockIcon.swift strings already export from TablePro; avoid duplicate catalog entries.
+        LOCALIZATION_EXPORT_SUPPORTED: NO
+        PRODUCT_BUNDLE_IDENTIFIER: $(TABLEPRO_APP_BUNDLE_IDENTIFIER).DockTile
+        SKIP_INSTALL: YES
+        SWIFT_APPROACHABLE_CONCURRENCY: YES
+        SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY: YES
+        WRAPPER_EXTENSION: docktileplugin
+      configs:
+        Release:
+          DEPLOYMENT_POSTPROCESSING: YES
 
   # ─── Plugin ABI ───────────────────────────────────────────────────────────────
 
@@ -763,7 +808,7 @@ targets:
       principalClass: SQLExportPlugin
     dependencies:
       - package: TableProCore
-        product: TableProGzip
+        products: [TableProGzip, TableProMSSQLCore, TableProSQLQuoting]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.TablePro.SQLExportPlugin
@@ -833,6 +878,9 @@ targets:
     templates: [PluginTests, MySQLLinkage]
     templateAttributes:
       folder: MySQLDriverPlugin
+    dependencies:
+      - package: TableProCore
+        product: TableProTestSupport
 
   PostgreSQLDriverTests:
     templates: [PluginTests, PostgreSQLLinkage]
@@ -867,15 +915,23 @@ targets:
       - TablePro/Core/RemoteSQLite/RemoteSQLiteWire.swift
     dependencies:
       - package: TableProCore
-        products: [TableProGzip, TableProSQLGrammar, TableProTestSupport]
+        products: [TableProGzip, TableProMSSQLCore, TableProSQLGrammar, TableProSQLQuoting, TableProTestSupport]
 
+  # Also holds the tests of the HTTP code the registry-only drivers share, since those have no test target.
   ClickHouseDriverTests:
     templates: [PluginTests, ClickHouseLinkage]
     templateAttributes:
       folder: ClickHouseDriverPlugin
+    sources:
+      - Plugins/SharedHTTP
+      - Plugins/SharedTLS
     dependencies:
       - package: TableProCore
         product: TableProTestSupport
+      - package: TableProCore
+        product: TableProTLSTestFixtures
+      - package: TableProCore
+        product: TableProHTTP
 
   # The eleven bundled format plugins in one bundle: none links a C library, and no two declare the
   # same top-level name. SQLiteLinkage is for the round-trip tests, which need the SQLite the driver ships.
@@ -923,7 +979,7 @@ targets:
     dependencies:
       - target: TableProPluginKit
       - package: TableProCore
-        products: [TableProJavaScriptText, TableProGzip, TableProNumberFormatting, TableProTabularIO]
+        products: [TableProJavaScriptText, TableProGzip, TableProMSSQLCore, TableProNumberFormatting, TableProSQLQuoting, TableProTabularIO]
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
@@ -1011,9 +1067,13 @@ targets:
     templateAttributes:
       folder: CloudflareD1DriverPlugin
       principalClass: CloudflareD1Plugin
+    sources:
+      - Plugins/SharedHTTP
     dependencies:
       - package: TableProCore
         product: TableProSQLGrammar
+      - package: TableProCore
+        product: TableProHTTP
 
   CloudflareR2SQLDriverPlugin:
     templates: [DriverPlugin]
@@ -1022,7 +1082,7 @@ targets:
       principalClass: CloudflareR2SQLPlugin
     dependencies:
       - package: TableProCore
-        products: [TableProR2SQLCore, TableProSQLGrammar]
+        products: [TableProR2SQLCore, TableProSQLGrammar, TableProWireIO]
 
   DuckDBDriver:
     templates: [DriverPlugin]
@@ -1064,7 +1124,7 @@ targets:
       principalClass: DamengPlugin
     dependencies:
       - package: TableProCore
-        product: TableProDamengCore
+        products: [TableProDamengCore, TableProSQLGrammar, TableProTLSClientIdentity]
     settings:
       base:
         HEADER_SEARCH_PATHS:
@@ -1081,7 +1141,6 @@ targets:
           - Security
           - -framework
           - CoreFoundation
-          - -liconv
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/Plugins/DamengDriverPlugin/CDameng
 
   HanaDriver:
@@ -1098,13 +1157,22 @@ targets:
     templateAttributes:
       folder: ElasticsearchDriverPlugin
       principalClass: ElasticsearchPlugin
+    sources:
+      - Plugins/SharedHTTP
+      - Plugins/SharedTLS
     dependencies:
+      - package: TableProCore
+        product: TableProHTTP
+      - package: TableProCore
+        product: TableProWireIO
       - package: TableProCore
         product: TableProElasticsearchCore
       - package: TableProCore
         product: TableProNumberFormatting
       - package: TableProCore
         product: TableProDocumentPath
+      - package: TableProCore
+        product: TableProTLSClientIdentity
 
   EtcdDriverPlugin:
     templates: [DriverPlugin]
@@ -1168,6 +1236,7 @@ targets:
       folder: LibSQLDriverPlugin
       principalClass: LibSQLPlugin
     sources:
+      - Plugins/SharedHTTP
       - Plugins/SharedSpill
     dependencies:
       - package: TableProCore
@@ -1178,12 +1247,16 @@ targets:
         product: TableProSQLiteCore
       - package: TableProCore
         product: TableProWireIO
+      - package: TableProCore
+        product: TableProHTTP
     settings:
       base:
         OTHER_LDFLAGS:
           - $(inherited)
           - -force_load
           - $(SRCROOT)/Libs/libsqlite3_vendored.a
+          - -framework
+          - Security
 
   MSSQLDriver:
     templates: [DriverPlugin]
@@ -1274,17 +1347,6 @@ targets:
       - package: swift-nio-ssl
         product: NIOSSL
 
-  OracleDriver:
-    templates: [DriverPlugin]
-    templateAttributes:
-      folder: OracleDriverPlugin
-      principalClass: OraclePlugin
-    dependencies:
-      - package: TableProCore
-        products: [TableProLogRedaction, TableProSQLGrammar, TableProSQLVocabulary]
-      - package: TableProOracle
-        product: TableProOracleCore
-
   SnowflakeDriverPlugin:
     templates: [DriverPlugin]
     templateAttributes:
@@ -1310,9 +1372,13 @@ targets:
     templateAttributes:
       folder: SurrealDBDriverPlugin
       principalClass: SurrealDBPlugin
+    sources:
+      - Plugins/SharedTLS
     dependencies:
       - package: TableProCore
         product: TableProNumberFormatting
+      - package: TableProCore
+        product: TableProTLSClientIdentity
 
   TeradataDriver:
     templates: [DriverPlugin]
@@ -1339,11 +1405,20 @@ targets:
     templateAttributes:
       folder: TypesenseDriverPlugin
       principalClass: TypesensePlugin
+    sources:
+      - Plugins/SharedHTTP
+      - Plugins/SharedTLS
     dependencies:
+      - package: TableProCore
+        product: TableProHTTP
+      - package: TableProCore
+        product: TableProWireIO
       - package: TableProCore
         product: TableProNumberFormatting
       - package: TableProCore
         product: TableProDocumentPath
+      - package: TableProCore
+        product: TableProTLSClientIdentity
 
   BigtableDriverPlugin:
     templates: [DriverPlugin]
@@ -1365,6 +1440,8 @@ targets:
       principalClass: FirebasePlugin
     dependencies:
       - package: TableProCore
+        product: TableProWireIO
+      - package: TableProCore
         product: TableProGoogleCloud
       - package: TableProCore
         product: TableProFirebaseCore
@@ -1378,33 +1455,47 @@ targets:
     templateAttributes:
       folder: QdrantDriverPlugin
       principalClass: QdrantPlugin
+    sources:
+      - Plugins/SharedHTTP
     dependencies:
+      - package: TableProCore
+        product: TableProWireIO
       - package: TableProCore
         product: TableProQdrantCore
       - package: TableProCore
         product: TableProQdrantClient
       - package: TableProCore
         product: TableProTLSClientIdentity
+      - package: TableProCore
+        product: TableProHTTP
 
   WeaviateDriverPlugin:
     templates: [DriverPlugin]
     templateAttributes:
       folder: WeaviateDriverPlugin
       principalClass: WeaviatePlugin
+    sources:
+      - Plugins/SharedTLS
     dependencies:
       - package: TableProCore
         product: TableProWeaviateCore
       - package: TableProCore
         product: TableProWeaviateClient
+      - package: TableProCore
+        product: TableProTLSClientIdentity
 
   InfluxDBDriverPlugin:
     templates: [DriverPlugin]
     templateAttributes:
       folder: InfluxDBDriverPlugin
       principalClass: InfluxDBPlugin
+    sources:
+      - Plugins/SharedTLS
     dependencies:
       - package: TableProCore
         product: TableProInfluxDBCore
+      - package: TableProCore
+        product: TableProTLSClientIdentity
 
 # Every plugin is in exactly one of BundledPlugins (embedded in the app) and RegistryPlugins (each
 # release publishes it); scripts/ci/check-plugin-manifest.py enforces it. AllPlugins compiles both.
@@ -1451,7 +1542,6 @@ aggregateTargets:
       - MSSQLDriver
       - MongoDBDriver
       - Neo4jDriverPlugin
-      - OracleDriver
       - ParquetExport
       - QdrantDriverPlugin
       - SnowflakeDriverPlugin

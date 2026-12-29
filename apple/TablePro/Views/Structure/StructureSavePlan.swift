@@ -38,27 +38,55 @@ internal extension StructureEditingSession {
         )
     }
 
+    // What Save runs for the staged triggers, in its order, as each engine's strategy runs it.
+    func stagedTriggerStatements() async -> [String] {
+        let staged = changeManager.stagedTriggers
+        guard !staged.isEmpty else { return [] }
+        let tableName = tableName
+        let schema = scope.schema
+        let databaseType = connection.type
+        let resolved = try? await DatabaseManager.shared.withMetadataDriver(scope: scope) { driver -> [String] in
+            staged.flatMap { trigger -> [String] in
+                switch trigger.kind {
+                case .create:
+                    return TriggerEditing.statements(in: trigger.sql, databaseType: databaseType)
+                case .edit(let originalName, _):
+                    let drop = driver.triggerEditUsesReplace
+                        ? nil
+                        : driver.generateDropTriggerSQL(name: originalName, table: tableName, schema: schema)
+                    return [drop].compactMap { $0 } + TriggerEditing.statements(in: trigger.sql, databaseType: databaseType)
+                case .drop:
+                    return [driver.generateDropTriggerSQL(name: trigger.name, table: tableName, schema: schema)].compactMap { $0 }
+                }
+            }
+        }
+        return resolved ?? staged.filter { !$0.isDrop }.map(\.sql)
+    }
+
     func previewStagedChanges(coordinator: MainContentCoordinator) async {
         let changes = changeManager.getChangesArray()
-        guard !changes.isEmpty else { return }
+        guard !changes.isEmpty else {
+            let triggerStatements = await stagedTriggerStatements()
+            guard !triggerStatements.isEmpty, mayPresentPreview(on: coordinator) else { return }
+            coordinator.presentChangeReview(triggerStatements)
+            return
+        }
 
         let plan: StructureSavePlan
         do {
             plan = try await stagedSavePlan(for: changes)
         } catch {
             guard mayPresentPreview(on: coordinator) else { return }
-            coordinator.toolbarState.previewStatements = [
-                String(format: String(localized: "-- Error generating SQL: %@"), error.localizedDescription)
-            ]
-            coordinator.activeSheet = .sqlPreview
+            coordinator.presentChangeReview([], failure: error.localizedDescription)
             return
         }
 
         guard mayPresentPreview(on: coordinator) else { return }
         switch plan {
         case .alter:
-            coordinator.toolbarState.previewStatements = plan.displayStatements
-            coordinator.activeSheet = .sqlPreview
+            let triggerStatements = await stagedTriggerStatements()
+            guard mayPresentPreview(on: coordinator) else { return }
+            coordinator.presentChangeReview(plan.displayStatements + triggerStatements)
         case .rebuild(let prepared):
             coordinator.tableRebuildRequest = TableRebuildReviewRequest(
                 tableName: prepared.tableName,

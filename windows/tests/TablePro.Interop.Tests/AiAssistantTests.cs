@@ -139,6 +139,32 @@ public sealed class AiAssistantTests : IAsyncLifetime
         Assert.Empty(server.Seen);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AgentModeAsksTheAppBeforeItUsesAnotherConnection(bool allowed)
+    {
+        using var server = new FakeAiServer("Done.");
+        var saved = await _core.Library.SaveAsync(
+            new SavedConnection(null, "payroll", "sqlite", "", 0, DatabasePath, "", TlsSettings.Disabled),
+            ConnectionSecrets.None);
+        await using var other = await _core.ConnectAsync(
+            saved.Id!.Value,
+            cancellationToken: TestContext.Current.CancellationToken);
+        server.ToolCalls.Enqueue(new("browse_table", new { connection_id = saved.Id, table = "customers" }));
+        var approver = new Approver(allowed);
+
+        var events = await ReadAsync(_core.Assistant.ReplyAgentic(
+            _session, Compatible(server), Question("names?"), projectId: null, new NoWindows(), approver));
+
+        var asked = Assert.Single(approver.Asked);
+        Assert.Equal((saved.Id, "payroll", DatabasePath), (asked.Connection.Id, asked.Connection.Name, asked.Connection.Database));
+        var finished = Assert.Single(events.OfType<AiReplyEvent.ToolFinished>());
+        Assert.Equal(allowed, !finished.IsError);
+        Assert.Equal(allowed, finished.Output.Contains("Ada Lovelace", StringComparison.Ordinal));
+        Assert.Equal(allowed, server.Seen[^1].Body.Contains("Ada Lovelace", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task ASaveThatLeavesThePolicyOutKeepsTheOneStored()
     {
@@ -162,6 +188,53 @@ public sealed class AiAssistantTests : IAsyncLifetime
 
         var models = await _core.Assistant.ListModelsAsync(Compatible(server), TestContext.Current.CancellationToken);
 
-        Assert.Equal(["llama3.2:latest", "qwen3"], models);
+        Assert.Equal(["llama3.2:latest", "qwen3"], models.Select(model => model.Id));
+        Assert.All(models, model => Assert.False(model.IsOffline || model.IsDefault));
+    }
+
+    [Fact]
+    public void AHostedProviderHasOfflineModelsAndADefaultAndTheCompatibleServerHasNone()
+    {
+        foreach (var provider in new[] { AiProvider.Anthropic, AiProvider.OpenAI })
+        {
+            var offline = _core.Assistant.OfflineModels(provider);
+            var preferred = _core.Assistant.DefaultModel(provider);
+
+            Assert.All(offline, model => Assert.True(model.IsOffline));
+            Assert.Contains(offline, model => model.Id == preferred);
+        }
+
+        Assert.Empty(_core.Assistant.OfflineModels(AiProvider.OpenAICompatible));
+        Assert.Null(_core.Assistant.DefaultModel(AiProvider.OpenAICompatible));
+    }
+
+    private sealed class Approver(bool allowed) : IAiApprover
+    {
+        public List<AiConnectionRequest> Asked { get; } = [];
+
+        public bool Approve(AiWriteRequest request) => false;
+
+        public bool ApproveConnection(AiConnectionRequest request)
+        {
+            Asked.Add(request);
+            return allowed;
+        }
+
+        public void Withdraw(ulong requestId)
+        {
+        }
+    }
+
+    private sealed class NoWindows : IMcpAppHost
+    {
+        public bool OpenConnection(Guid connectionId) => false;
+
+        public bool IsConnecting(Guid connectionId) => false;
+
+        public bool Approve(McpWriteRequest request) => false;
+
+        public void Withdraw(ulong requestId)
+        {
+        }
     }
 }

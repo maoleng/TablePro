@@ -48,6 +48,8 @@ struct OnboardingHeader: View {
     let message: LocalizedStringResource?
     let image: OnboardingHeaderImage
 
+    @ScaledMetric(relativeTo: .largeTitle) private var symbolSize: CGFloat = 56
+
     var body: some View {
         VStack(spacing: 16) {
             switch image {
@@ -55,7 +57,7 @@ struct OnboardingHeader: View {
                 AppIconImage()
             case .symbol(let name):
                 Image(systemName: name)
-                    .font(.system(size: 56))
+                    .font(.system(size: symbolSize))
                     .foregroundStyle(.tint)
                     .symbolRenderingMode(.hierarchical)
                     .accessibilityHidden(true)

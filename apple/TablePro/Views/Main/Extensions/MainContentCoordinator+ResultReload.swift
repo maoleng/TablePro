@@ -14,7 +14,7 @@ extension MainContentCoordinator {
             runQuery(onTab: tabId, viewport: .keepPlace)
             return
         }
-        guard tab.display.activeResultSet != nil, let rerun = tab.sortRerun else { return }
+        guard tab.display.activeResultSet != nil, let rerun = tab.resultRerun else { return }
         rerunActiveResult(rerun, viewport: .keepPlace, onTab: tabId)
     }
 
@@ -67,16 +67,17 @@ extension MainContentCoordinator {
                 let direction = sortCol.direction == .ascending ? "ASC" : "DESC"
                 return "\(self.queryBuilder.quoteIdentifier(columnName)) \(direction)"
             }.joined(separator: ", ")
+            let dialect = self.services.pluginManager.sqlDialect(for: self.connection.type)
             let orderQuery = rerun.transformingSQL {
-                QuerySqlParser.applyingOrderBy(orderClause, to: $0, grammar: self.lexicalGrammar)
+                QuerySqlParser.applyingOrderBy(orderClause, to: $0, grammar: self.lexicalGrammar, dialect: dialect)
             }
             guard let current = self.tabManager.tabs.first(where: { $0.id == tabId }),
                   self.rerunBatches(for: orderQuery, of: current) != nil,
                   self.tabManager.mutate(tabId: tabId, { tab in
                       tab.sortState = newState
                       tab.hasUserInteraction = true
+                      // Load-more state stays until the sorted read lands: a denied, stopped or failed one leaves the cut rows on screen.
                       tab.pagination.reset()
-                      tab.pagination.resetLoadMore()
                   }) else { return }
             self.rerunActiveResult(orderQuery, viewport: .firstRow, onTab: tabId)
         }
@@ -98,10 +99,25 @@ extension MainContentCoordinator {
         return tabManager.selectedTabId == target.tabId && rereadStillApplies(source)
     }
 
+    // Whether sending the result's own statement again could change data: a write that returned rows, or a routine
+    // call Run Routine marked. Every read that fetches the rows a second time asks this first.
+    func repeatingMayChangeData(resultOf tab: QueryTab) -> Bool {
+        guard let sql = tab.sortRerun?.sql ?? tab.pagination.baseQueryForMore else { return false }
+        return tab.content.forbidsRepeating(sql)
+            || OperationKind.worst(of: [sql], databaseType: connection.type).declaresWrite
+    }
+
+    // An export streams the statement as text, so one that ran with bound values can't be sent again either.
+    func exportsByRunningAgain(_ tab: QueryTab) -> Bool {
+        tab.pagination.hasMoreRows && tab.pagination.baseQueryForMore != nil
+            && tab.pagination.baseQueryParameterValues?.isEmpty ?? true
+            && !repeatingMayChangeData(resultOf: tab)
+    }
+
     /// Nil unless the result can be read again as it was: one statement, and a read. A write behind
     /// the rows must not run a second time.
     private func rerunBatches(for rerun: ResultRerun, of tab: QueryTab) -> [ExecutableBatch]? {
-        guard tab.tabType == .query else { return nil }
+        guard tab.tabType == .query, !tab.content.forbidsRepeating(rerun.sql) else { return nil }
         let batches = queryExecutionCoordinator.executionBatches(in: rerun.sql)
         let statements = batches.flatMap(\.statements)
         guard statements.count == 1,

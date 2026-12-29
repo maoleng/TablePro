@@ -52,7 +52,7 @@ final class RedisClusterChannel: RedisCommandChannel, @unchecked Sendable {
     private var isShuttingDown = false
     private var awaitingConnectFinish = false
     private var activeConnectDeadline: RedisConnectDeadline?
-    private var cachedVersion: String?
+    private var cachedRelease: RedisServerRelease?
     private var home = 0
     private var servedDatabases = 1
 
@@ -75,6 +75,11 @@ final class RedisClusterChannel: RedisCommandChannel, @unchecked Sendable {
     }
 
     var supportsDatabaseSelection: Bool { servedDatabaseCount > 1 }
+
+    var holdsOpenBlock: Bool {
+        let nodes = lock.withLock { Array(connections.values) }
+        return nodes.contains { $0.holdsOpenBlock }
+    }
 
     /// Any node: the cluster bus delivers every classic PUBLISH to every node's subscribers.
     func pubSubConnection() -> RedisPluginConnection? {
@@ -153,10 +158,10 @@ final class RedisClusterChannel: RedisCommandChannel, @unchecked Sendable {
         open.forEach { $0.cancelCurrentQuery() }
     }
 
-    func serverVersion() -> String? {
+    func serverRelease() -> RedisServerRelease? {
         lock.lock()
         defer { lock.unlock() }
-        return cachedVersion
+        return cachedRelease
     }
 
     func currentDatabase() -> Int {
@@ -187,6 +192,11 @@ final class RedisClusterChannel: RedisCommandChannel, @unchecked Sendable {
 
     func reportedDatabaseCount() async throws -> Int? {
         servedDatabaseCount
+    }
+
+    // The count is known without asking, and the keyspace is one read per primary.
+    func databaseCountAndKeyCounts() async throws -> (reported: Int?, keyCounts: [Int: Int]?) {
+        (servedDatabaseCount, try await keyCountsByDatabase())
     }
 
     /// `INFO keyspace` describes the node that answers it, so each primary's is read and added up.
@@ -245,16 +255,32 @@ final class RedisClusterChannel: RedisCommandChannel, @unchecked Sendable {
             grouped[target]?.append((index, command))
         }
 
+        // Each node has its own connection, so the parts go out together: a page costs one round trip, not one per node.
+        let parts = order.compactMap { target -> (address: RedisNodeAddress, entries: [(index: Int, command: [Data])])? in
+            guard let entries = grouped[target], let address = address(forIdentifier: target) else { return nil }
+            return (address, entries)
+        }
+        let batches = try await withThrowingTaskGroup(of: (Int, [RedisReply]).self) { group in
+            for (position, part) in parts.enumerated() {
+                group.addTask {
+                    let connection = try await self.connection(to: part.address)
+                    return (position, try await connection.executePipeline(part.entries.map(\.command), scope: scope))
+                }
+            }
+            var batches = [[RedisReply]](repeating: [], count: parts.count)
+            for try await (position, batch) in group {
+                batches[position] = batch
+            }
+            return batches
+        }
+
         var replies = [RedisReply](repeating: .null, count: commands.count)
-        for target in order {
-            guard let entries = grouped[target], let address = address(forIdentifier: target) else { continue }
-            let connection = try await connection(to: address)
-            let batch = try await connection.executePipeline(entries.map(\.command), scope: scope)
-            for (entry, reply) in zip(entries, batch) {
+        for (part, batch) in zip(parts, batches) {
+            for (entry, reply) in zip(part.entries, batch) {
                 replies[entry.index] = try await resolveRedirectIfNeeded(
                     reply,
                     command: entry.command,
-                    from: address,
+                    from: part.address,
                     scope: scope
                 )
             }
@@ -440,7 +466,7 @@ final class RedisClusterChannel: RedisCommandChannel, @unchecked Sendable {
         for (part, target) in zip(parts, targets) {
             do {
                 replies.append(try await send(part, to: target, followRedirects: followRedirects, scope: scope))
-            } catch where !(error is CancellationError) {
+            } catch where !(error is CancellationError) && !(error is PluginStatementTickets.HeldBack) {
                 noteShardFailures(of: command, replies: replies, nodes: targets)
                 guard let partial = RedisPartialClusterWrite.assemble(
                     command: command, isWrite: isWrite, nodes: nodes, keys: keys,
@@ -610,9 +636,9 @@ final class RedisClusterChannel: RedisCommandChannel, @unchecked Sendable {
         return open
     }
 
-    private func adoptVersion(_ version: String?) {
+    private func adoptRelease(_ release: RedisServerRelease?) {
         lock.lock()
-        cachedVersion = version
+        cachedRelease = release
         lock.unlock()
     }
 
@@ -729,7 +755,7 @@ final class RedisClusterChannel: RedisCommandChannel, @unchecked Sendable {
         if let first = discovered.orderedMasters.first {
             let connection = try await connection(to: first.address, deadline: deadline)
             let info = (try? await connection.executeCommand(["INFO", "server"], scope: .outsideBlock))?.stringValue
-            adoptVersion(info.flatMap(RedisServerInfo.version(from:)))
+            adoptRelease(info.map(RedisServerInfo.release(from:)))
         }
 
         let served = await databasesServed(by: discovered.orderedMasters, deadline: deadline)

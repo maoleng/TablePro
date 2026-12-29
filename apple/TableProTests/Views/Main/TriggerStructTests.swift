@@ -88,6 +88,13 @@ struct InspectorTriggerTests {
         withEditor.structureEditor = ObjectIdentifier(editor)
         #expect(trigger(resultsViewMode: .structure) != withEditor)
     }
+
+    @Test("Selecting a Live Messages tab produces unequal triggers")
+    func liveMessagesTabSelected() {
+        var live = trigger(tableName: nil)
+        live.liveMessageTab = UUID()
+        #expect(trigger(tableName: nil) != live)
+    }
 }
 
 // MARK: - PendingChangeTrigger Tests
@@ -139,6 +146,24 @@ struct PendingChangeTriggerTests {
         var switched = makeTrigger()
         switched.selectedTabId = UUID()
         #expect(switched != makeTrigger())
+    }
+
+    // `hasDataChanges` stays true from the first staged row on, so the commit title's count needs its own fields.
+    @Test("Another staged row or column, or a switch to Structure, produces unequal triggers")
+    func countsAndTheViewChangeTheTrigger() {
+        var oneRow = makeTrigger(hasDataChanges: true)
+        oneRow.rowChangeCount = 1
+        var twoRows = oneRow
+        twoRows.rowChangeCount = 2
+        #expect(oneRow != twoRows)
+
+        var twoColumns = makeTrigger(hasStructureChanges: true)
+        twoColumns.structureChangeCount = 2
+        #expect(twoColumns != makeTrigger(hasStructureChanges: true))
+
+        var structure = makeTrigger()
+        structure.showsStructure = true
+        #expect(structure != makeTrigger())
     }
 
     @Test("Same values are equal")

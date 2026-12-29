@@ -9,14 +9,13 @@ use sourceview5::CompletionColumn;
 use sourceview5::prelude::*;
 use tablepro_core::dialect::SqlDialect;
 use tablepro_core::meta::ObjectInfo;
-use tablepro_core::sql_syntax::SqlGrammar;
+use tablepro_core::sql_syntax::completion::{CatalogAnswer, CatalogHome, CompletionScope, analyze, casefold};
 use tablepro_core::sql_syntax::script::{LexicalSettings, text_offsets};
+use tablepro_core::sql_syntax::{ColumnSlot, SqlGrammar};
 use tablepro_session::Session;
+use tablepro_session::completion::read_catalog;
 use tablepro_session::runtime::Tasks;
 
-use super::catalog_read::{self, CatalogAnswer, CatalogHome};
-use super::completion_scope::{self, CompletionScope};
-use super::fuzzy;
 use super::proposal_kind::ProposalKind;
 use super::proposal_list::{Candidate, ProposalList, Ranking};
 use super::sql_completion_provider_imp as imp;
@@ -25,8 +24,8 @@ use crate::services::active_session::ActiveSession;
 use crate::services::snippet_library::SnippetLibrary;
 
 glib::wrapper! {
-    /// Completes keywords, snippets, and the tables, views and columns of
-    /// the session's catalog, for what the statement at the cursor asks.
+    /// Completes keywords, snippets, the saved queries that have a keyword, and the tables, views
+    /// and columns of the session's catalog, for what the statement at the cursor asks.
     pub struct SqlCompletionProvider(ObjectSubclass<imp::SqlCompletionProvider>)
         @implements sourceview5::CompletionProvider;
 }
@@ -69,7 +68,7 @@ impl SqlCompletionProvider {
     /// ranking run on the runtime, so a schema of 50,000 tables never
     /// reaches the GTK thread as 50,000 objects.
     pub async fn proposals(&self, buffer: &gtk4::TextBuffer, word_start: i32, word: &str) -> gio::ListModel {
-        let needle = fuzzy::casefold(word);
+        let needle = casefold(word);
         let tasks = self.imp().deps.get().map(|deps| deps.tasks.clone());
         let Some(request) = self.request(buffer, word_start) else {
             return ProposalList::new(Ranking::new(Arc::from([]), &needle), tasks).upcast();
@@ -91,7 +90,7 @@ impl SqlCompletionProvider {
                 let blocking = tasks.clone();
                 tasks
                     .spawn_task(async move {
-                        let answer = catalog_read::read(session, request.scope.clone(), home).await;
+                        let answer = read_catalog(&session, request.scope.clone(), home).await;
                         blocking
                             .spawn_blocking_task(move || Ranking::new(request.candidates(&answer).into(), &ranked_for))
                             .await
@@ -111,7 +110,7 @@ impl SqlCompletionProvider {
     /// Narrow the list to the word now typed.
     pub fn refilter(&self, word: &str, model: &gio::ListModel) {
         if let Some(list) = model.downcast_ref::<ProposalList>() {
-            list.set_needle(&fuzzy::casefold(word));
+            list.set_needle(&casefold(word));
         }
     }
 
@@ -132,15 +131,15 @@ impl SqlCompletionProvider {
         let text = buffer.text(&start, &end, false);
         let cursor = usize::try_from(word_start - start.offset()).unwrap_or_default();
         let cursor = text_offsets::char_to_byte(&text, cursor);
-        let scope = completion_scope::analyze(&text, cursor, grammar, LexicalSettings::default_for(grammar))?;
+        let scope = analyze(&text, cursor, grammar, LexicalSettings::default_for(grammar))?;
         // Where a keyword can go, so can a statement. A command engine
         // has no catalog or keywords to complete, only its snippets.
         let offers_snippets = !grammar.is_sql() || matches!(scope, CompletionScope::General { .. });
         let snippets = match self.imp().deps.get() {
             Some(deps) if offers_snippets => {
-                let driver = session.as_ref().map(|session| session.metadata().driver_id.as_str());
+                let connection = session.as_ref().map(|session| session.metadata().id);
                 deps.snippets
-                    .offered(driver, grammar)
+                    .offered(connection, grammar)
                     .into_iter()
                     .map(Candidate::snippet)
                     .collect()
@@ -170,6 +169,9 @@ struct Request {
 
 impl Request {
     fn candidates(&self, answer: &CatalogAnswer) -> Vec<Candidate> {
+        if let CompletionScope::ColumnType { slot, .. } = self.scope {
+            return self.column_types(slot.stored_as(answer.table_storage));
+        }
         let mut proposals = Vec::new();
         let mut columns: HashSet<&str> = HashSet::new();
         for (table, list) in &answer.columns {
@@ -206,6 +208,33 @@ impl Request {
         if general {
             proposals.extend(self.grammar.keywords().map(Candidate::keyword));
         }
+        proposals
+    }
+
+    // The engine's types, as SAP HANA reads SQL Server's grammar with types of its own, then the keywords.
+    fn column_types(&self, slot: ColumnSlot) -> Vec<Candidate> {
+        let types = self
+            .dialect
+            .as_ref()
+            .map_or_else(|| self.grammar.data_types(), |dialect| dialect.data_types());
+        let keep_case = self.grammar.data_types_keep_case();
+        let offered: Vec<&str> = slot.types(self.grammar, types).collect();
+        let mut proposals: Vec<Candidate> = offered
+            .iter()
+            .map(|data_type| Candidate::data_type(data_type, keep_case))
+            .collect();
+        // A type that is also a keyword, such as CQL's TIMESTAMP or ClickHouse's Array/ARRAY, is offered once.
+        let types: HashSet<String> = types
+            .iter()
+            .chain(&offered)
+            .map(|data_type| data_type.to_ascii_uppercase())
+            .collect();
+        proposals.extend(
+            self.grammar
+                .keywords()
+                .filter(|keyword| !types.contains(*keyword))
+                .map(Candidate::keyword),
+        );
         proposals
     }
 
@@ -270,6 +299,25 @@ pub fn replace_word(buffer: &gtk4::TextBuffer, mut begin: gtk4::TextIter, mut en
     buffer.end_user_action();
 }
 
+/// As `replace_word`, with the caret `caret` bytes into `text`.
+pub fn replace_word_placing_caret(
+    buffer: &gtk4::TextBuffer,
+    mut begin: gtk4::TextIter,
+    mut end: gtk4::TextIter,
+    text: &str,
+    caret: usize,
+) {
+    extend_over_word(&mut end);
+    buffer.begin_user_action();
+    buffer.delete(&mut begin, &mut end);
+    let start = begin.offset();
+    buffer.insert(&mut begin, text);
+    let before = text.get(..caret).unwrap_or(text).chars().count();
+    let at = buffer.iter_at_offset(start.saturating_add(i32::try_from(before).unwrap_or(i32::MAX)));
+    buffer.place_cursor(&at);
+    buffer.end_user_action();
+}
+
 /// Replace the word between `begin` and `end` with `snippet`, whose
 /// first stop the view then selects, as GtkSourceView's own snippet
 /// completion does.
@@ -292,5 +340,135 @@ fn extend_over_word(end: &mut gtk4::TextIter) {
         if !end.forward_char() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels_for(scope: CompletionScope) -> Vec<String> {
+        let request = Request {
+            scope,
+            grammar: SqlGrammar::PostgreSql,
+            session: None,
+            dialect: None,
+            snippets: Vec::new(),
+        };
+        request
+            .candidates(&CatalogAnswer::default())
+            .into_iter()
+            .map(|candidate| candidate.label)
+            .collect()
+    }
+
+    #[test]
+    fn a_column_type_offers_text_and_varchar() {
+        let labels = labels_for(CompletionScope::ColumnType {
+            slot: ColumnSlot::NEW,
+            table: None,
+        });
+
+        assert!(labels.contains(&"TEXT".to_owned()));
+        assert!(labels.contains(&"VARCHAR".to_owned()));
+        assert_eq!(labels.iter().filter(|label| *label == "TEXT").count(), 1);
+        assert!(
+            !labels_for(CompletionScope::General {
+                tables_in_statement: Vec::new(),
+            })
+            .iter()
+            .any(|label| label == "TEXT")
+        );
+    }
+
+    #[test]
+    fn clickhouse_column_types_keep_case_and_dedupe_keywords() {
+        let request = Request {
+            scope: CompletionScope::ColumnType {
+                slot: ColumnSlot::NEW,
+                table: None,
+            },
+            grammar: SqlGrammar::ClickHouse,
+            session: None,
+            dialect: None,
+            snippets: Vec::new(),
+        };
+        let candidates = request.candidates(&CatalogAnswer::default());
+
+        assert!(candidates.iter().any(|candidate| {
+            candidate.label == "UInt64" && candidate.kind == ProposalKind::DataType { keep_case: true }
+        }));
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.label.eq_ignore_ascii_case("ARRAY"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_changed_column_is_not_offered_a_serial_type() {
+        let changed = labels_for(CompletionScope::ColumnType {
+            slot: ColumnSlot::CHANGED,
+            table: None,
+        });
+        let added = labels_for(CompletionScope::ColumnType {
+            slot: ColumnSlot::NEW,
+            table: None,
+        });
+
+        for serial in ["SERIAL", "BIGSERIAL", "SMALLSERIAL"] {
+            assert!(!changed.iter().any(|label| label == serial), "{serial}");
+            assert!(added.iter().any(|label| label == serial), "{serial}");
+        }
+        assert!(changed.iter().any(|label| label == "INTEGER"));
+    }
+
+    fn sqlite_types(slot: ColumnSlot, answer: &CatalogAnswer) -> Vec<String> {
+        let request = Request {
+            scope: CompletionScope::ColumnType {
+                slot,
+                table: Some(tablepro_core::TableRef::unqualified("notes")),
+            },
+            grammar: SqlGrammar::Sqlite,
+            session: None,
+            dialect: None,
+            snippets: Vec::new(),
+        };
+        request
+            .candidates(answer)
+            .into_iter()
+            .filter(|candidate| matches!(candidate.kind, ProposalKind::DataType { .. }))
+            .map(|candidate| candidate.label)
+            .collect()
+    }
+
+    #[test]
+    fn a_strict_sqlite_column_is_offered_only_the_types_it_takes() {
+        let strict = ColumnSlot {
+            strict: true,
+            ..ColumnSlot::NEW
+        };
+        assert_eq!(
+            sqlite_types(strict, &CatalogAnswer::default()),
+            ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"]
+        );
+    }
+
+    #[test]
+    fn a_column_added_to_a_strict_table_is_offered_only_the_types_it_takes() {
+        let answer = CatalogAnswer {
+            table_storage: tablepro_core::meta::TableStorage {
+                strict: true,
+                row_store: false,
+            },
+            ..CatalogAnswer::default()
+        };
+        assert_eq!(
+            sqlite_types(ColumnSlot::NEW, &answer),
+            ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"]
+        );
+        assert!(sqlite_types(ColumnSlot::NEW, &CatalogAnswer::default()).contains(&"VARCHAR".to_owned()));
     }
 }

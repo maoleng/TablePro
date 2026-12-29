@@ -10,9 +10,9 @@ using TablePro.Interop;
 namespace TablePro.App.Views;
 
 // Where a saved query landed, so the pane can open its folder.
-internal sealed record SavedQueryPlace(long Id, long? FolderId);
+internal sealed record SavedQueryPlace(Guid Id, Guid? FolderId);
 
-// A saved query's name, folder and, when editing, its text, asked in a dialog; the core keeps them.
+// A saved query's name, folder, keyword and, when editing, its text, asked in a dialog; the core keeps them.
 internal static class SaveQueryDialog
 {
     // Null when cancelled, or when another dialog holds the window.
@@ -34,6 +34,7 @@ internal static class SaveQueryDialog
                     draft,
                     folders,
                     editsSql: false,
+                    keyword => store.CheckKeywordAsync(keyword, connectionId, draft.Id),
                     () => CommitAsync(store, connectionId, connectionName, draft, replace: false))
                 .ConfigureAwait(true);
             if (answer == Answer.Saved)
@@ -66,7 +67,7 @@ internal static class SaveQueryDialog
         }
     }
 
-    // Writes only what changed, each by the query's id: the name, the text, then the folder.
+    // Writes only what changed, each by the query's id: the name, the text, the keyword, then the folder.
     public static async Task<SavedQueryPlace?> EditAsync(
         FrameworkElement owner,
         SavedQueries store,
@@ -76,7 +77,7 @@ internal static class SaveQueryDialog
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(query);
-        var draft = new Draft(query.Id, query.Name, query.Sql, query.FolderId);
+        var draft = new Draft(query.Id, query.Name, query.Sql, query.FolderId, query.Keyword);
         var folders = await FoldersAsync(store, connectionId).ConfigureAwait(true);
         var answer = await ShowAsync(
                 owner,
@@ -84,6 +85,7 @@ internal static class SaveQueryDialog
                 draft,
                 folders,
                 editsSql: true,
+                keyword => store.CheckKeywordAsync(keyword, connectionId, draft.Id),
                 () => CommitAsync(store, connectionId, connectionName, draft, replace: true))
             .ConfigureAwait(true);
         return answer == Answer.Saved ? draft.Place : null;
@@ -194,6 +196,12 @@ internal static class SaveQueryDialog
             }
         }
 
+        if (!string.Equals(draft.Keyword, draft.StoredKeyword, StringComparison.Ordinal))
+        {
+            await store.SetKeywordAsync(id, draft.Keyword).ConfigureAwait(true);
+            draft.StoredKeyword = draft.Keyword;
+        }
+
         if (draft.FolderId != draft.StoredFolder)
         {
             await store.MoveAsync(id, draft.FolderId).ConfigureAwait(true);
@@ -209,6 +217,7 @@ internal static class SaveQueryDialog
         Draft draft,
         IReadOnlyList<SavedQueryFolderChoice> folders,
         bool editsSql,
+        Func<string, Task<KeywordCheck>> checkKeyword,
         Func<Task<bool>> commit)
     {
         var content = new StackPanel { Spacing = 12, MinWidth = 360 };
@@ -235,14 +244,32 @@ internal static class SaveQueryDialog
             content.Children.Add(folder);
         }
 
+        var keyword = new TextBox
+        {
+            Header = Strings.Get("SavedQueryKeywordHeader"),
+            PlaceholderText = Strings.Get("SavedQueryKeywordPlaceholder"),
+            Text = draft.Keyword,
+            IsSpellCheckEnabled = false,
+        };
+        AutomationProperties.SetAutomationId(keyword, "SavedQueryKeywordBox");
+        AutomationProperties.SetName(keyword, Strings.Get("SavedQueryKeywordHeader"));
+        content.Children.Add(keyword);
+        content.Children.Add(new TextBlock
+        {
+            Text = Strings.Format("SavedQueryKeywordHelp", "${1:name}", ";;"),
+            TextWrapping = TextWrapping.Wrap,
+            Style = (Style)Application.Current.Resources["SecondaryCaptionTextBlockStyle"],
+        });
+
         TextBox? sql = null;
         if (editsSql)
         {
             sql = new TextBox
             {
                 Header = Strings.Get("SavedQuerySqlHeader"),
-                Text = draft.Sql,
+                // Before Text, which a box that takes no line break cuts at the first one.
                 AcceptsReturn = true,
+                Text = draft.Sql,
                 TextWrapping = TextWrapping.NoWrap,
                 IsSpellCheckEnabled = false,
                 FontFamily = new FontFamily("Cascadia Mono, Consolas, Courier New"),
@@ -264,9 +291,36 @@ internal static class SaveQueryDialog
             CloseButtonText = Strings.Get("Cancel"),
             DefaultButton = ContentDialogButton.Primary,
         };
-        void Validate() => dialog.IsPrimaryButtonEnabled =
-            !string.IsNullOrWhiteSpace(name.Text) && (sql is null || !string.IsNullOrWhiteSpace(sql.Text));
+        var keywordCheck = new KeywordCheck(KeywordCheckKind.Valid);
+        void Validate() => dialog.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(name.Text)
+            && (sql is null || !string.IsNullOrWhiteSpace(sql.Text)) && !keywordCheck.Refuses;
         name.TextChanged += (_, _) => Validate();
+        // As the macOS field checks it, as it is typed; only the newest answer shows.
+        var asked = 0;
+        keyword.TextChanged += async (_, _) =>
+        {
+            var question = ++asked;
+            var typed = keyword.Text;
+            KeywordCheck check;
+            try
+            {
+                check = await checkKeyword(typed).ConfigureAwait(true);
+            }
+            catch (TableProException)
+            {
+                // A store that cannot be read leaves the refusal to the save.
+                check = new KeywordCheck(KeywordCheckKind.Valid);
+            }
+
+            if (question != asked)
+            {
+                return;
+            }
+
+            keywordCheck = check;
+            keyword.Description = KeywordNote(check, typed.Trim());
+            Validate();
+        };
         if (sql is not null)
         {
             sql.TextChanged += (_, _) => Validate();
@@ -278,9 +332,10 @@ internal static class SaveQueryDialog
         {
             var deferral = args.GetDeferral();
             draft.Name = name.Text.Trim();
-            if (folder is not null)
+            // A folder the list does not hold yet shows as No Folder, so only a pick moves the query.
+            if (folder is not null && draft.FolderChosen)
             {
-                draft.FolderId = (folder.SelectedItem as ComboBoxItem)?.Tag as long?;
+                draft.FolderId = (folder.SelectedItem as ComboBoxItem)?.Tag as Guid?;
             }
 
             if (sql is not null)
@@ -288,6 +343,8 @@ internal static class SaveQueryDialog
                 // A TextBox keeps its line breaks as CR.
                 draft.Sql = TextDocument.Normalize(sql.Text).Trim();
             }
+
+            draft.Keyword = keyword.Text.Trim();
 
             try
             {
@@ -318,6 +375,34 @@ internal static class SaveQueryDialog
         return taken ? Answer.Taken : Answer.Saved;
     }
 
+    // Null for a keyword with nothing to say; a refusal in the error color, a shadowed SQL word in the caution color.
+    private static TextBlock? KeywordNote(KeywordCheck check, string typed)
+    {
+        var (text, style) = check.Kind switch
+        {
+            KeywordCheckKind.HasWhitespace => (Strings.Get("SavedQueryKeywordSpaces"), ThemedStyles.CriticalText),
+            KeywordCheckKind.Invalid => (Strings.Plural("SavedQueryKeywordTooLong", check.Max, check.Max), ThemedStyles.CriticalText),
+            KeywordCheckKind.Taken => (Strings.Get("SavedQueryKeywordTaken"), ThemedStyles.CriticalText),
+            KeywordCheckKind.ShadowsSqlWord =>
+                (Strings.Format("SavedQueryKeywordShadows", typed.ToUpperInvariant()), ThemedStyles.CautionText),
+            _ => (string.Empty, (Style?)null),
+        };
+        if (text.Length == 0)
+        {
+            return null;
+        }
+
+        var note = new TextBlock
+        {
+            Text = text,
+            TextWrapping = TextWrapping.Wrap,
+            Style = style,
+        };
+        AutomationProperties.SetAutomationId(note, "SavedQueryKeywordNote");
+        AutomationProperties.SetLiveSetting(note, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        return note;
+    }
+
     private static TextBox NameBox(string name, string automationId)
     {
         var box = new TextBox
@@ -333,7 +418,7 @@ internal static class SaveQueryDialog
     }
 
     // Each folder by its path, indented under the one above it.
-    private static ComboBox FolderBox(IReadOnlyList<SavedQueryFolderChoice> folders, long? selected)
+    private static ComboBox FolderBox(IReadOnlyList<SavedQueryFolderChoice> folders, Guid? selected)
     {
         var box = new ComboBox { Header = Strings.Get("SavedQueryFolderHeader"), HorizontalAlignment = HorizontalAlignment.Stretch };
         box.Items.Add(new ComboBoxItem { Content = Strings.Get("SavedQueryNoFolder") });
@@ -377,11 +462,8 @@ internal static class SaveQueryDialog
         var dialog = new ContentDialog
         {
             RequestedTheme = owner.ActualTheme,
-            Content = new TextBlock
-            {
-                Text = Strings.Format("ReplaceSavedQueryMessage", name),
-                TextWrapping = TextWrapping.Wrap,
-            },
+            Title = Strings.Format("ReplaceSavedQueryTitle", name),
+            Content = new TextBlock { Text = Strings.Get("ReplaceSavedQueryMessage"), TextWrapping = TextWrapping.Wrap },
             PrimaryButtonText = Strings.Get("ReplaceButton"),
             CloseButtonText = Strings.Get("Cancel"),
             DefaultButton = ContentDialogButton.Close,
@@ -397,15 +479,15 @@ internal static class SaveQueryDialog
     }
 
     // What the dialog shows again after the replace question, and what the store holds so far.
-    private sealed class Draft(long? id, string name, string sql, long? folderId)
+    private sealed class Draft(Guid? id, string name, string sql, Guid? folderId, string? keyword = null)
     {
-        public long? Id { get; set; } = id;
+        public Guid? Id { get; set; } = id;
 
         public string Name { get; set; } = name;
 
         public string Sql { get; set; } = sql;
 
-        public long? FolderId { get; set; } = folderId;
+        public Guid? FolderId { get; set; } = folderId;
 
         // No folder is also the box's start, so only a pick tells a move to the top level from no choice.
         public bool FolderChosen { get; set; }
@@ -414,8 +496,13 @@ internal static class SaveQueryDialog
 
         public string StoredSql { get; set; } = sql;
 
+        // Empty for none, which clears a stored one.
+        public string Keyword { get; set; } = keyword ?? string.Empty;
+
+        public string StoredKeyword { get; set; } = keyword ?? string.Empty;
+
         // A new query starts at the top level, so it moves only when a folder was picked.
-        public long? StoredFolder { get; set; } = id is null ? null : folderId;
+        public Guid? StoredFolder { get; set; } = id is null ? null : folderId;
 
         public string? Error { get; set; }
 

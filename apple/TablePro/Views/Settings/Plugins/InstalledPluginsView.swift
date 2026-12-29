@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// The Extensions pane root. The toolbar filter narrows it; the pages are their own views in the pane's stack.
+// The Plugins pane root. The toolbar filter narrows it; the pages are their own views in the pane's stack.
 struct InstalledPluginsView: View {
     private static let importTypes: [UTType] = [.zip] + (UTType("com.tablepro.plugin").map { [$0] } ?? [])
 
@@ -11,6 +11,7 @@ struct InstalledPluginsView: View {
     @ObservedObject private var filter: SettingsPaneFilter
     @ObservedObject private var reveal: SettingsPluginReveal
     @ObservedObject private var visit: SettingsPaneVisit
+    @ObservedObject private var policy = ManagedPolicyCenter.shared
     @State private var isDropTargeted = false
     @State private var isImporting = false
 
@@ -24,7 +25,8 @@ struct InstalledPluginsView: View {
     var body: some View {
         let content = model.snapshot.filtered(filter.query)
         Group {
-            if content.isFiltering && content.isEmpty {
+            // With no catalog to search, "no results" would be a guess.
+            if content.isFiltering && content.isEmpty && !isCatalogMissing {
                 UnavailableStateView.search(text: filter.query)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("extensions-no-results")
@@ -33,7 +35,7 @@ struct InstalledPluginsView: View {
             }
         }
         .task(id: visit.count) {
-            _ = await model.registryClient.fetch(policy: .ifStale)
+            await model.loadCatalog()
         }
         .task(id: reveal.pending?.id) {
             await model.revealPending(in: context)
@@ -45,13 +47,24 @@ struct InstalledPluginsView: View {
         }
         .overlay { dropHighlight }
         .fileImporter(isPresented: $isImporting, allowedContentTypes: Self.importTypes, allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result else { return }
-            model.install(urls, context: context)
+            model.installPicked(result, context: context)
         }
+    }
+
+    // A policy that turns the catalog off has its own note at the top.
+    private var isCatalogMissing: Bool {
+        policy.snapshot.allowsPluginCatalog && model.catalog != .loaded
     }
 
     private func form(_ content: ExtensionsFilteredContent) -> some View {
         Form {
+            if !policy.snapshot.allowsPluginCatalog {
+                Section {
+                    Text("Your organization manages plugins, so none are downloaded or updated here. Installed plugins keep working.")
+                        .accessibilityIdentifier("extensions-catalog-managed")
+                }
+            }
+
             ExtensionsAttentionSection(snapshot: model.snapshot, context: context, tracker: model.manager.installTracker)
 
             if !content.rejected.isEmpty {
@@ -75,6 +88,22 @@ struct InstalledPluginsView: View {
                     ForEach(section.rows) { row in
                         ExtensionsPluginRowView(row: row, context: context, tracker: model.manager.installTracker)
                     }
+                }
+            }
+
+            if isCatalogMissing {
+                ExtensionsCatalogStateSection(isLoading: model.catalog == .loading) {
+                    Task { await model.retryCatalog() }
+                }
+            } else if !content.available.isEmpty {
+                Section {
+                    ForEach(content.available) { row in
+                        ExtensionsAvailableRowView(row: row, context: context, tracker: model.manager.installTracker)
+                    }
+                } header: {
+                    Text("Available")
+                } footer: {
+                    Text("Plugins from the TablePro plugin registry.")
                 }
             }
 
@@ -177,6 +206,109 @@ private struct ExtensionsAttentionSection: View {
     }
 }
 
+// Stands where the Available plugins would be until there is a list of them.
+private struct ExtensionsCatalogStateSection: View {
+    let isLoading: Bool
+    let onRetry: () -> Void
+
+    var body: some View {
+        Section(String(localized: "Available")) {
+            if isLoading {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityHidden(true)
+                    Text("Loading the plugin catalog…")
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("extensions-catalog-loading")
+            } else {
+                LabeledContent {
+                    Button(String(localized: "Try Again"), action: onRetry)
+                        .accessibilityIdentifier("extensions-catalog-try-again")
+                } label: {
+                    Text("Couldn't Load the Plugin Catalog")
+                    Text("Check your internet connection, then try again. Installed plugins keep working.")
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("extensions-catalog-failed")
+            }
+        }
+    }
+}
+
+private struct ExtensionsAvailableRowView: View {
+    let row: ExtensionsAvailableRow
+    let context: SettingsPaneContext
+    @ObservedObject var tracker: PluginInstallTracker
+    @EnvironmentObject private var model: ExtensionsPaneModel
+
+    var body: some View {
+        let phase = tracker.entries[row.id]?.phase
+        LabeledContent {
+            action(phase)
+        } label: {
+            HStack(spacing: 10) {
+                PluginIconView(name: row.iconName, size: 20)
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: row.name)
+                        .lineLimit(1)
+                    caption(phase)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("extensions-available-row-\(row.id)")
+    }
+
+    @ViewBuilder
+    private func caption(_ phase: PluginInstallTracker.Phase?) -> some View {
+        switch phase {
+        case .downloading?, .installing?:
+            if let phase {
+                ExtensionsInstallProgress(phase: phase)
+                    .accessibilityLabel(String(format: String(localized: "Installing %@…"), row.name))
+            }
+        case .failed(let reason)?:
+            NoticeLabel(reason, severity: .warning)
+                .font(.subheadline)
+                .lineLimit(2)
+        case .completed?, nil:
+            Text(verbatim: row.caption)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private func action(_ phase: PluginInstallTracker.Phase?) -> some View {
+        switch phase {
+        case .downloading?, .installing?:
+            Button(String(localized: "Cancel")) {
+                tracker.cancel(pluginId: row.id)
+            }
+            .disabled(phase == .installing)
+            .accessibilityLabel(String(format: String(localized: "Cancel installing %@"), row.name))
+        case .failed?:
+            Button(String(localized: "Try Again")) {
+                model.installAvailable(row)
+            }
+            .accessibilityLabel(String(format: String(localized: "Try installing %@ again"), row.name))
+        case .completed?, nil:
+            if case .installable = row.availability {
+                Button(String(localized: "Install")) {
+                    model.installAvailable(row)
+                }
+                .accessibilityLabel(String(format: String(localized: "Install %@"), row.name))
+                .accessibilityIdentifier("extensions-install-\(row.id)")
+            }
+        }
+    }
+}
+
 private struct ExtensionsRejectedRowView: View {
     let row: ExtensionsRejectedRow
     let context: SettingsPaneContext
@@ -270,11 +402,10 @@ private struct ExtensionsPluginRowView: View {
     private func menu(_ install: PluginInstallTracker.Entry?) -> some View {
         if let install {
             switch install.phase {
-            case .downloading, .installing:
+            case .downloading:
                 Button(String(localized: "Cancel Update")) {
                     tracker.cancel(pluginId: row.id)
                 }
-                .disabled(install.phase == .installing)
             case .failed:
                 if install.retry != nil {
                     Button(String(localized: "Try Again")) {
@@ -284,12 +415,12 @@ private struct ExtensionsPluginRowView: View {
                 Button(String(localized: "Dismiss")) {
                     tracker.cancel(pluginId: row.id)
                 }
-            case .completed:
+            case .installing, .completed:
                 EmptyView()
             }
         }
         if !row.isBuiltIn {
-            if install.map({ $0.phase != .completed }) == true {
+            if let phase = install?.phase, phase != .completed, phase != .installing {
                 Divider()
             }
             Button(String(localized: "Uninstall…")) {

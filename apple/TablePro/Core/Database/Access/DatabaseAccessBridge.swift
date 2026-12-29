@@ -417,11 +417,11 @@ internal actor DatabaseAccessBridge {
             )
         case .statements:
             throw DatabaseAccessError.invalidArgument(
-                String(localized: "Update the database driver in Settings > Extensions to run several statements in one call.")
+                String(localized: "Update the database driver in Settings > Plugins to run several statements in one call.")
             )
         case .needsBatchDriver:
             throw DatabaseAccessError.invalidArgument(
-                String(localized: "Update the database driver in Settings > Extensions to run a batch more than once with GO.")
+                String(localized: "Update the database driver in Settings > Plugins to run a batch more than once with GO.")
             )
         case nil:
             throw Self.emptyQuery
@@ -477,13 +477,14 @@ internal actor DatabaseAccessBridge {
         timeoutSeconds: Int,
         cancellation: (any StatementCancellationSignal)?,
         masking: ExternalRowMasking = .byOrigin,
-        budget: ExternalAnswerBudget? = nil
+        budget: ExternalAnswerBudget? = nil,
+        projection: ResultProjection? = nil
     ) async throws -> StatementOutcome {
         let reach = DriverReach()
         do {
             return try await runApprovedStatement(
                 operation, maxRows: maxRows, timeoutSeconds: timeoutSeconds, cancellation: cancellation, masking: masking,
-                budget: budget, reach: reach
+                budget: budget, projection: projection, reach: reach
             )
         } catch {
             throw await externalError(error, on: operation.scope.connectionId, reach: reach)
@@ -497,6 +498,7 @@ internal actor DatabaseAccessBridge {
         cancellation: (any StatementCancellationSignal)?,
         masking: ExternalRowMasking,
         budget: ExternalAnswerBudget?,
+        projection: ResultProjection?,
         reach: DriverReach
     ) async throws -> StatementOutcome {
         guard operation.unit == .statement, operation.statements.count == 1, let statement = operation.statements.first
@@ -585,7 +587,9 @@ internal actor DatabaseAccessBridge {
         let rules = await maskingPolicy(for: connectionId)
         let applied = await MainActor.run { masking.resolved(in: scope, databaseType: databaseType) }
         // Masked first, so a partial mask reads the whole value before any cut.
-        let masked = applied.apply(rules, to: result)
+        // Before the budget, so a column the caller did not ask for takes none of it.
+        let masked = try projection.map { try Self.project(applied.apply(rules, to: result), onto: $0) }
+            ?? applied.apply(rules, to: result)
         guard var spent = budget else {
             return StatementOutcome(result: masked, executionTimeMs: executionTimeMs, budget: nil)
         }
@@ -1343,6 +1347,7 @@ internal enum ExternalDisconnectRefusal {
         case transfer
         case agentReply
         case comparison
+        case terminal
         case transaction
         case unsavedChanges
 
@@ -1352,6 +1357,7 @@ internal enum ExternalDisconnectRefusal {
             case .transfer: return String(localized: "an import, export, backup, restore or copy")
             case .agentReply: return String(localized: "an agent reply")
             case .comparison: return String(localized: "a comparison or sync")
+            case .terminal: return String(localized: "a program in a terminal")
             case .transaction: return String(localized: "an open transaction")
             case .unsavedChanges: return String(localized: "unsaved changes")
             }
@@ -1386,10 +1392,11 @@ internal enum ExternalDisconnectRefusal {
 
     private static func loss(for kind: RunningWorkKind) -> Loss {
         switch kind {
-        case .query: return .query
+        case .query, .maintenance: return .query
         case .restore, .dataImport, .dataExport, .backup, .tableTransfer, .objectCopy: return .transfer
         case .agentReply: return .agentReply
         case .compareRun, .compareApply: return .comparison
+        case .terminalProgram, .sshShell: return .terminal
         }
     }
 }

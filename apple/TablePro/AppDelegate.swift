@@ -10,14 +10,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     nonisolated static let lifecycleLogger = Logger(subsystem: "com.TablePro", category: "NativeTabLifecycle")
 
     private var hasRunPostLaunchActivation = false
+    private var pendingQuit: Task<Void, Never>?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         LaunchTracer.shared.mark(.willFinishLaunchingBegan)
-        // First: the migration below writes the flag that tells an existing install from a new one.
-        AppModule.recordDefaults(
-            in: AppStorageEnvironment.shared.defaults,
-            isExistingInstall: AppSettingsStorage.shared.hasLaunchedBefore()
-        )
+        // Before anything opens the core, so its first line reaches the log.
+        CoreLogBridge.install()
         AppSettingsStorage.shared.migrateStartupBehaviorToReopenLastIfNeeded()
         AppSettingsStorage.shared.removeRetiredFieldHeightKeys()
         AIProviderRegistration.registerAll()
@@ -27,6 +25,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Before any window exists, so the bar is right from the first frame.
         MainMenuBuilder.install(keyboard: AppSettingsManager.shared.keyboard)
         MainMenuBuilder.syncKeyEquivalentsOnKeyWindowChange()
+        MainMenuBuilder.syncKeyEquivalentsOnKeyboardLayoutChange()
         LaunchTracer.shared.mark(.menuInstalled)
 
         _ = DataFileDocumentController()
@@ -74,7 +73,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSWindow.allowsAutomaticWindowTabbing = true
         WindowOpener.shared.setWelcomePresenter { WelcomeWindowController.present() }
-        WindowOpener.shared.setConnectionFormPresenter { ConnectionEditorWindowController.present($0, facet: $1) }
+        WindowOpener.shared.setConnectionFormPresenter { ConnectionEditorSheetController.present($0, facet: $1) }
         WindowOpener.shared.setIntegrationsActivityPresenter { IntegrationsActivityWindowController.present() }
         WindowOpener.shared.setSettingsPresenter { SettingsWindowController.present($0) }
         KeyRepeatFilter.shared.install()
@@ -86,12 +85,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         )
         DatabaseManager.shared.startObservingSystemEvents()
         DatabaseManager.shared.tabStatePersister = SessionTabStatePersister()
+        ShellEnvironmentService.shared.start()
 
         // Not deferred: a launching notification's action arrives as soon as this returns, and these services own its categories.
         UNUserNotificationCenter.current().delegate = self
         PluginNotificationService.shared.setUp()
         OperationCompletionReporter.shared.setUp()
         AgentAttentionNotifier.shared.setUp()
+        ApprovalRequestNotifier.shared.setUp()
+        UpdateReadyNotifier.shared.setUp()
         ChatToolBootstrap.register()
 
         // Not post-launch work: a crashed run's tunnel still holds its port when a restored connection reconnects.
@@ -118,6 +120,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Before any intent routes: a launch with `open -g` reaches the gates and may never activate.
         AccountServices.shared.loadStoredState()
 
+        // A client's credential folder outlives an app that stopped before the client exited.
+        if AppModuleSettings.shared.isEnabled(.terminal) {
+            Task { await TerminalCredentialRoot.sweep() }
+        }
+
         LaunchTracer.shared.mark(.didFinishLaunchingEnded)
         AppLaunchCoordinator.shared.didFinishLaunching()
     }
@@ -125,7 +132,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidBecomeActive(_ notification: Notification) {
         runPostLaunchActivationIfNeeded()
         guard !AppStorageEnvironment.shared.isIsolated else { return }
-        SyncCoordinator.shared.syncIfNeeded()
+        SyncProviderCoordinator.shared.syncIfNeeded()
         AccountServices.shared.applicationDidBecomeActive()
     }
 
@@ -143,15 +150,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ConnectionStorage.shared.keepLocalOnlySecretsOnDeviceIfNeeded()
         FavoriteTablesStorage.shared.migrateSyncIdentityIfNeeded()
         SoftwareUpdater.shared.start()
+        AppUpdatePluginStager.shared.follow(SoftwareUpdater.shared.$preparedUpdate.eraseToAnyPublisher())
+        ManagedPolicyCenter.shared.startMonitoring()
         // Before the account starts, so a stored key's migration reaches it as a sign-in.
         Telemetry.shared.start(
-            sharesUsageData: AppSettingsManager.shared.generalSlice.publisher.map(\.shareAnalytics).eraseToAnyPublisher(),
+            sharesUsageData: Telemetry.sharesUsageData(
+                setting: AppSettingsManager.shared.generalSlice.publisher.map(\.shareAnalytics).eraseToAnyPublisher(),
+                policy: ManagedPolicyCenter.shared.$snapshot.eraseToAnyPublisher()
+            ),
             account: AccountServices.shared
         )
         AccountServices.shared.start()
-        SyncCoordinator.shared.start()
-        LinkedFolderWatcher.shared.start()
-        TeamLibrarySync.shared.start()
+        // Before sync starts, so a profile's provider is the switch's first state.
+        SyncProviderPolicy.shared.start()
+        KeychainProviderFollower.shared.start(host: .shared)
+        SyncProviderCoordinator.shared.start()
+        ProviderMoves.shared.start()
+        SyncApprovalsModel.shared.start()
+        SyncPassFollower.shared.start(host: .shared)
+        ApprovalRequestNotifier.shared.start()
+        // Its gate reads the sign-in the core restores after launch.
+        Task {
+            await AccountServices.shared.waitUntilRestored()
+            LinkedFolderWatcher.shared.start()
+        }
+        TeamLibrary.shared.start()
         SupportAskCoordinator.shared.start()
     }
 
@@ -160,16 +183,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
-        SyncCoordinator.shared.pushRegistrationDidFinish(registered: true)
+        SyncProviderCoordinator.shared.pushRegistrationDidFinish(registered: true)
     }
 
     func application(_ application: NSApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {
         Self.logger.warning("Push registration failed: \(error.localizedDescription, privacy: .private)")
-        SyncCoordinator.shared.pushRegistrationDidFinish(registered: false)
+        SyncProviderCoordinator.shared.pushRegistrationDidFinish(registered: false)
     }
 
     func application(_ application: NSApplication, didReceiveRemoteNotification userInfo: [String: Any]) {
-        SyncCoordinator.shared.handleRemoteNotification(userInfo)
+        SyncProviderCoordinator.shared.handleRemoteNotification(userInfo)
     }
 
     // Unhiding brings windows back with no window notification, and while hidden every window reports invisible.
@@ -178,15 +201,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // The connection editors first: their Cancel keeps the app open before anything else is asked or stopped.
-        guard ConnectionEditorWindowController.prepareToTerminate(), let plan = QuitApproval.approve() else {
-            AppRelauncher.shared.terminationWasCancelled()
-            return .terminateCancel
-        }
-
-        Task {
-            // Before anything the app could not take back if it stays open.
-            guard await QuitApproval.commitBeforeQuitting(plan) else {
+        // A Quit chosen again while this one still asks is the same quit.
+        guard pendingQuit == nil else { return .terminateCancel }
+        pendingQuit = Task {
+            defer { pendingQuit = nil }
+            // The commit runs before anything the app could not take back if it stays open.
+            guard let plan = await QuitApproval.approve(), await QuitApproval.commitBeforeQuitting(plan) else {
                 NSApp.reply(toApplicationShouldTerminate: false)
                 AppRelauncher.shared.terminationWasCancelled()
                 return
@@ -198,13 +218,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             await DatabaseManager.shared.runPostDisconnectScriptsBeforeQuit()
             // A Vault lease outlives the app on the server until its TTL, so its database user goes now.
             await VaultDatabaseCredentials.shared.revokeAllLeases()
+            // Once the quit is decided, so a Cancel never waits on it.
+            await SyncProviderCoordinator.shared.flushBeforeQuit()
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        ConnectionEditorWindowController.closeAllForTermination()
+        ConnectionEditorSheetController.closeAllForTermination()
         SessionRecoveryTracker.saveOnQuit()
         // Synchronously: an actor hop at terminate may never run, which lost a killed session's last turn.
         AgentSessionRegistry.shared.persistSynchronouslyForTermination()
@@ -247,49 +269,67 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         AppActivationPolicyController.shared.reevaluate(excluding: window)
     }
 
+    // HIG Dock menus: a few high-value items. AppKit lists the open windows itself; recent and favorite connections
+    // and the two ways in follow.
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
+        let entries = DockMenuEntries(
+            connections: ConnectionScope.shared.connections,
+            lastConnected: RecentConnectionsStore.shared.lastConnected
+        )
+        addDockSection(String(localized: "Recent Connections"), entries.recent, to: menu)
+        addDockSection(String(localized: "Favorites"), entries.favorites, to: menu)
+        if !entries.others.isEmpty {
+            if !menu.items.isEmpty {
+                menu.addItem(.separator())
+            }
+            // Every other saved connection stays one step away, as the menu offered before.
+            let openItem = NSMenuItem(title: String(localized: "Open Connection"), action: nil, keyEquivalent: "")
+            let submenu = NSMenu()
+            for connection in entries.others {
+                submenu.addItem(dockItem(for: connection))
+            }
+            openItem.submenu = submenu
+            menu.addItem(openItem)
+        }
+        if !menu.items.isEmpty {
+            menu.addItem(.separator())
+        }
+
+        let newItem = NSMenuItem(
+            title: String(localized: "New Connection…"),
+            action: #selector(newConnection(_:)),
+            keyEquivalent: ""
+        )
+        newItem.target = self
+        menu.addItem(newItem)
 
         let welcomeItem = NSMenuItem(
-            title: String(localized: "Show Welcome Window"),
+            title: String(localized: "Welcome to TablePro"),
             action: #selector(showWelcomeFromDock),
             keyEquivalent: ""
         )
         welcomeItem.target = self
         menu.addItem(welcomeItem)
-
-        let connections = ConnectionStorage.shared.loadConnections()
-        if !connections.isEmpty {
-            let connectionsItem = NSMenuItem(title: String(localized: "Open Connection"), action: nil, keyEquivalent: "")
-            let submenu = NSMenu()
-
-            for connection in connections {
-                let item = NSMenuItem(
-                    title: connection.name,
-                    action: #selector(connectFromDock(_:)),
-                    keyEquivalent: ""
-                )
-                item.target = self
-                item.representedObject = connection.id
-                if let original = LibraryGlyph.connectionNSImage(
-                    type: connection.type,
-                    iconName: connection.iconName,
-                    accessibilityDescription: nil
-                ) {
-                    let resized = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
-                        original.draw(in: rect)
-                        return true
-                    }
-                    item.setInformativeImage(resized)
-                }
-                submenu.addItem(item)
-            }
-
-            connectionsItem.submenu = submenu
-            menu.addItem(connectionsItem)
-        }
-
         return menu
+    }
+
+    private func addDockSection(_ title: String, _ connections: [DatabaseConnection], to menu: NSMenu) {
+        guard !connections.isEmpty else { return }
+        if !menu.items.isEmpty {
+            menu.addItem(.separator())
+        }
+        menu.addItem(DockMenuEntries.header(title))
+        for connection in connections {
+            menu.addItem(dockItem(for: connection))
+        }
+    }
+
+    private func dockItem(for connection: DatabaseConnection) -> NSMenuItem {
+        let item = NSMenuItem(title: connection.name, action: #selector(connectFromDock(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = connection.id
+        return item
     }
 
     @objc func showWelcomeFromDock() {

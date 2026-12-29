@@ -5,7 +5,7 @@ import TableProPluginKit
 import TableProSQLGrammar
 @testable import TableProMobile
 
-final class MockDatabaseDriver: DatabaseDriver, @unchecked Sendable {
+final class MockDatabaseDriver: DatabaseDriver, OracleReleaseReporting, FileStatementRunning, @unchecked Sendable {
     enum MockError: Error { case scripted }
 
     var scriptedExecuteResults: [Result<QueryResult, Error>] = []
@@ -36,6 +36,7 @@ final class MockDatabaseDriver: DatabaseDriver, @unchecked Sendable {
     var rollbackError: Error?
 
     private(set) var executedQueries: [String] = []
+    private(set) var fileStatements: [String] = []
     private(set) var fetchColumnsCalls: Int = 0
     private(set) var fetchForeignKeysCalls: Int = 0
     private(set) var fetchColumnsSchemas: [String?] = []
@@ -62,11 +63,26 @@ final class MockDatabaseDriver: DatabaseDriver, @unchecked Sendable {
     var sendsBatchesWhole: Bool = false
     var usesBackslashEscaping: Bool = false
     var enforcesReadOnlyMode: Bool = false
+    // What an Oracle login would have reported; nil is a session that has not reported one.
+    var oracleServerRelease: OracleServerRelease?
+
+    func executeFileStatement(_ statement: String) async throws {
+        fileStatements.append(statement)
+        _ = try await execute(query: statement)
+    }
 
     func escapeStringLiteral(_ value: String) -> String {
         usesBackslashEscaping
             ? SQLEscaping.backslashStringLiteral(value)
             : SQLEscaping.ansiStringLiteral(value)
+    }
+
+    var settledLexicalFacts: SQLSessionLexicalFacts?
+
+    var typedLiteral: (@Sendable (_ value: String, _ typeName: String) -> String?)?
+
+    func literal(for value: String, typeName: String) -> String? {
+        typedLiteral?(value, typeName)
     }
 
     var beforeDisconnect: (@Sendable () async -> Void)?

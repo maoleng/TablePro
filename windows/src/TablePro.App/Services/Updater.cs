@@ -10,6 +10,12 @@ internal abstract record UpdateState
     // Only an installed package has a package version and an App Installer file to follow.
     public sealed record Unsupported : UpdateState;
 
+    // The Microsoft Store installs its updates, and no App Installer file names its package (ADR 0061).
+    public sealed record FromStore : UpdateState;
+
+    // The organization's UpdateChecksAllowed turned this app's own checks off (core ADR 0055).
+    public sealed record Managed : UpdateState;
+
     public sealed record NotChecked : UpdateState;
 
     public sealed record Checking : UpdateState;
@@ -33,9 +39,15 @@ internal sealed class Updater
 
     private Uri? _offered;
     private int _generation;
+    // Apart from State, since an install under way keeps its state and a failed one must not let checks run.
+    private bool _checksAllowed = true;
+    // The check under way, cancelled when the organization turns checks off so it sends nothing more.
+    private CancellationTokenSource? _checking;
 
     public UpdateState State { get; private set; } =
-        AppStorage.IsPackaged ? new UpdateState.NotChecked() : new UpdateState.Unsupported();
+        AppStorage.IsFromStore ? new UpdateState.FromStore()
+        : AppStorage.IsPackaged ? new UpdateState.NotChecked()
+        : new UpdateState.Unsupported();
 
     // Raised on the UI thread after State changed.
     public event EventHandler? Changed;
@@ -64,7 +76,7 @@ internal sealed class Updater
         new PackageManager().FindPackageForUser(string.Empty, Package.Current.Id.FullName);
 
     public static Uri ReleaseNotes(string version) =>
-        new($"https://github.com/TableProApp/TablePro/releases/tag/windows-v{version}");
+        AppStorage.IsFromStore ? StoreListing.Page : UpdateFeeds.ReleaseNotes(version);
 
     public static Version PackageVersion()
     {
@@ -72,20 +84,49 @@ internal sealed class Updater
         return new Version(version.Major, version.Minor, version.Build, version.Revision);
     }
 
+    // Windows still checks an App Installer install on its own; a check under way stops, an install goes on.
+    public void Manage(bool checksAllowed)
+    {
+        _checksAllowed = checksAllowed;
+        switch (State)
+        {
+            case UpdateState.Unsupported or UpdateState.FromStore or UpdateState.Installing
+                or UpdateState.ReadyToRestart:
+                return;
+            case UpdateState.Managed when checksAllowed:
+                Set(new UpdateState.NotChecked());
+                return;
+            case not UpdateState.Managed when !checksAllowed:
+                ++_generation;
+                _checking?.Cancel();
+                _offered = null;
+                Set(new UpdateState.Managed());
+                return;
+        }
+    }
+
     // A check started while another runs replaces it, so a channel changed mid-check reads the new channel's file.
     public async Task CheckAsync(UpdateChannel? channel)
     {
-        if (State is UpdateState.Unsupported or UpdateState.Installing or UpdateState.ReadyToRestart)
+        if (!_checksAllowed || State is UpdateState.Unsupported or UpdateState.FromStore or UpdateState.Managed
+            or UpdateState.Installing or UpdateState.ReadyToRestart)
         {
             return;
         }
 
         var generation = ++_generation;
+        _checking?.Cancel();
+        using var checking = new CancellationTokenSource();
+        _checking = checking;
         Set(new UpdateState.Checking());
         Finding finding;
         try
         {
-            finding = await Task.Run(() => FindAsync(channel)).ConfigureAwait(true);
+            finding = await Task.Run(() => FindAsync(channel, checking.Token), checking.Token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException) when (checking.IsCancellationRequested)
+        {
+            return;
         }
         catch (Exception exception)
         {
@@ -96,6 +137,13 @@ internal sealed class Updater
             }
 
             finding = new Finding(null, null, null, exception.Message);
+        }
+        finally
+        {
+            if (ReferenceEquals(_checking, checking))
+            {
+                _checking = null;
+            }
         }
 
         if (generation != _generation)
@@ -145,17 +193,19 @@ internal sealed class Updater
         catch (Exception exception)
         {
             CrashLog.Write(exception);
-            Set(new UpdateState.Failed(exception.Message, DateTimeOffset.Now));
+            Set(_checksAllowed
+                ? new UpdateState.Failed(exception.Message, DateTimeOffset.Now)
+                : new UpdateState.Managed());
         }
     }
 
     // Off the UI thread, so a problem comes back as its resource key and CheckAsync words it.
-    private static async Task<Finding> FindAsync(UpdateChannel? channel)
+    private static async Task<Finding> FindAsync(UpdateChannel? channel, CancellationToken cancellationToken)
     {
         var package = InstalledPackage();
         var installedFrom = package.GetAppInstallerInfo()?.Uri;
         var file = UpdateFeeds.ToCheck(installedFrom, channel);
-        var offer = UpdateOffer.Parse(await ReadAsync(file).ConfigureAwait(false));
+        var offer = UpdateOffer.Parse(await ReadAsync(file, cancellationToken).ConfigureAwait(false));
         var problem = offer switch
         {
             null => "UpdateFileUnreadable",
@@ -171,7 +221,8 @@ internal sealed class Updater
         bool available;
         if (installedFrom is not null && file == installedFrom)
         {
-            var result = await package.CheckUpdateAvailabilityAsync();
+            cancellationToken.ThrowIfCancellationRequested();
+            var result = await package.CheckUpdateAvailabilityAsync().AsTask(cancellationToken).ConfigureAwait(false);
             if (result.Availability is not (PackageUpdateAvailability.Available or PackageUpdateAvailability.Required
                 or PackageUpdateAvailability.NoUpdates))
             {
@@ -190,9 +241,9 @@ internal sealed class Updater
             : new Finding(null, null, null, null);
     }
 
-    private static async Task<string> ReadAsync(Uri file) => file.IsFile
-        ? await File.ReadAllTextAsync(file.LocalPath).ConfigureAwait(false)
-        : await Http.GetStringAsync(file).ConfigureAwait(false);
+    private static async Task<string> ReadAsync(Uri file, CancellationToken cancellationToken) => file.IsFile
+        ? await File.ReadAllTextAsync(file.LocalPath, cancellationToken).ConfigureAwait(false)
+        : await Http.GetStringAsync(file, cancellationToken).ConfigureAwait(false);
 
     private sealed record Finding(string? Version, Uri? File, string? ProblemKey, string? Error);
 

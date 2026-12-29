@@ -76,7 +76,8 @@ extension QueryExecutionCoordinator {
                     trigger: .userInitiated,
                     traceToken: nil,
                     serverOutput: failureOutput.output,
-                    historySource: .explain
+                    historySource: .explain,
+                    origin: .statement(anchor)
                 )
             }
         }
@@ -140,7 +141,7 @@ extension QueryExecutionCoordinator {
         parent.seedBufferFromActiveResult(tabId: tabId)
         parent.dropEdits(ofReplacedResultIn: tabId)
         if parent.tabManager.selectedTabId == tabId {
-            parent.toolbarState.isResultsCollapsed = false
+            parent.toolbarState.expandResults()
         }
 
         recordRunHistory(

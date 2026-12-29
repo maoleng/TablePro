@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import TableProConnectionLibrary
 import TableProPluginKit
 import TableProSSHConfig
 import TableProSSHTransport
@@ -11,7 +12,7 @@ import TableProSSHTransport
 extension ConnectionEditorEngine {
     static func layout(_ draft: ConnectionDraft, _ traits: ConnectionTypeTraits, _ context: EditorContext) -> EditorLayout {
         var facets = [generalFacet(draft, traits, context)]
-        if availableTransports(draft, traits).count > 1 {
+        if availableTransports(draft, traits, context).count > 1 {
             facets.append(transportFacet(draft, traits, context))
         }
         if showsSSL(draft, traits) {
@@ -20,7 +21,10 @@ extension ConnectionEditorEngine {
         facets.append(appearanceFacet())
         facets.append(safeModeFacet(draft, traits, context))
         facets.append(aiFacet(draft, context))
-        facets.append(startupFacet())
+        // A team record carries no startup command or script, so a teammate's copy runs nothing.
+        if !context.isTeamCopy {
+            facets.append(startupFacet())
+        }
         facets.append(advancedFacet(draft, traits, context))
         return EditorLayout(facets: facets, disabledRows: unusedRows(draft, traits))
     }
@@ -37,6 +41,10 @@ extension ConnectionEditorEngine {
             } else {
                 rows.insert(.builtIn(.databaseFile))
             }
+        }
+        // Turned on for one file, so there has to be one first.
+        if let grant = draft.fileBoundGrant, draft.openedFile(of: grant) == nil {
+            rows.insert(.plugin(fieldID: grant.fieldId))
         }
         return rows
     }
@@ -120,7 +128,7 @@ extension ConnectionEditorEngine {
             }
             var footer: String?
             if !usesLocalSocket(draft, traits), forwardsToUnixSocket(draft) {
-                footer = String(localized: "Host and Port are unused. The SSH tunnel forwards to the socket path set in SSH & Proxies.")
+                footer = String(localized: "Host and Port are unused. The SSH tunnel forwards to the socket path set on the Network tab.")
             }
             return SectionLayout(id: "connection", title: String(localized: "Connection"), footer: footer, rows: rows)
         }
@@ -138,6 +146,14 @@ extension ConnectionEditorEngine {
         // A file has no sign-in, so a file type shows only what its plugin declares.
         guard traits.connectionMode != .fileBased else {
             let rows = pluginRows(authFields, draft, traits)
+            guard !traits.takesFileEncryptionKey else {
+                return SectionLayout(
+                    id: "authentication",
+                    title: String(localized: "Encryption"),
+                    footer: String(localized: "Only for a file encrypted with SQLCipher. Enter its passphrase, or a raw key as x'…'."),
+                    rows: rows + [.builtIn(.password)]
+                )
+            }
             guard !rows.isEmpty else { return nil }
             return SectionLayout(id: "authentication", title: String(localized: "Authentication"), footer: nil, rows: rows)
         }
@@ -246,7 +262,7 @@ extension ConnectionEditorEngine {
                 )
             ]
         case .tunnelCommand:
-            sections += tunnelCommandSections(draft)
+            sections += tunnelCommandSections(draft, context)
         case .remoteDatabaseSession, nil:
             break
         }
@@ -366,10 +382,12 @@ extension ConnectionEditorEngine {
         ]
     }
 
-    private static func tunnelCommandSections(_ draft: ConnectionDraft) -> [SectionLayout] {
+    private static func tunnelCommandSections(_ draft: ConnectionDraft, _ context: EditorContext) -> [SectionLayout] {
         var sections = [
             SectionLayout(id: "tunnelMethod", title: String(localized: "Method"), footer: nil, rows: [.builtIn(.tunnelCommandMethod)])
         ]
+        // A team record has no executable path: a teammate's path would pick the binary this Mac runs.
+        let executable: [SectionLayout] = context.isTeamCopy ? [] : [executableSection()]
         switch draft.tunnelCommand.config.method {
         case .kubectl:
             sections.append(SectionLayout(
@@ -378,15 +396,18 @@ extension ConnectionEditorEngine {
                 footer: nil,
                 rows: [.builtIn(.kubernetesResource), .builtIn(.kubernetesNamespace), .builtIn(.kubernetesContext)]
             ))
-            sections.append(executableSection())
+            sections += executable
         case .awsSSM:
-            sections.append(SectionLayout(
-                id: "tunnelAWS",
-                title: String(localized: "AWS Systems Manager"),
-                footer: nil,
-                rows: [.builtIn(.awsTarget), .builtIn(.awsProfile), .builtIn(.awsRegion)]
-            ))
-            sections.append(executableSection())
+            var rows: [EditorRow] = [.builtIn(.awsTargetKind)]
+            switch draft.tunnelCommand.config.awsTargetKind {
+            case .instance:
+                rows.append(.builtIn(.awsTarget))
+            case .tag:
+                rows += [.builtIn(.awsTagKey), .builtIn(.awsTagValue)]
+            }
+            rows += [.builtIn(.awsProfile), .builtIn(.awsRegion)]
+            sections.append(SectionLayout(id: "tunnelAWS", title: String(localized: "AWS Systems Manager"), footer: nil, rows: rows))
+            sections += executable
         case .custom:
             sections.append(SectionLayout(
                 id: "tunnelCustom",
@@ -409,8 +430,8 @@ extension ConnectionEditorEngine {
             id: "tunnelExecutable",
             title: nil,
             footer: String(localized: """
-                Leave blank to find it on your PATH. Apps launched from the Dock do not inherit \
-                your shell's PATH, so a tool installed somewhere unusual needs its full path here.
+                Leave blank to find it on your login shell's PATH. A tool outside that PATH needs its \
+                full path here.
                 """),
             rows: [.builtIn(.tunnelCommandExecutable)]
         )
@@ -437,21 +458,12 @@ extension ConnectionEditorEngine {
         var sections = [
             SectionLayout(
                 id: "sslMode",
-                title: nil,
+                title: ConnectionFacet.sslTLS.title,
                 footer: footerLines.isEmpty ? nil : footerLines.joined(separator: "\n"),
                 rows: modeRows
             )
         ]
         guard mode != .disabled else {
-            return FacetLayout(facet: .sslTLS, title: ConnectionFacet.sslTLS.title, sections: sections)
-        }
-        guard traits.ssl.supportsPerConnectionCertificatePaths else {
-            sections.append(SectionLayout(
-                id: "sslTrust",
-                title: String(localized: "Certificate Trust"),
-                footer: nil,
-                rows: [.builtIn(.sslCertificateTrustNote)]
-            ))
             return FacetLayout(facet: .sslTLS, title: ConnectionFacet.sslTLS.title, sections: sections)
         }
         if mode == .verifyCa || mode == .verifyIdentity {
@@ -462,6 +474,9 @@ extension ConnectionEditorEngine {
                 footer: optional ? String(localized: "Leave empty to use the system trust store.") : nil,
                 rows: [.builtIn(.sslCACertificate)]
             ))
+        }
+        guard traits.ssl.supportsClientCertificates else {
+            return FacetLayout(facet: .sslTLS, title: ConnectionFacet.sslTLS.title, sections: sections)
         }
         var clientRows: [EditorRow] = [.builtIn(.sslClientCertificate), .builtIn(.sslClientKey)]
         if traits.ssl.supportsClientKeyPassphrase, !draft.ssl.clientKeyPath.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -482,9 +497,9 @@ extension ConnectionEditorEngine {
         FacetLayout(facet: .appearance, title: ConnectionFacet.appearance.title, sections: [
             SectionLayout(
                 id: "appearance",
-                title: nil,
+                title: ConnectionFacet.appearance.title,
                 footer: String(localized: "The icon and color mark this connection in the connection list and its window."),
-                rows: [.builtIn(.icon), .builtIn(.color), .builtIn(.tags), .builtIn(.group)]
+                rows: [.builtIn(.color), .builtIn(.icon), .builtIn(.group), .builtIn(.tags)]
             )
         ])
     }
@@ -609,8 +624,8 @@ extension ConnectionEditorEngine {
                 id: "tableData",
                 title: String(localized: "Table Data"),
                 footer: String(localized: """
-                    A larger binary value stays on the server until you open, copy or export it. \
-                    Applies to tables with a primary key.
+                    A larger text, JSON or binary value stays on the server until you open, copy or export it. \
+                    The grid shows the start of a text value. Applies to tables with a primary key.
                     """),
                 rows: [.builtIn(.binaryInlineLimit)]
             ))
@@ -627,11 +642,22 @@ extension ConnectionEditorEngine {
                 rows: [.builtIn(.identifierCase)]
             ))
         }
-        if context.syncEnabled {
+        // A team's copy reaches every member through the team, whatever this Mac syncs.
+        switch context.isTeamCopy ? .off : context.syncProvider {
+        case .off:
+            break
+        case .iCloud:
             sections.append(SectionLayout(
                 id: "sync",
                 title: String(localized: "iCloud Sync"),
                 footer: String(localized: "This connection won't sync to other devices via iCloud."),
+                rows: [.builtIn(.localOnly)]
+            ))
+        case .tableproSync:
+            sections.append(SectionLayout(
+                id: "sync",
+                title: "TablePro Sync",
+                footer: String(localized: "This connection won't sync to other devices via TablePro Sync."),
                 rows: [.builtIn(.localOnly)]
             ))
         }

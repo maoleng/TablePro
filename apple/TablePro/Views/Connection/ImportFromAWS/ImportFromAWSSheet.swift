@@ -3,9 +3,9 @@ import TableProImport
 import TableProPluginKit
 
 struct ImportFromAWSSheet: View {
+    let onCancel: () -> Void
     let onFinished: (ImportOutcome) -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @StateObject private var session = AWSDiscoverySession()
     @State private var step: Step = .configure
     @State private var discoveryToken = 0
@@ -25,7 +25,7 @@ struct ImportFromAWSSheet: View {
                 AWSDiscoveryConfigurationStep(
                     session: session,
                     onStart: beginDiscovery,
-                    onCancel: { dismiss() }
+                    onCancel: onCancel
                 )
 
             case .discovering:
@@ -33,18 +33,30 @@ struct ImportFromAWSSheet: View {
 
             case .review(let preview, let notice):
                 ImportReviewStep(
-                    title: String(localized: "Databases found in AWS"),
+                    title: String(localized: "Databases Found in AWS"),
                     banner: notice.map(ImportReviewBanner.notice),
                     preview: preview,
                     onBack: { step = .configure },
+                    onCancel: onCancel,
                     onFinished: onFinished
                 )
 
             case .empty(let notice):
-                messageView(emptyMessage, symbol: "magnifyingglass", notice: notice)
+                StatePane(.empty(PaneState.Empty(
+                    title: emptyMessage,
+                    message: notice,
+                    systemImage: "magnifyingglass",
+                    primary: changeRegions,
+                    secondary: [done]
+                )))
 
             case .failed(let message):
-                messageView(message, symbol: "exclamationmark.triangle", notice: nil)
+                StatePane(.failed(PaneState.Failure(
+                    title: String(localized: "Couldn't Search AWS"),
+                    message: message,
+                    primary: changeRegions,
+                    secondary: [done]
+                )))
             }
         }
         .importSheetFrame()
@@ -57,36 +69,20 @@ struct ImportFromAWSSheet: View {
         .onAppear { preselectProfileRegion() }
     }
 
-    private func messageView(_ message: String, symbol: String, notice: String?) -> some View {
-        VStack(spacing: 12) {
-            Spacer()
-            Image(systemName: symbol)
-                .font(.title)
-                .foregroundStyle(.secondary)
-            Text(verbatim: message)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal)
-            if let notice {
-                Text(verbatim: notice)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(3)
-                    .padding(.horizontal)
-                    .help(notice)
-            }
-            Spacer()
-            HStack {
-                Button(String(localized: "Back")) { step = .configure }
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button(String(localized: "Done")) { dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(12)
-        }
+    // Nothing found and a failed discovery both lead back to the regions, the one thing to change.
+    private var changeRegions: PaneAction {
+        PaneAction(String(localized: "Change Regions"), identifier: "aws-import-change-regions") { step = .configure }
+    }
+
+    private var done: PaneAction {
+        PaneAction(String(localized: "Done"), identifier: "aws-import-done") { onCancel() }
+    }
+
+    // Nil while any region answered: then finding nothing is a result, and the failed regions are a note under it.
+    static func searchFailure(regions: [String], failures: [(region: String, message: String)]) -> String? {
+        guard !failures.isEmpty, failures.count == regions.count else { return nil }
+        var seen: Set<String> = []
+        return failures.map(\.message).filter { seen.insert($0).inserted }.joined(separator: "\n")
     }
 
     private var emptyMessage: String {
@@ -137,6 +133,10 @@ struct ImportFromAWSSheet: View {
     private func finishDiscovery() async {
         guard session.credentialFailure == nil else {
             step = .configure
+            return
+        }
+        if let failure = Self.searchFailure(regions: session.selectedRegionIds, failures: session.failedRegions) {
+            step = .failed(failure)
             return
         }
         let notice = notice()

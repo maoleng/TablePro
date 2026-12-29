@@ -32,55 +32,74 @@ struct ImportDialog: View {
     @State private var fileURL: URL?
     @State private var filePreview: String = ""
     @State private var fileSize: Int64 = 0
-    @State private var statementCount: Int = 0
-    @State private var isCountingStatements = false
     @State private var selectedEncoding: ImportEncoding
     @State private var detectedEncoding: ImportEncoding?
     @State private var selectedFormatId: String = "sql"
     @State private var settingsSnapshot: PluginSettingsSnapshot?
     @State private var importSucceeded = false
-    @State private var showProgressDialog = false
-    @State private var showSuccessDialog = false
-    @State private var showErrorDialog = false
-    @State private var importResult: PluginImportResult?
-    @State private var importError: (any Error)?
+    @State private var phase: Phase = .form
 
     @State private var hostWindow: NSWindow?
 
     @State private var hasPreviewError = false
-    @State private var tempPreviewURL: URL?
+    // Each pick or drop takes a number, so a drop whose file arrives late cannot replace a newer choice.
+    @State private var fileChoice = 0
     @State private var loadFileTask: Task<Void, Never>?
-    @State private var countStatementsTask: Task<Void, Never>?
     @State private var importTask: Task<Void, Never>?
 
     // MARK: - Import Service
 
     @State private var importService: ImportService?
 
+    private enum Phase {
+        case form
+        case running
+        case finished(TransferResult)
+    }
+
     // MARK: - Body
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(spacing: 16) {
-                fileInfoView
-
-                Divider()
-
-                if availableFormats.count > 1 {
-                    formatPickerView
-                    Divider()
-                }
-
-                filePreviewView
-
-                optionsView
+        TransferScaffold(
+            fileURL?.lastPathComponent ?? String(localized: "Import"),
+            lead: String(localized: "The file runs on this connection."),
+            stage: stage
+        ) {
+            formContent
+        } actions: {
+            Button(String(localized: "Cancel")) { isPresented = false }
+                .keyboardShortcut(.cancelAction)
+                .secondaryActionStyle()
+            Button(String(localized: "Import")) { performImport() }
+                .keyboardShortcut(.defaultAction)
+                .primaryActionStyle()
+                .disabled(
+                    fileURL == nil || (importService?.state.isImporting ?? false) || availableFormats.isEmpty
+                        || hasPreviewError
+                )
+        } running: {
+            if let service = importService {
+                ImportProgressView(service: service)
             }
-            .padding(16)
-            .frame(width: 600, height: 550)
-
-            Divider()
-
-            footerView
+        } finished: {
+            if case .finished(let result) = phase {
+                TransferResultView(
+                    result,
+                    onBack: result.returnsToForm ? { phase = .form } : nil,
+                    onDone: { closeAfterRun() }
+                ) {
+                    if let report = result.errorReport {
+                        Button("Save Report…") {
+                            TransferResults.saveErrorReport(
+                                report,
+                                sourceFileName: fileURL?.lastPathComponent ?? "",
+                                targetTable: nil,
+                                window: hostWindow
+                            )
+                        }
+                    }
+                }
+            }
         }
         .background {
             WindowAccessor { window in
@@ -96,52 +115,69 @@ struct ImportDialog: View {
             }
             captureSettingsSnapshot()
         }
+        // While running, the Stop button owns Escape and asks first.
         .onExitCommand {
-            if !(importService?.state.isImporting ?? false) {
+            switch phase {
+            case .form:
                 isPresented = false
+            case .running:
+                break
+            case .finished:
+                closeAfterRun()
             }
         }
         .task {
             if let initialURL = initialFileURL, fileURL == nil {
-                // Tracked like a picked file, so a pick made during a long decompression cancels this load.
+                // Tracked like a picked file, so a pick made during a slow preview read cancels this load.
                 let load = Task { await loadFile(initialURL) }
                 loadFileTask = load
                 await load.value
             }
         }
+        .onChange(of: selectedEncoding) { _ in
+            loadFileTask?.cancel()
+            if let url = fileURL {
+                loadFileTask = Task {
+                    await loadFile(url)
+                }
+            }
+        }
         .onDisappear {
             loadFileTask?.cancel()
-            countStatementsTask?.cancel()
             importTask?.cancel()
-            cleanupTempFiles()
             if !importSucceeded {
                 restoreSettingsSnapshot()
             }
         }
-        .sheet(isPresented: $showProgressDialog) {
-            if let service = importService {
-                ImportProgressView(service: service)
-            }
+    }
+
+    private var stage: TransferStage {
+        switch phase {
+        case .form: return .form
+        case .running: return .running
+        case .finished: return .finished
         }
-        .onChange(of: showSuccessDialog) { isShowing in
-            guard isShowing else { return }
-            TransferResultAlert.presentImportSuccess(
-                result: importResult,
-                runResult: importService?.stopResult,
-                window: hostWindow,
-                sourceFileName: fileURL?.lastPathComponent ?? "",
-                targetTable: nil
-            ) {
-                showSuccessDialog = false
-                isPresented = false
-                AppCommands.shared.refreshData.send(DataRefreshRequest(connectionId: connection.id))
-            }
+    }
+
+    private var isForm: Bool {
+        if case .form = phase { return true }
+        return false
+    }
+
+    // A file dropped on the form replaces the current one, as Change File… does.
+    private var formContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            fileInfoView
+            filePreviewView
+            optionsView
         }
-        .onChange(of: showErrorDialog) { isShowing in
-            guard isShowing else { return }
-            TransferResultAlert.presentImportFailure(error: importError, result: importService?.stopResult, window: hostWindow) {
-                showErrorDialog = false
-            }
+        .frame(minWidth: 560, idealWidth: 600)
+        .transferFileDrop(isEnabled: isForm, choice: $fileChoice) { urls in
+            let resolution = TransferFileDrop.resolve(
+                urls, rule: .script, formats: formatOptions, readsRows: { _ in false }
+            )
+            guard isPresented, isForm, let file = resolution.files.first else { return }
+            adoptFile(file.url)
         }
     }
 
@@ -169,70 +205,21 @@ struct ImportDialog: View {
     // MARK: - View Components
 
     private var fileInfoView: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: currentPlugin.map { type(of: $0).iconName } ?? "doc.text.fill")
-                .font(.title)
-                .foregroundStyle(.blue)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(fileURL?.lastPathComponent ?? "")
-                        .font(.body.weight(.semibold))
-
-                    Spacer()
-
-                    Button("Change File…") {
-                        Task {
-                            await selectFile()
-                        }
-                    }
-                    .font(.callout)
-                }
-
-                HStack(spacing: 16) {
-                    Label(
-                        ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file),
-                        systemImage: "chart.bar.doc.horizontal"
-                    )
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
-                    if isCountingStatements {
-                        HStack(spacing: 4) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Counting…")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else if statementCount > 0 {
-                        Label("\(statementCount) statements", systemImage: "list.bullet")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
+        HStack(spacing: 8) {
+            Label(
+                ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file),
+                systemImage: "doc.text"
+            )
+            .foregroundStyle(.secondary)
+            .help(fileURL?.path(percentEncoded: false) ?? "")
+            Spacer()
+            Button(String(localized: "Change File…")) {
+                Task {
+                    await selectFile()
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var formatPickerView: some View {
-        HStack(spacing: 8) {
-            Text("Format:")
-                .font(.body)
-                .frame(width: 80, alignment: .leading)
-
-            Picker(String(localized: "Format"), selection: $selectedFormatId) {
-                ForEach(availableFormats.map { (id: type(of: $0).formatId, name: type(of: $0).formatDisplayName) }, id: \.id) { item in
-                    Text(item.name).tag(item.id)
-                }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .frame(width: 120)
-
-            Spacer()
-        }
     }
 
     private var filePreviewView: some View {
@@ -242,7 +229,7 @@ struct ImportDialog: View {
                 .foregroundStyle(.primary)
 
             SQLCodePreview(text: $filePreview)
-                .frame(height: availableFormats.count > 1 ? 220 : 280)
+                .frame(minHeight: 200, idealHeight: 280)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
@@ -267,56 +254,32 @@ struct ImportDialog: View {
                 .font(.callout)
             }
 
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Text("Encoding:")
-                        .font(.body)
-                        .frame(width: 80, alignment: .leading)
-
-                    Picker(String(localized: "Encoding"), selection: $selectedEncoding) {
-                        ForEach(ImportEncoding.allCases) { enc in
-                            Text(enc.label).tag(enc)
+            // A plugin view of flat rows lines up with these rows; one wrapped in a VStack is a single row.
+            Form {
+                if availableFormats.count > 1 {
+                    Picker("Format:", selection: $selectedFormatId) {
+                        ForEach(availableFormats.map { (id: type(of: $0).formatId, name: type(of: $0).formatDisplayName) }, id: \.id) { item in
+                            Text(item.name).tag(item.id)
                         }
                     }
                     .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(width: 120)
-                    .onChange(of: selectedEncoding) { _ in
-                        loadFileTask?.cancel()
-                        if let url = fileURL {
-                            loadFileTask = Task {
-                                await loadFile(url)
-                            }
-                        }
-                    }
-
-                    Spacer()
                 }
+
+                Picker("Encoding:", selection: $selectedEncoding) {
+                    ForEach(ImportEncoding.allCases) { enc in
+                        Text(enc.label).tag(enc)
+                    }
+                }
+                .pickerStyle(.menu)
 
                 if let settable = currentPlugin as? any SettablePluginDiscoverable,
                    let pluginView = settable.settingsView() {
                     pluginView
                 }
             }
+            .formStyle(.columns)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var footerView: some View {
-        DialogFooter {
-            Button("Cancel") {
-                isPresented = false
-            }
-            .keyboardShortcut(.cancelAction)
-
-            Button("Import") {
-                performImport()
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(fileURL == nil || (importService?.state.isImporting ?? false) || availableFormats.isEmpty || hasPreviewError)
-            .keyboardShortcut(.defaultAction)
-        }
-        .padding(16)
     }
 
     // MARK: - Actions
@@ -347,6 +310,12 @@ struct ImportDialog: View {
         settingsSnapshot = nil
     }
 
+    private func closeAfterRun() {
+        isPresented = false
+        guard importSucceeded else { return }
+        AppCommands.shared.refreshData.send(DataRefreshRequest(connectionId: connection.id))
+    }
+
     @MainActor
     private func selectFile() async {
         guard let window = hostWindow else {
@@ -354,13 +323,7 @@ struct ImportDialog: View {
             return
         }
 
-        let options = availableFormats.map {
-            ImportFormatOption(
-                id: type(of: $0).formatId,
-                name: type(of: $0).formatDisplayName,
-                acceptedFileExtensions: type(of: $0).acceptedFileExtensions
-            )
-        }
+        let options = formatOptions
         guard !options.isEmpty else { return }
 
         let url = await ImportFilePanel.present(
@@ -368,23 +331,32 @@ struct ImportDialog: View {
             message: String(localized: "Select a file to import"),
             in: window
         )
-        guard let url, case .format(let formatId) = ImportFileFormatResolver.match(url, among: options) else { return }
+        guard let url else { return }
+        fileChoice += 1
+        adoptFile(url)
+    }
 
+    private var formatOptions: [ImportFormatOption] {
+        availableFormats.map {
+            ImportFormatOption(
+                id: type(of: $0).formatId,
+                name: type(of: $0).formatDisplayName,
+                acceptedFileExtensions: type(of: $0).acceptedFileExtensions
+            )
+        }
+    }
+
+    private func adoptFile(_ url: URL) {
+        guard case .format(let formatId) = ImportFileFormatResolver.match(url, among: formatOptions) else { return }
         selectedFormatId = formatId
         loadFileTask?.cancel()
-        self.loadFileTask = Task {
-            await self.loadFile(url)
+        loadFileTask = Task {
+            await loadFile(url)
         }
     }
 
     @MainActor
     private func loadFile(_ url: URL) async {
-        // The previous file's count must not land under this one, even when this one fails before counting.
-        countStatementsTask?.cancel()
-        countStatementsTask = nil
-        statementCount = 0
-        isCountingStatements = false
-        cleanupTempFiles()
         hasPreviewError = false
 
         var isDirectory: ObjCBool = false
@@ -406,49 +378,24 @@ struct ImportDialog: View {
             fileSize = 0
         }
 
-        let urlToRead: URL
+        // A `.gz` is previewed from its first inflated bytes; the import inflates it as it reads, so no expanded copy is
+        // written and no up-front pass lexes the whole file.
         do {
-            urlToRead = try await FileDecompressor.decompressIfNeeded(url)
-            // A newer pick owns the dialog now; its import must not read this file's copy.
-            guard !Task.isCancelled else {
-                if urlToRead != url {
-                    try? FileManager.default.removeItem(at: urlToRead)
-                }
-                return
-            }
-            if urlToRead != url {
-                tempPreviewURL = urlToRead
-            }
-        } catch is CancellationError {
-            return
-        } catch {
-            filePreview = String(format: String(localized: "Failed to decompress file: %@"), error.localizedDescription)
-            hasPreviewError = true
-            return
-        }
-
-        do {
-            let handle = try FileHandle(forReadingFrom: urlToRead)
-            defer {
-                do {
-                    try handle.close()
-                } catch {
-                    Self.logger.warning("Failed to close file handle for preview: \(error.publicLogShape, privacy: .public)")
-                }
-            }
-
             let maxPreviewSize = 5 * 1_024 * 1_024
-            let previewData = try handle.read(upToCount: maxPreviewSize) ?? Data()
+            let leading = try await Self.leadingBytes(of: url, limit: maxPreviewSize)
+            // A newer pick owns the dialog now.
+            guard !Task.isCancelled else { return }
+            let previewData = leading.data
 
             if let preview = SQLDumpEncodingChoice.decodedPreview(
-                previewData, as: selectedEncoding.encoding, isWholeFile: previewData.count < maxPreviewSize
+                previewData, as: selectedEncoding.encoding, isWholeFile: leading.isWholeFile
             ) {
                 filePreview = preview
                 hasPreviewError = false
             } else if let detected = SQLDumpEncodingChoice.encoding(
                 replacing: selectedEncoding.encoding,
                 forPreview: previewData,
-                isWholeFile: previewData.count < maxPreviewSize,
+                isWholeFile: leading.isWholeFile,
                 family: TransactionEngineFamily.of(connection.type).dumpFamily,
                 grammar: sessionGrammar
             ).flatMap({ found in ImportEncoding.allCases.first { $0.encoding == found } }) {
@@ -464,39 +411,17 @@ struct ImportDialog: View {
             filePreview = String(format: String(localized: "Failed to load preview: %@"), error.localizedDescription)
             hasPreviewError = true
         }
+    }
 
-        countStatementsTask?.cancel()
-        countStatementsTask = Task {
-            await countStatements(url: urlToRead)
-        }
+    // Off the main actor: inflating the first 5 MB of a `.gz` takes a moment.
+    @concurrent
+    nonisolated private static func leadingBytes(of url: URL, limit: Int) async throws -> (data: Data, isWholeFile: Bool) {
+        try SQLFileByteReader.leadingBytes(of: url, limit: limit)
     }
 
     @MainActor
     private var sessionGrammar: SQLLexicalGrammar {
         SQLLexicalResolver.executionGrammar(for: connection.type, connectionId: connection.id)
-    }
-
-    @MainActor
-    private func countStatements(url: URL) async {
-        isCountingStatements = true
-        statementCount = 0
-
-        do {
-            let count = try await ImportStatementCount.count(
-                url,
-                encoding: selectedEncoding.encoding,
-                grammar: sessionGrammar
-            )
-            // A new file or encoding cancelled this count and started its own, which owns the result.
-            guard !Task.isCancelled else { return }
-            statementCount = count
-        } catch {
-            guard !Task.isCancelled else { return }
-            Self.logger.warning("Failed to count statements: \(error.publicLogShape, privacy: .public)")
-            statementCount = 0
-        }
-
-        isCountingStatements = false
     }
 
     private func performImport() {
@@ -505,11 +430,7 @@ struct ImportDialog: View {
         let service = ImportService(connection: connection)
         importService = service
 
-        let decompressedURL = tempPreviewURL
-        let ownsDecompressedFile = decompressedURL != nil
-        tempPreviewURL = nil
-
-        showProgressDialog = true
+        phase = .running
 
         importTask = Task {
             do {
@@ -520,74 +441,32 @@ struct ImportDialog: View {
                     from: url,
                     formatId: selectedFormatId,
                     encoding: selectedEncoding.encoding,
-                    scope: scope,
-                    decompressedURL: decompressedURL,
-                    ownsDecompressedFile: ownsDecompressedFile,
-                    knownStatementCount: statementCount > 0 ? statementCount : nil
+                    scope: scope
                 )
 
                 await MainActor.run {
-                    showProgressDialog = false
-                    importResult = result
                     recordSuccessfulImport()
-                    showSuccessDialog = true
+                    phase = .finished(TransferResults.importSucceeded(result: result, runResult: service.stopResult))
                 }
             } catch is PluginImportCancellationError {
                 await MainActor.run {
-                    showProgressDialog = false
-                    TransferResultAlert.presentImportCancelled(
-                        result: service.stopResult,
-                        window: hostWindow
-                    ) {}
+                    phase = .finished(TransferResults.importStopped(service.stopResult))
                 }
             } catch let refusal as ExecutionGateError {
                 await MainActor.run {
-                    showProgressDialog = false
-                    guard case .denied = refusal else { return }
-                    importError = refusal
-                    showErrorDialog = true
+                    guard case .denied = refusal else {
+                        phase = .form
+                        return
+                    }
+                    phase = .finished(TransferResults.importFailed(error: refusal, result: service.stopResult))
                 }
                 return
             } catch {
                 await MainActor.run {
-                    showProgressDialog = false
-                    importError = error
-                    showErrorDialog = true
+                    phase = .finished(TransferResults.importFailed(error: error, result: service.stopResult))
                 }
             }
             CatalogChangeService.post(.changed(CatalogChange(connectionId: connection.id, kinds: .everything)))
-        }
-    }
-
-    private func cleanupTempFiles() {
-        if let tempURL = tempPreviewURL {
-            do {
-                try FileManager.default.removeItem(at: tempURL)
-            } catch {
-                Self.logger.error(
-                    "cleanupTempFiles: Failed to remove tempPreviewURL at \(tempURL.path(percentEncoded: false), privacy: .private(mask: .hash)): \(error.publicLogShape, privacy: .public)"
-                )
-            }
-            tempPreviewURL = nil
-        }
-    }
-}
-
-enum ImportStatementCount {
-    // Detached keeps the scan off the main actor but ignores the caller's cancel, so the cancel is passed on.
-    static func count(
-        _ url: URL,
-        encoding: String.Encoding,
-        grammar: SQLLexicalGrammar,
-        parser: SQLFileParser = SQLFileParser()
-    ) async throws -> Int {
-        let counting = Task.detached {
-            try await parser.countStatements(url: url, encoding: encoding, grammar: grammar)
-        }
-        return try await withTaskCancellationHandler {
-            try await counting.value
-        } onCancel: {
-            counting.cancel()
         }
     }
 }

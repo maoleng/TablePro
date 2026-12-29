@@ -65,6 +65,14 @@ final class ERDiagramViewModel: ObservableObject {
         didSet { rebuildVisibleGraph() }
     }
 
+    // Views and materialized views are drawn by default, as they always were; hiding them leaves the tables.
+    @Published var showsViews = true {
+        didSet { rebuildVisibleGraph() }
+    }
+
+    // Only where the lines meet the tables changes, so the tables stay where they are.
+    @Published var connectsColumns = true
+
     var hasJunctionTables: Bool { !fullGraph.junctionTableIds.isEmpty }
 
     private var fullGraph: ERDiagramGraph = .empty
@@ -108,8 +116,10 @@ final class ERDiagramViewModel: ObservableObject {
 
     weak var coordinator: MainContentCoordinator?
     var tabId: UUID?
-    @Published var editSheet: ERDiagramEditSheet?
+    @Published var inspectedTable: String?
     @Published private(set) var hasStagedEdits = false
+    @Published private(set) var stagedSummary = PendingChangeSummary()
+    @Published private(set) var isSavingEdits = false
     // An edit confirmed in a sheet is staged only once its table's baseline has loaded.
     @Published private(set) var stagingCount = 0
     private var stagingTasks: [UUID: Task<Void, Never>] = [:]
@@ -344,8 +354,8 @@ final class ERDiagramViewModel: ObservableObject {
     }
 
     private func presentRefreshFailure(_ message: String) {
-        AlertHelper.showErrorSheet(
-            title: String(localized: "Could Not Refresh the Diagram"),
+        AlertHelper.showError(
+            title: String(localized: "Couldn't Refresh the Diagram"),
             message: message,
             window: coordinator?.contentWindow
         )
@@ -503,6 +513,12 @@ final class ERDiagramViewModel: ObservableObject {
         let staged = editsStorage?.tableEdits() ?? [:]
         var projected = ERDiagramStagedOverlay.apply(staged, to: fullGraph)
             .projected(collapseJunctions: collapseJunctions)
+        if !showsViews {
+            projected = projected.hiding { [objectKinds] node in
+                let kind = objectKinds[CatalogName(node.tableName)] ?? .table
+                return kind == .view || kind == .materializedView
+            }
+        }
         projected.nodes = projected.nodes.map { node in
             var updated = node
             updated.displayColumns = isCompactMode
@@ -523,6 +539,10 @@ final class ERDiagramViewModel: ObservableObject {
             hasStagedEdits = staged
             coordinator?.toolbarState.diagramEditsRevision &+= 1
             coordinator?.refreshUnsavedIndicator()
+        }
+        let summary = editsStorage?.changeSummary ?? PendingChangeSummary()
+        if summary != stagedSummary {
+            stagedSummary = summary
         }
         guard loadState == .loaded else { return }
         graph = makeVisibleGraph()
@@ -567,6 +587,14 @@ final class ERDiagramViewModel: ObservableObject {
     func track(_ task: Task<Void, Never>, id: UUID) {
         stagingTasks[id] = task
         stagingCount = stagingTasks.count
+    }
+
+    func beginSavingEdits() {
+        isSavingEdits = true
+    }
+
+    func endSavingEdits() {
+        isSavingEdits = false
     }
 
     func finishStaging(_ id: UUID) {

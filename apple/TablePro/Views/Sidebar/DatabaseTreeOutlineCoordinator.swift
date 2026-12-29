@@ -31,9 +31,9 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
     internal var activeSchema: String?
     private var pendingTruncates: Set<DatabaseTreeTableRef> = []
     private var pendingDeletes: Set<DatabaseTreeTableRef> = []
-    internal var showRecentTables = true
     internal var showSystemContainers = false
     internal var showsPartitions = true
+    internal var showsRowCounts = false
     private var rowSize: SidebarRowSize = .medium
 
     internal var nodeCache: DatabaseTreeNodeCache = [:]
@@ -59,6 +59,8 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
     internal var draggedFolderItems: [TableFolderDragItem]?
 
     internal var renameSession: DatabaseTreeRenameSession?
+    // Set while the rename's row has no view in the window yet; the row's arrival gives its editor the keyboard.
+    internal var renameFocus: SidebarRenameFocus?
     private var cachedRowContext: DatabaseTreeRowContext?
     private var cachedRowActions: DatabaseTreeRowActions?
     private var lastSelection: Set<DatabaseTreeTableRef> = []
@@ -66,6 +68,11 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
     private var publishedTables: Set<DatabaseTreeTableRef> = []
     private var publishedSelectionDatabase: String?
     private var isModelSelectionAdoptionPending = false
+    // The last pick, kept because a switch or a redraw on the way to opening it changes the highlighted rows.
+    private var pickedTables: Set<DatabaseTreeTableRef> = []
+    private var pickedRowCount = 0
+    private var pickedRoutine: DatabaseTreeRoutineRef?
+    private var lastRedisClick: (nodeId: String, timestamp: TimeInterval)?
     private var openSelectionDepth = 0
     private var pendingOpenWork: DispatchWorkItem?
     private var openWork: Task<Void, Never>?
@@ -120,9 +127,7 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
             forName: .favoriteTablesDidChange, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                self.reloadFavorites()
-                self.refreshVisibleRows()
+                self?.applyFavoriteTablesChange()
             }
         }
         favoritesObservers.withLockUnchecked { $0.append(tableObserver) }
@@ -198,9 +203,9 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
             || activeChanged
             || pendingTruncates != view.pendingTruncates
             || pendingDeletes != view.pendingDeletes
-            || showRecentTables != view.showRecentTables
             || showSystemContainers != view.showSystemContainers
             || showsPartitions != view.showsPartitions
+            || showsRowCounts != view.showsRowCounts
             || rowSize != view.resolvedRowSize
 
         searchText = view.searchText
@@ -209,9 +214,9 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
         activeSchema = view.activeSchema
         pendingTruncates = view.pendingTruncates
         pendingDeletes = view.pendingDeletes
-        showRecentTables = view.showRecentTables
         showSystemContainers = view.showSystemContainers
         showsPartitions = view.showsPartitions
+        showsRowCounts = view.showsRowCounts
         rowSize = view.resolvedRowSize
 
         if !hasRenderedOnce || activeChanged {
@@ -279,8 +284,18 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
             renderedInputs = inputs
             return
         }
-        let keepsShape = renderedInputs.map { $0.sidebar?.layout == inputs.sidebar?.layout } ?? false
+        let keepsShape = renderedInputs.map {
+            $0.sidebar?.layout == inputs.sidebar?.layout
+                && $0.sidebar?.showsAllSchemas == inputs.sidebar?.showsAllSchemas
+                && $0.sidebar?.showsOnlyRecentTables == inputs.sidebar?.showsOnlyRecentTables
+        } ?? false
+        // Another shape draws the selected table in another row, so the window's selection is looked up again.
+        if !keepsShape { noteShapeChange() }
         rebuild(inputs: inputs, changingRowsOnly: !forced && keepsShape)
+    }
+
+    internal func noteShapeChange() {
+        isModelSelectionAdoptionPending = true
     }
 
     internal func currentRenderInputs() -> DatabaseTreeRenderInputs {
@@ -381,6 +396,17 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
         favoriteDatabases = favoriteDatabasesStorage.favorites(for: connectionId)
     }
 
+    // A star repaints in place. Only a change to the tables the Favorites section lists moves rows, and only those.
+    private func applyFavoriteTablesChange() {
+        let listed = favoriteTableRefs()
+        reloadFavorites()
+        guard favoriteTableRefs() != listed else {
+            refreshVisibleRows()
+            return
+        }
+        rebuild(inputs: nil, changingRowsOnly: true)
+    }
+
     private func favoriteEntry(for ref: DatabaseTreeTableRef) -> FavoriteTablesStorage.FavoriteEntry {
         FavoriteTablesStorage.FavoriteEntry(
             connectionId: connectionId,
@@ -392,6 +418,10 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
 
     internal func isFavorite(_ ref: DatabaseTreeTableRef) -> Bool {
         favoriteTables.contains(favoriteEntry(for: ref))
+    }
+
+    internal var hasFavoriteTables: Bool {
+        !favoriteTables.isEmpty
     }
 
     private func favoriteState(for node: DatabaseTreeNode) -> Bool {
@@ -436,7 +466,7 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
         return selectedNodes().compactMap { $0.containerRef(systemSchemas: systemSchemaNames) }
     }
 
-    private func selectedNodes() -> [DatabaseTreeNode] {
+    internal func selectedNodes() -> [DatabaseTreeNode] {
         guard let outlineView else { return [] }
         return outlineView.selectedRowIndexes.compactMap {
             outlineView.item(atRow: $0) as? DatabaseTreeNode
@@ -457,9 +487,14 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
         isSyncingSelection = false
     }
 
-    // Adopts only a table's section row, and never while a clicked open is still moving the browse database.
+    // Adopts only a table's section row. While an open is moving the browse database the window's selection is not
+    // settled, so a redraw then looks the pick up instead.
     private func adoptModelSelection() {
-        guard let windowState, openSelectionDepth == 0 else { return }
+        guard let windowState else { return }
+        guard openSelectionDepth == 0 else {
+            if isModelSelectionAdoptionPending { adopt(pickedTables, isPick: true) }
+            return
+        }
         let selectedTables = windowState.selectedTables
         let selectionDatabase = modelSelectionDatabase
         guard selectedTables != publishedTables
@@ -468,16 +503,35 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
         else { return }
         publishedTables = selectedTables
         publishedSelectionDatabase = selectionDatabase
+        adopt(selectedTables, isPick: windowState.isPicked)
+    }
 
+    private func adopt(_ selectedTables: Set<DatabaseTreeTableRef>, isPick: Bool) {
+        let selectionDatabase = modelSelectionDatabase
         // By object, not reference, so browsing another database moves the highlight to its copy of the table.
         let selectedObjects = Set(selectedTables.map(\.table))
+        // A Redis row is a database itself, and the one it carries is only the one browsed when it was built.
+        let rowsAreDatabases = PluginMetadataRegistry.shared.snapshot(for: databaseType)?.navigationModel == .inPlace
+        // A row and a pick can carry the database and schema in different places, so both are spelled out in full.
+        func resolved(_ ref: DatabaseTreeTableRef) -> DatabaseTreeTableRef {
+            DatabaseTreeTableRef(
+                database: rowsAreDatabases ? nil : ref.database ?? selectionDatabase,
+                schema: ref.qualifyingSchema,
+                table: ref.table
+            )
+        }
+        let picks = isPick ? Set(selectedTables.map(resolved)) : []
         let nodes = nodeCache.nodes(drawing: selectedObjects).filter { node in
-            selectionDatabase == nil || node.tableRef?.database == selectionDatabase
+            guard let ref = node.tableRef else { return false }
+            guard isPick else { return selectionDatabase == nil || ref.database == selectionDatabase }
+            return picks.contains(resolved(ref))
         }
         lastSelectedNodeIds = nodes.map(\.id)
         lastSelection = Set(DatabaseTreeSelection.tableRefs(of: nodes))
-        // Pending while a selected table has no row yet in the browsed database; the next sync adopts it.
-        isModelSelectionAdoptionPending = Set(lastSelection.map(\.table)) != selectedObjects
+        // Pending while a selected table has no row yet; the next sync adopts it.
+        isModelSelectionAdoptionPending = isPick
+            ? Set(lastSelection.map(resolved)) != picks
+            : Set(lastSelection.map(\.table)) != selectedObjects
     }
 
     private var modelSelectionDatabase: String? {
@@ -495,9 +549,17 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
         let inFlight = openWork
         openSelectionDepth += 1
         openWork = Task { @MainActor in
-            defer { openSelectionDepth -= 1 }
+            // The switch marks the table of the tab in front, so the pick is published again.
+            defer {
+                openSelectionDepth -= 1
+                publishPick()
+            }
             await inFlight?.value
-            guard await activate(ref) else { return }
+            guard await activate(ref) else {
+                // Nothing opened, so a click on another row for the same table is a new pick.
+                lastSelection.remove(ref)
+                return
+            }
             mainCoordinator?.openTableTab(
                 ref.table,
                 schema: ref.schema,
@@ -507,20 +569,35 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
             if #available(macOS 14.0, *) {
                 FeatureTipSignals.sidebarTableOpened()
             }
-            publishSelection()
         }
     }
 
-    // Published only once the tab is the clicked table, or the window's navigation observer opens it twice.
+    private func open(_ target: DatabaseTreeClickTarget) {
+        switch target {
+        case .table(let ref):
+            open(ref, activateGridFocus: false, forceNonPreview: clickAction == .openInNewTab)
+        case .redis(let node):
+            openRedis(node)
+        }
+    }
+
     private func publishSelection() {
-        guard let windowState else { return }
         let nodes = selectedNodes()
-        let tables = Set(DatabaseTreeSelection.tableRefs(of: nodes))
-        publishedTables = tables
-        publishedSelectionDatabase = modelSelectionDatabase
-        isModelSelectionAdoptionPending = false
+        pickedTables = Set(DatabaseTreeSelection.tableRefs(of: nodes))
         // This list can select rows that are not tables, so one table beside a schema must not read as a pick.
-        windowState.select(tables: tables, rowCount: nodes.count)
+        pickedRowCount = nodes.count
+        pickedRoutine = nodes.lazy.compactMap { node in
+            if case .routine(let ref) = node.kind { ref } else { nil }
+        }.first
+        isModelSelectionAdoptionPending = false
+        publishPick()
+    }
+
+    private func publishPick() {
+        guard let windowState else { return }
+        publishedTables = pickedTables
+        publishedSelectionDatabase = modelSelectionDatabase
+        windowState.pick(tables: pickedTables, rowCount: pickedRowCount, routine: pickedRoutine)
     }
 
     // False when the switch failed or was cancelled: the session is still on another database.
@@ -603,10 +680,14 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
             objectKindTitle: { [databaseType] kind in
                 kind.title(tableEntityName: PluginManager.shared.tableEntityName(for: databaseType))
             },
+            objectKindCount: { [weak self] kind in
+                self?.flatItemCount(for: kind)
+            },
             routineDisplayLabel: { [weak self] ref in
                 self?.routineDisplayLabels[ref.id] ?? ref.routine.name
             },
             showsPartitions: showsPartitions,
+            showsRowCounts: showsRowCounts,
             listsAttachedSchemas: listsAttachedSchemas,
             showsObjectIcons: observedAppearance.showsIcons,
             showsObjectComments: observedAppearance.showsComments
@@ -626,7 +707,7 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
         case .namespace(_, let fullPrefix, _, _):
             mainCoordinator?.browseRedisNamespace(fullPrefix)
         case .key(_, let fullKey, let keyType):
-            mainCoordinator?.openRedisKey(fullKey, keyType: keyType)
+            mainCoordinator?.showRedisKey(fullKey, keyType: keyType)
         }
     }
 
@@ -709,12 +790,22 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
         }
     }
 
+    // AppKit sends a Command or Shift double-click here too, but those edit the selection.
     @objc
     func handleDoubleClick() {
+        let modifiers = NSApp.currentEvent?.modifierFlags ?? []
+        guard modifiers.isDisjoint(with: [.command, .shift]) else { return }
         guard let outlineView, outlineView.clickedRow >= 0,
               let node = outlineView.item(atRow: outlineView.clickedRow) as? DatabaseTreeNode
         else { return }
-        perform(DatabaseTreeDoubleClickResolver.resolve(node: node), on: node, in: outlineView)
+        let intent = DatabaseTreeDoubleClickResolver.resolve(node: node, clickAction: clickAction)
+        // The first click of this gesture has read the key already, and a value can be large.
+        if case .openRedis = intent, let lastRedisClick, lastRedisClick.nodeId == node.id,
+           let timestamp = NSApp.currentEvent?.timestamp,
+           timestamp - lastRedisClick.timestamp <= NSEvent.doubleClickInterval {
+            return
+        }
+        perform(intent, on: node, in: outlineView)
     }
 
     // Return keeps the row the way a double-click does; `NSOutlineView` routes neither on its own.
@@ -724,7 +815,7 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
               outlineView.selectedRow >= 0,
               let node = outlineView.item(atRow: outlineView.selectedRow) as? DatabaseTreeNode
         else { return }
-        perform(DatabaseTreeDoubleClickResolver.resolve(node: node), on: node, in: outlineView)
+        perform(DatabaseTreeDoubleClickResolver.resolve(node: node, clickAction: clickAction), on: node, in: outlineView)
     }
 
     private func perform(
@@ -737,9 +828,13 @@ final class DatabaseTreeOutlineCoordinator: NSObject, NSTextFieldDelegate {
             if #available(macOS 14.0, *) {
                 FeatureTipSignals.tableKeptOpen()
             }
-            pendingOpenWork?.cancel()
-            pendingOpenWork = nil
+            cancelPendingOpen()
+            // The row may be highlighted for the tab in front rather than picked here; opening it picks it.
+            publishSelection()
             open(ref, activateGridFocus: true, forceNonPreview: true)
+        case .openRedis(let redisNode):
+            cancelPendingOpen()
+            openRedis(redisNode)
         case .openObjectSource(let objectRef):
             mainCoordinator?.showObjectSource(objectRef)
         case .toggleDisclosure:
@@ -828,7 +923,12 @@ extension DatabaseTreeOutlineCoordinator: NSOutlineViewDelegate {
             context: rowContext,
             actions: rowActions
         )
+        placeRenameEditor(in: cell, for: node)
         return cell
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, didAdd rowView: NSTableRowView, forRow row: Int) {
+        focusRenameEditor(onArrivalOf: row, in: outlineView)
     }
 
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
@@ -909,35 +1009,34 @@ extension DatabaseTreeOutlineCoordinator: NSOutlineViewDelegate {
         !isApplyingExpansion && searchText.isEmpty
     }
 
-    // Selection drives the content, not `action`, which arrives on mouse up; a single added table is published by its open.
+    // Commands act on the highlighted rows, so the selection is published at once, whether or not the click also opens.
     func outlineViewSelectionDidChange(_ notification: Notification) {
         guard !isSyncingSelection, !isReloading, !isCollapsingItem else { return }
         let nodes = selectedNodes()
+        let previousRefs = lastSelection
         lastSelectedNodeIds = nodes.map(\.id)
-        let refs = Set(DatabaseTreeSelection.openableRefs(of: nodes))
-        let target = DatabaseTreeSelection.navigationTarget(
-            selectedNodes: nodes, previousRefs: lastSelection, newRefs: refs
-        )
-        if let target {
-            // Only a repeating key is a burst to wait out; a discrete press opens now.
-            if isAutorepeatingSelection {
-                scheduleOpen(target, after: NSEvent.keyRepeatInterval)
-            } else {
-                pendingOpenWork?.cancel()
-                pendingOpenWork = nil
-                open(target, activateGridFocus: false)
-            }
-        } else if let redisNode = singleSelectedRedisNode(in: nodes) {
-            openRedis(redisNode)
+        lastSelection = Set(DatabaseTreeSelection.openableRefs(of: nodes))
+        cancelPendingOpen()
+        publishSelection()
+        guard clickAction.opensTable,
+              let target = DatabaseTreeSelection.clickTarget(selectedNodes: nodes, previousRefs: previousRefs)
+        else { return }
+        // Only a repeating key is a burst to wait out; a discrete press opens now.
+        if isAutorepeatingSelection {
+            scheduleOpen(target, after: NSEvent.keyRepeatInterval)
         } else {
-            publishSelection()
+            open(target)
+            if case .redis = target { lastRedisClick = (nodes[0].id, NSApp.currentEvent?.timestamp ?? 0) }
         }
-        lastSelection = refs
     }
 
-    private func singleSelectedRedisNode(in nodes: [DatabaseTreeNode]) -> RedisKeyNode? {
-        guard nodes.count == 1, case .redisNode(let redisNode) = nodes[0].kind else { return nil }
-        return redisNode
+    private var clickAction: TableClickAction {
+        AppSettingsManager.shared.tabs.tableClickAction
+    }
+
+    private func cancelPendingOpen() {
+        pendingOpenWork?.cancel()
+        pendingOpenWork = nil
     }
 
     private var isAutorepeatingSelection: Bool {
@@ -947,10 +1046,13 @@ extension DatabaseTreeOutlineCoordinator: NSOutlineViewDelegate {
     }
 
     // A held arrow key is one gesture: each repeat cancels the pending open, so only the row it stops on opens.
-    private func scheduleOpen(_ ref: DatabaseTreeTableRef, after delay: TimeInterval) {
-        pendingOpenWork?.cancel()
+    private func scheduleOpen(_ target: DatabaseTreeClickTarget, after delay: TimeInterval) {
+        let shownRedisDatabase = mainCoordinator?.shownRedisDatabaseIndex
         let work = DispatchWorkItem { [weak self] in
-            self?.open(ref, activateGridFocus: false)
+            guard let self else { return }
+            // A key belongs to the database its tree listed, and the tree can move on while this waits.
+            if case .redis = target, mainCoordinator?.shownRedisDatabaseIndex != shownRedisDatabase { return }
+            open(target)
         }
         pendingOpenWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)

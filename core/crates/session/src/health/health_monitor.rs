@@ -11,7 +11,7 @@ use super::{
     FailureCause, HealthPolicy, LinkGeneration, MonitorAction, MonitorMailbox, MonitorSignal, PendingSignals,
     ProbeOutcome, ReachabilityTarget, ReconnectPlan, ReconnectResult, ReviewedHostKey, SessionHealth,
 };
-use crate::connect::{ConnectError, PendingSession};
+use crate::connect::{ConnectError, ConnectRequest, PendingSession};
 use crate::link::{ConnectionLease, ConnectionLink};
 use crate::operation::{DeadlinePolicy, OperationKind};
 use crate::runtime::{Tasks, catch_panic};
@@ -34,6 +34,33 @@ pub(crate) struct MonitorContext {
     pub last_rejection: Arc<Mutex<Option<Arc<ConnectError>>>>,
     /// A host key the user reviewed and trusted for their next retry.
     pub trusted_host_key: Arc<Mutex<Option<ReviewedHostKey>>>,
+    // The request of the last connection that succeeded, for the session's client.
+    pub latest_request: Arc<Mutex<LatestRequest>>,
+}
+
+// A reconnect replaces the request; the count tells a client's refresh that it started from one replaced since.
+pub(crate) struct LatestRequest {
+    request: ConnectRequest,
+    replaced: u64,
+}
+
+impl LatestRequest {
+    pub(crate) fn new(request: ConnectRequest) -> Self {
+        Self { request, replaced: 0 }
+    }
+
+    pub(crate) fn replace(&mut self, request: ConnectRequest) {
+        self.request = request;
+        self.replaced = self.replaced.wrapping_add(1);
+    }
+
+    pub(crate) fn request(&self) -> &ConnectRequest {
+        &self.request
+    }
+
+    pub(crate) fn replaced(&self) -> u64 {
+        self.replaced
+    }
 }
 
 enum Wakeup {
@@ -48,6 +75,9 @@ enum Wakeup {
 /// is the runtime's own.
 pub(crate) async fn run_monitor(ctx: MonitorContext) {
     let mut policy = HealthPolicy::new(ctx.link.generation(), Instant::now());
+    if ctx.plan.request.target.suspends_when_idle() {
+        policy = policy.without_idle_probes();
+    }
     // A lost connection stays lost, so its watch is dropped once it has
     // fired; otherwise a failed reconnect would wake on it forever.
     let mut reported_loss: Option<LinkGeneration> = None;
@@ -225,6 +255,8 @@ async fn reconnect(ctx: &MonitorContext, user_asked: bool) -> Option<ReconnectRe
     }
     let parts = pending.into_parts();
     let reachability = ReachabilityTarget::for_established(&parts.request, &parts.established);
+    // Before the new generation goes out, so whoever it wakes reads the request it was made with.
+    lock(&ctx.latest_request).replace(parts.request.for_reconnect());
     let (generation, retired) = ctx.link.replace(parts.established);
     if let Some(retired) = retired {
         let close_timeout = ctx.close_timeout;
@@ -343,7 +375,16 @@ mod tests {
     }
 
     fn start_with(script: ConnectionScript, connector: FakeConnector, prompter: Option<Arc<FakePrompter>>) -> Started {
-        let (pending, connection) = FakeConnector::pending_session(FakeConnector::request().unwrap(), script);
+        start_request(FakeConnector::request().unwrap(), script, connector, prompter)
+    }
+
+    fn start_request(
+        request: ConnectRequest,
+        script: ConnectionScript,
+        connector: FakeConnector,
+        prompter: Option<Arc<FakePrompter>>,
+    ) -> Started {
+        let (pending, connection) = FakeConnector::pending_session(request, script);
         let connector = Arc::new(connector);
         let credentials = Arc::new(FakeCredentialSource::new());
         let session = Session::start(
@@ -693,6 +734,37 @@ mod tests {
             started.connector.calls().is_empty(),
             "a busy server was treated as lost"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_session_is_probed_unless_its_server_suspends() {
+        for (host, probed) in [
+            ("db.example.com", true),
+            ("ep-cool-darkness-123456.us-east-2.aws.neon.tech", false),
+        ] {
+            let request = FakeConnector::network_request(host, 5432).unwrap();
+            let started = start_request(request, healthy(), FakeConnector::new([]), None);
+
+            tokio::time::sleep(HealthPolicy::PROBE_INTERVAL * 20).await;
+
+            let probes = CallCounters::get(&started.connection.counters().probe);
+            assert_eq!(probes > 0, probed, "{host} was probed {probes} times");
+            assert!(started.connector.calls().is_empty(), "{host}");
+            assert_eq!(*started.session.health().borrow(), SessionHealth::Online, "{host}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_suspends_is_dialled_again_once_its_loss_is_reported() {
+        let request = FakeConnector::network_request("ep-cool.us-east-2.aws.neon.tech", 5432).unwrap();
+        let connector = FakeConnector::new([FakeEstablish::Connect(healthy())]);
+        let started = start_request(request, healthy(), connector, None);
+
+        started.session.signal(lost());
+        settle().await;
+
+        assert_eq!(started.connector.calls().len(), 1);
+        assert_eq!(*started.session.health().borrow(), SessionHealth::Online);
     }
 
     #[tokio::test(start_paused = true)]

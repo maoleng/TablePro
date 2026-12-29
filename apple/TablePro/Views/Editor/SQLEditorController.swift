@@ -21,7 +21,7 @@ struct SQLEditorInput {
     // Called once the editor latched a focus claim, so the owner clears its one-shot intent.
     var onFocusClaimed: (() -> Void)?
     var restoredCursorRange: NSRange?
-    var pendingStatementJump: StatementAnchor?
+    var pendingStatementJump: StatementJump?
     var onStatementJumpHandled: (() -> Void)?
     var restoredFoldRanges: [Range<Int>]?
     var onFoldRangesChanged: (([Range<Int>]) -> Void)?
@@ -33,6 +33,10 @@ struct SQLEditorInput {
     var onRunStatement: ((String, Int) -> Bool)?
     // A tab runs one thing at a time, so the gutter's run controls go dim for the length of a query.
     var isExecuting = false
+    // The context menu's Run and Explain, aimed at the click; nil Explain hides it on an engine with no plan.
+    var canRunQuery: (() -> Bool)?
+    var onRunTarget: ((AIQueryTarget) -> Void)?
+    var onExplainTarget: ((AIQueryTarget) -> Void)?
     var currentAIAvailability: (() -> AIQueryActionAvailability)?
     var onAIAction: ((AIQueryAction, AIQueryTarget) -> Void)?
     var onSaveAsFavorite: ((String) -> Void)?
@@ -74,6 +78,7 @@ final class SQLEditorController {
         applyInput(input)
         let host = SourceEditorHost { state in self.makeEditor(state: state) }
         host.onStateChange = { [weak self] old, new in self?.editorStateDidChange(from: old, to: new) }
+        host.controller.documentCache = input.undoHistories?.documents
         self.host = host
 
         let view = host.controller.view
@@ -105,13 +110,18 @@ final class SQLEditorController {
         }
         input = newInput
         applyInput(newInput)
+        textViewController.documentCache = newInput.undoHistories?.documents
         pushEditor()
         if switchesTab {
             restoreSelection(from: restoreTabHistory(of: newInput), orRestoredRange: newInput.restoredCursorRange)
         }
 
         if newInput.pendingStatementJump != old.pendingStatementJump, let jump = newInput.pendingStatementJump {
-            coordinator.jumpToStatement(jump)
+            if jump.selectsStatement {
+                coordinator.selectStatement(jump.anchor)
+            } else {
+                coordinator.jumpToStatement(jump.anchor)
+            }
             newInput.onStatementJumpHandled?()
         }
         if newInput.tabID != old.tabID {
@@ -202,6 +212,9 @@ final class SQLEditorController {
         coordinator.onSelectAdjacentTab = input.onSelectAdjacentTab
         coordinator.tabCount = input.tabCount
         coordinator.onRunStatement = input.onRunStatement
+        coordinator.canRunQuery = input.canRunQuery
+        coordinator.onRunTarget = input.onRunTarget
+        coordinator.onExplainTarget = input.onExplainTarget
         coordinator.setStatementRunControlsEnabled(!input.isExecuting)
         coordinator.setStatementHighlightEnabled(AppSettingsManager.shared.editor.highlightCurrentStatement)
         coordinator.currentAIAvailability = input.currentAIAvailability
@@ -293,7 +306,7 @@ final class SQLEditorController {
     // The caret arrives before its text, so it waits; one from a document the binding does not hold is dropped.
     private func passPendingCaretOn() {
         guard let positions = pendingCaret else { return }
-        let editorLength = (textViewController.textView.string as NSString).length
+        let editorLength = textViewController.textView.textStorage.length
         guard editorLength == (input.text.wrappedValue as NSString).length else { return }
         pendingCaret = nil
         input.cursorPositions.wrappedValue = positions

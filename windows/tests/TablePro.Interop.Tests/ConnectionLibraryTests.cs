@@ -33,6 +33,8 @@ public sealed class ConnectionLibraryTests : IDisposable
         Assert.Contains(TlsMode.Prefer, postgres.SupportedTlsModes);
         var clickHouse = Assert.Single(_core.Engines, engine => engine.Id == "clickhouse");
         Assert.Equal(TlsMode.VerifyFull, clickHouse.NewConnectionTls(8443));
+        Assert.Equal(["mysql", "oracle"], _core.Engines.Where(engine => engine.DatabaseRequired).Select(engine => engine.Id));
+        Assert.Equal(["oracle"], _core.Engines.Where(engine => engine.OffersOracleLogin).Select(engine => engine.Id));
         if (OperatingSystem.IsWindows())
         {
             Assert.True(sqlServer.SupportsIntegratedAuth);
@@ -76,6 +78,42 @@ public sealed class ConnectionLibraryTests : IDisposable
         Assert.Equal("hunter2", stored);
         Assert.Null(_secrets.Load(id, SecretKind.DatabasePassword));
         Assert.Empty((await library.GetSnapshotAsync()).Connections);
+    }
+
+    [Fact]
+    public async Task AnOracleLoginComesBackAndASaveWithoutOneKeepsIt()
+    {
+        var sid = new OracleLogin(NamesSid: true, OracleRole.SysDba, OracleEncryption.Required);
+        var network = Network("orders") with { EngineId = "oracle", Port = 1521, Database = "ORCL", Oracle = sid };
+
+        var saved = await _core.Library.SaveAsync(network, ConnectionSecrets.None);
+        var kept = await _core.Library.SaveAsync(saved with { Oracle = null }, ConnectionSecrets.None);
+        var other = await _core.Library.SaveAsync(Network("shop"), ConnectionSecrets.None);
+
+        Assert.Equal(sid, saved.Oracle);
+        Assert.Equal("ORCL", saved.Database);
+        Assert.Equal(sid, kept.Oracle);
+        Assert.Null(other.Oracle);
+    }
+
+    [Fact]
+    public async Task LocalOnlyIsKeptByASaveThatLeavesItAndChangedFromTheList()
+    {
+        var library = _core.Library;
+
+        var added = await library.SaveAsync(Network("shop") with { LocalOnly = true }, ConnectionSecrets.None);
+        var id = added.Id!.Value;
+        await library.SaveAsync(added with { Name = "shop (prod)" }, ConnectionSecrets.None);
+        var plain = await library.SaveAsync(Network("crm"), ConnectionSecrets.None);
+        var kept = await library.GetSnapshotAsync();
+        await library.SetLocalOnlyAsync([id, plain.Id!.Value], false);
+        var snapshot = await library.GetSnapshotAsync();
+
+        Assert.Null(added.LocalOnly);
+        Assert.True(kept.Connections.Single(connection => connection.Id == id).LocalOnly);
+        Assert.False(kept.Connections.Single(connection => connection.Id == plain.Id).LocalOnly);
+        Assert.All(snapshot.Connections, connection => Assert.False(connection.LocalOnly));
+        await Assert.ThrowsAsync<TableProException>(() => library.SetLocalOnlyAsync([Guid.NewGuid()], true));
     }
 
     [Fact]

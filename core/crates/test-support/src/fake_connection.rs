@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -5,12 +6,15 @@ use async_trait::async_trait;
 use tablepro_core::ddl::{CharacterSet, DatabaseChoices, InboundForeignKey, OutboundForeignKey, TableDefinition};
 use tablepro_core::dialect::SqlDialect;
 use tablepro_core::keyspace::{KeyListing, KeyPage, KeyScan, KeyWindow};
-use tablepro_core::meta::{ObjectDefinition, ObjectInfo, ObjectScope, RowIdentity, SchemaInfo, TableEstimate};
+use tablepro_core::meta::{
+    ObjectDefinition, ObjectInfo, ObjectScope, RowIdentity, SchemaInfo, TableEstimate, TableStorage,
+};
 use tablepro_core::statement::Statement;
 use tablepro_core::{
-    CallOptions, ColumnInfo, CommitResolution, CommitToken, Connection, DriverError, EditorSession,
+    CallOptions, ColumnInfo, CommitResolution, CommitToken, Connection, ConnectionWarning, DriverError, EditorSession,
     EditorSessionOptions, ErrorCategory, ForeignKeyInfo, IndexInfo, LinkState, LinkWatch, QueryResult, ReadStatement,
     ResultSink, RowLimit, ServerInfo, SinkFlow, StreamSummary, TableRef, TimeoutPhase, WriteBatch, WriteReport,
+    send_query_result,
 };
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -29,6 +33,8 @@ pub struct FakeConnection {
     server_info: ServerInfo,
     dialect: Arc<dyn SqlDialect>,
     read_only: bool,
+    default_database: Option<String>,
+    warnings: Vec<ConnectionWarning>,
     close_behaviour: CloseBehaviour,
     close_started: AtomicBool,
     close_finished: AtomicBool,
@@ -54,6 +60,8 @@ impl FakeConnection {
             server_info: script.server_info.clone(),
             dialect: script.dialect.clone(),
             read_only: script.read_only,
+            default_database: script.default_database.clone(),
+            warnings: script.warnings.clone(),
             close_behaviour: script.close,
             close_started: AtomicBool::new(false),
             close_finished: AtomicBool::new(false),
@@ -121,13 +129,17 @@ impl FakeConnection {
     where
         T: Clone,
     {
-        CallCounters::record(counter);
-        lock(&self.calls).push(ObservedCall {
-            method,
-            cancel: options.cancel().clone(),
-            deadline: options.deadline(),
-            sql: sql.map(str::to_owned),
-        });
+        {
+            let mut calls = lock(&self.calls);
+            calls.push(ObservedCall {
+                method,
+                cancel: options.cancel().clone(),
+                deadline: options.deadline(),
+                sql: sql.map(str::to_owned),
+            });
+            // Counted under the lock, so a test on another thread that sees the count also sees the call.
+            CallCounters::record(counter);
+        }
         if self.closed.is_cancelled() {
             CallCounters::record(&self.counters.stopped);
             return Err(DriverError::Cancelled);
@@ -173,6 +185,14 @@ impl Connection for FakeConnection {
 
     fn read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn default_database(&self) -> Option<&str> {
+        self.default_database.as_deref()
+    }
+
+    fn warnings(&self) -> Vec<ConnectionWarning> {
+        self.warnings.clone()
     }
 
     fn link_state(&self) -> LinkState {
@@ -399,12 +419,28 @@ impl Connection for FakeConnection {
         .await
     }
 
-    async fn query_bound(
+    async fn table_storage(&self, table: &TableRef, options: CallOptions) -> Result<TableStorage, DriverError> {
+        let counter = &self.counters.table_storage;
+        let name = Some(table.name.as_str());
+        self.answer(
+            "table_storage",
+            counter,
+            |s| &mut s.table_storage,
+            name,
+            &options,
+            TimeoutPhase::Statement,
+        )
+        .await
+    }
+
+    // Answers from the `query_bound` script and counts as it: the provided `query_bound` reads through here.
+    async fn stream_bound(
         &self,
         statement: &Statement,
         limit: RowLimit,
+        sink: &mut dyn ResultSink,
         options: CallOptions,
-    ) -> Result<QueryResult, DriverError> {
+    ) -> Result<(), DriverError> {
         let counter = &self.counters.query_bound;
         let result = self
             .answer(
@@ -416,7 +452,20 @@ impl Connection for FakeConnection {
                 TimeoutPhase::Statement,
             )
             .await?;
-        Ok(apply_limit(result, limit))
+        send_query_result(apply_limit(result, limit), sink).await
+    }
+
+    async fn backup_to_file(&self, _destination: &Path, options: CallOptions) -> Result<(), DriverError> {
+        let counter = &self.counters.backup_to_file;
+        self.answer(
+            "backup_to_file",
+            counter,
+            |s| &mut s.backup_to_file,
+            None,
+            &options,
+            TimeoutPhase::Statement,
+        )
+        .await
     }
 
     async fn count_rows(&self, statement: &Statement, options: CallOptions) -> Result<u64, DriverError> {

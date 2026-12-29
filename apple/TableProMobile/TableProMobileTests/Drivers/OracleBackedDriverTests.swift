@@ -1,9 +1,8 @@
 import Foundation
-import os
 import TableProDatabase
+import TableProFFI
 @testable import TableProMobile
 import TableProModels
-import TableProOracleCore
 import TableProPluginKit
 import Testing
 
@@ -80,7 +79,7 @@ struct OracleBackedDriverTests {
         )
 
         let driver = try Self.makeDriver(connection, password: "secret")
-        let config = try #require(driver.plugin as? OraclePluginDriver).config
+        let config = try #require(driver.plugin as? OracleEngineDriver).config
 
         #expect(config.host == "db.example.com")
         #expect(config.port == 1_522)
@@ -97,55 +96,35 @@ struct OracleBackedDriverTests {
     @Test("A connection with no fields signs in by service name with a normal role")
     func defaultsToServiceName() throws {
         let driver = try Self.makeDriver(DatabaseConnection(type: .oracle, host: "db.example.com", port: 1_521))
-        let config = try #require(driver.plugin as? OraclePluginDriver).config
+        let config = try #require(driver.plugin as? OracleEngineDriver).config
 
         #expect(OracleConnectionOptions.identifierMode(from: config.additionalFields) == .service)
         #expect(OracleConnectionOptions.role(from: config.additionalFields) == .normal)
     }
 
-    // The driver lists columns through the plugin's catalog and `ColumnInfo(from:)`.
-    @Test("Identity and virtual columns read as auto-increment and generated, which the new row form leaves to the server")
-    func identityAndVirtualColumnsAreFlagged() async throws {
-        let release = OracleServerRelease(major: 23)
-        let reads = RecordedCatalogReads([
-            OracleSchemaQueries.columns(schema: "APP", table: "ORDERS", release: release): [
-                ["ID", "NUMBER", "22", "10", "0", "N", "Y", nil, "NO", "YES", "NO", "NO", "ALWAYS"],
-                ["TOTAL", "NUMBER", "22", nil, nil, "Y", "N", "\"PRICE\"*2", "YES", "NO", "NO", "NO", nil],
-                ["NOTE", "VARCHAR2", "40", nil, nil, "Y", "N", nil, "NO", "NO", "NO", "NO", nil, "40", "B"],
-            ],
-        ])
-        let catalog = OracleExportCatalog(
-            run: { statement in
-                OracleRawResult(
-                    columns: [],
-                    rows: try reads.rows(statement).map { row in
-                        row.map { cell -> OracleRawCell in
-                            switch cell {
-                            case .null: .null
-                            case .text(let text): .string(text)
-                            case .bytes(let data): .bytes(data)
-                            }
-                        }
-                    },
-                    affectedRows: 0,
-                    isTruncated: false
-                )
-            },
-            currentSchema: "APP",
-            fallbackSchema: "APP",
-            release: release,
-            principalState: OSAllocatedUnfairLock(initialState: OraclePrincipalState()),
-            coreError: { $0 as? OracleCoreError }
-        )
-
-        let columns = try await catalog.fetchColumns(table: "ORDERS", schema: "APP").enumerated().map { index, column in
-            ColumnInfo(from: column, ordinalPosition: index)
+    // The core tells an identity from no identity, not whether the server always assigns it.
+    @Test("Identity and virtual columns read as auto-increment and generated, and only the virtual one takes no value")
+    func identityAndVirtualColumnsAreFlagged() {
+        let columns = [
+            StructureColumn(
+                name: "ID", typeName: "NUMBER(10)", nullable: false, defaultValue: nil,
+                primaryKey: true, autoIncrement: true, generated: false, comment: nil
+            ),
+            StructureColumn(
+                name: "TOTAL", typeName: "NUMBER", nullable: true, defaultValue: "\"PRICE\"*2",
+                primaryKey: false, autoIncrement: false, generated: true, comment: nil
+            ),
+            StructureColumn(
+                name: "NOTE", typeName: "VARCHAR2(40)", nullable: true, defaultValue: nil,
+                primaryKey: false, autoIncrement: false, generated: false, comment: nil
+            ),
+        ].enumerated().map { index, column in
+            ColumnInfo(from: OracleEngineDriver.columnInfo(column), ordinalPosition: index)
         }
 
-        let autoIncrementing = columns.map { $0.isAutoIncrement }
-        let generated = columns.map { $0.isGenerated }
-        #expect(autoIncrementing == [true, false, false])
-        #expect(generated == [false, true, false])
+        #expect(columns.map { $0.isAutoIncrement } == [true, false, false])
+        #expect(columns.map { $0.isGenerated } == [false, true, false])
+        #expect(columns.map { $0.isServerOwned } == [false, true, false])
     }
 
     @Test("Rows are edited through SQLBuilder, never the plugin's own writer")
@@ -159,6 +138,14 @@ struct OracleBackedDriverTests {
     @Test("Stop on a session that never connected does nothing")
     func stopBeforeConnecting() async throws {
         try await Self.makeDriver(DatabaseConnection(type: .oracle, host: "db.example.com")).cancelCurrentQuery()
+    }
+
+    @Test("A session that never connected reports no release to SQLBuilder")
+    func neverConnectedReportsNoRelease() throws {
+        let driver = try Self.makeDriver(DatabaseConnection(type: .oracle, host: "db.example.com"))
+
+        #expect(driver.oracleServerRelease == nil)
+        #expect(SQLBuilder.oracleRelease(of: driver) == nil)
     }
 
     @Test("A long value is cut for display with a reference built from the key, and bytes stay a binary cell")
@@ -235,9 +222,9 @@ struct OracleBackedDriverTests {
     func gridPassesTheErrorOn() async throws {
         let read = PluginRead()
         read.feed.yield(Self.header)
-        read.feed.finish(throwing: OraclePluginError(core: .queryFailed("ORA-00942: table or view does not exist")))
+        read.feed.finish(throwing: OracleEngineError(.queryFailed("ORA-00942: table or view does not exist")))
 
-        let error = await #expect(throws: OraclePluginError.self) {
+        let error = await #expect(throws: OracleEngineError.self) {
             _ = try await Self.drain(OracleBackedDriver.gridRows(options: StreamOptions(maxRows: 10)) { read.open() })
         }
 

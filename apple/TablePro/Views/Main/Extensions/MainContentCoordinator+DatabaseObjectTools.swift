@@ -36,18 +36,22 @@ extension MainContentCoordinator {
         guard let target = objectTarget(for: ref) else { return }
         let name = target.name
         let schema = target.schema
+        let includesAccess = TableDDLAccessPreference.isIncluded
         Task {
             do {
                 let ddl = try await services.databaseManager.withMetadataDriver(scope: target.scope) { driver in
-                    try await TableDDLComposer.fetchDDL(for: name, using: driver, includesDependencies: true, schema: schema)
+                    try await TableDDLComposer.fetchDDL(
+                        for: name, using: driver, includesDependencies: true, includesAccess: includesAccess, schema: schema
+                    )
                 }
                 ClipboardService.shared.writeText(ddl)
             } catch {
                 Self.objectToolsLogger.error("Copy DDL failed: \(error.publicLogShape, privacy: .public)")
-                AlertHelper.showErrorSheet(
+                AlertHelper.showError(
+                    error,
                     title: String(localized: "Couldn't Copy DDL"),
-                    message: error.localizedDescription,
-                    window: contentWindow
+                    window: contentWindow,
+                    connection: connection
                 )
             }
         }
@@ -93,20 +97,14 @@ extension MainContentCoordinator {
             } catch ExecutionGateError.cancelledByUser {
             } catch {
                 Self.objectToolsLogger.error("Materialized view refresh failed: \(error.publicLogShape, privacy: .public)")
-                AlertHelper.showErrorSheet(
+                AlertHelper.showError(
+                    error,
                     title: String(localized: "Couldn't Refresh Materialized View"),
-                    message: error.localizedDescription,
-                    window: contentWindow
+                    window: contentWindow,
+                    connection: connection
                 )
             }
         }
-    }
-
-    // MARK: - Edit Comment
-
-    func editComment(of ref: DatabaseTreeTableRef) {
-        guard !safeModeLevel.blocksAllWrites, let target = objectTarget(for: ref) else { return }
-        activeSheet = .editObjectComment(target)
     }
 
     // MARK: - Sequences

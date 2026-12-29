@@ -30,6 +30,8 @@ extension MainContentCoordinator {
         guard change.connectionId == connectionId else { return }
         schemaColumns.removeAll()
         pruneStaleSidebarState()
+        // The catalog's own reload landed while the change was still applying, when no tab took a kind from it.
+        adoptCatalogKinds()
     }
 
     func applyContainerChange(_ change: DatabaseContainerChange) {
@@ -63,7 +65,7 @@ extension MainContentCoordinator {
         let selected = windowSidebarState.selectedTables
         let stale = catalog.staleRefs(in: selected)
         guard !stale.isEmpty else { return }
-        windowSidebarState.selectTables(selected.subtracting(stale))
+        windowSidebarState.deselect(Set(stale))
     }
 
     private func tableTabIds(inDatabase database: String, schema: String?) -> [UUID] {

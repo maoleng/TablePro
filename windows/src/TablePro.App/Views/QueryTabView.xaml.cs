@@ -12,6 +12,7 @@ using TablePro.DataGrid;
 using TablePro.DataGrid.Model;
 using TablePro.Editor;
 using TablePro.Editor.Model.Vim;
+using TablePro.Graphics;
 using TablePro.Interop;
 
 namespace TablePro.App.Views;
@@ -21,12 +22,18 @@ internal sealed record AssistantRequest(AiAction Action, string Statement, strin
 
 // The editor over the run's results; the run, the close, the transaction and the result's edits are QueryTab's.
 public sealed partial class QueryTabView
-    : UserControl, ITabContent, IQueryTabView, IQueryFileView, IResultEditView, IShareSource, IExportSource
+    : UserControl, IPaneContent, IQueryTabView, IQueryFileView, IResultEditView, IShareSource, IExportSource,
+        IFileAccessSource
 {
     // In the order macOS lists them, after the editor's own commands.
     private static readonly AiAction[] EditorActions = [AiAction.Review, AiAction.Explain, AiAction.Optimize];
 
     private readonly QueryTab _model;
+    private readonly GridRowsClipboard _rows;
+    private readonly SessionShare<DatabaseSession> _share;
+    private readonly ConnectionContext _connectionContext;
+    private readonly IReadOnlyList<ExplainVariant> _explainVariants;
+    private CancellationTokenSource? _explainCancel;
     private EditTarget _target;
 
     // What the results pane last said, which the status shows again once a save of the rows ends.
@@ -41,6 +48,7 @@ public sealed partial class QueryTabView
     internal QueryTabView(
         Workbench workbench,
         SessionShare<DatabaseSession> share,
+        ConnectionContext connectionContext,
         string title,
         string? sql,
         string? database = null,
@@ -53,10 +61,15 @@ public sealed partial class QueryTabView
         string? customTitle = null,
         bool? wrapText = null)
     {
+        _share = share;
+        _connectionContext = connectionContext;
         var engineId = share.Session.EngineId;
+        _explainVariants = share.Session.ExplainVariants();
         var restoring = filePath is not null && onDisk is null;
         InitializeComponent();
+        DisplaySettings.FollowKeys(this, ShowKeys);
         Results.ShowsEdits = true;
+        Results.FileAccessRequested += (_, _) => FileAccessRequested?.Invoke(this, EventArgs.Empty);
         var grid = Results.GridView;
         SqlText.Text = onDisk?.Text ?? sql ?? string.Empty;
         SqlText.Lexer = new CoreSqlLexer(Grammars.For(engineId));
@@ -82,7 +95,7 @@ public sealed partial class QueryTabView
             customTitle: customTitle,
             wrapText: wrapText);
         Results.WrapsText = _model.WrapsText;
-        SqlText.CompletionSource = new SessionCompletion(share.Session, () => _model.Database);
+        SqlText.CompletionSource = new SessionCompletion(share.Session, () => _model.Database, workbench.GetSavedQueriesAsync);
         AutomationProperties.SetName(SqlText, Strings.Format("EditorName", _model.Title));
         ShowDatabase();
         _model.StateChanged += (_, _) => OnModelStateChanged();
@@ -109,6 +122,9 @@ public sealed partial class QueryTabView
         grid.CellEditStarting += OnCellEditStarting;
         grid.CellEditCommitting += OnCellEditCommitting;
         grid.DeleteRequested += (_, _) => DeleteRows();
+        grid.UndoRequested += (_, _) => _model.UndoRows();
+        grid.RedoRequested += (_, _) => _model.RedoRows();
+        _rows = new GridRowsClipboard(Results, _model, text => StatusText.Text = text, grid.CommitEdit, RefusalText);
         SqlText.ContextMenuOpening += OnEditorMenuOpening;
         SqlText.TextChanged += OnTextChanged;
         SqlText.FilesDropped += (_, paths) => OpenFilesRequested?.Invoke(this, paths);
@@ -136,6 +152,16 @@ public sealed partial class QueryTabView
 
     public event EventHandler? StateChanged;
 
+    public SessionShare<DatabaseSession>? Share => _share;
+
+    public string ConnectionName => _connectionContext.Name;
+
+    public string EngineId => _connectionContext.EngineId;
+
+    public string? ConnectionColor => _connectionContext.Color;
+
+    public string? ConnectionDatabase => _connectionContext.Database;
+
     // A run the user started ended; the workspace holding the tab decides whether it notifies.
     internal event EventHandler<RunEnd>? RunEnded;
 
@@ -154,6 +180,8 @@ public sealed partial class QueryTabView
     public event EventHandler<ShareKind>? ShareRequested;
 
     public event EventHandler? ExportRequested;
+
+    public event EventHandler? FileAccessRequested;
 
     // The history kept a run of this tab, so a history pane reads it again.
     public event EventHandler? HistoryRecorded;
@@ -216,6 +244,19 @@ public sealed partial class QueryTabView
 
     public bool GridIsTarget => _target == EditTarget.Grid && Results.ShowsGrid;
 
+    // The rows Find and the highlight rules reach; a query tab's rules last as long as the tab.
+    internal ResultsPane FindableResults => Results;
+
+    GridRowsClipboard? ITabContent.GridRows => Results.ShowsGrid ? _rows : null;
+
+    public bool CanUndoEdit => _model.CanUndoRows;
+
+    public bool CanRedoEdit => _model.CanRedoRows;
+
+    public void UndoEdit() => _model.UndoRows();
+
+    public void RedoEdit() => _model.RedoRows();
+
     public TextBox? MessagesTarget => _target == EditTarget.Messages ? Results.ShownText : null;
 
     internal ResultsPane ResultsView => Results;
@@ -255,6 +296,8 @@ public sealed partial class QueryTabView
 
     public void FocusContent() => SqlText.Focus(FocusState.Programmatic);
 
+    IReadOnlyList<WindowPane> ITabContent.MorePanes => [new WindowPane(ResultsPart, Results.FocusContent)];
+
     public void Rename(string name) => _model.Rename(name);
 
     // Null with no statement at the caret, which the status line then says.
@@ -274,6 +317,75 @@ public sealed partial class QueryTabView
         if (AssistantReady() && AssistantStatement() is { } statement)
         {
             AssistantRequested?.Invoke(this, new AssistantRequest(action, statement));
+        }
+    }
+
+    // The engine's EXPLAIN options, empty where it has none. Explain plan needs only these and a statement, not the
+    // AI gate.
+    internal IReadOnlyList<ExplainVariant> ExplainVariants() => _explainVariants;
+
+    // Run the variant on the statement at the caret, on a connection of its own, and show the plan in the results.
+    internal async void ExplainPlan(ExplainVariant variant)
+    {
+        ArgumentNullException.ThrowIfNull(variant);
+        if (_closed || AssistantStatement() is not { } statement)
+        {
+            return;
+        }
+
+        // A plan that runs the statement, such as EXPLAIN ANALYZE or SQL Server's actual plan, writes what it writes.
+        if (!await _model.MayExplainAsync(_share.Session.GateExplain(statement, variant)).ConfigureAwait(true) || _closed)
+        {
+            return;
+        }
+
+        _explainCancel?.Cancel();
+        _explainCancel?.Dispose();
+        var cancel = new CancellationTokenSource();
+        _explainCancel = cancel;
+        try
+        {
+            StatusText.Text = Strings.Get("StatusExplaining");
+            await using var editor = await _share.Session.OpenEditorAsync(_model.Database, cancel.Token)
+                .ConfigureAwait(true);
+            var outcome = await QueryPlans.ExplainAsync(editor, variant, statement, cancellationToken: cancel.Token)
+                .ConfigureAwait(true);
+            if (cancel.IsCancellationRequested || _closed)
+            {
+                return;
+            }
+
+            switch (outcome)
+            {
+                case ExplainOutcome.Parsed parsed:
+                    Results.ShowPlan(parsed.Plan, parsed.Plan.RawText);
+                    break;
+                case ExplainOutcome.RawText raw:
+                    Results.ShowPlan(null, raw.Text);
+                    break;
+                case ExplainOutcome.Failed failed:
+                    Results.ShowError(failed.Error);
+                    break;
+                case ExplainOutcome.TimedOut:
+                    Results.ShowError(Strings.Get("StatusTimedOut"));
+                    break;
+                default:
+                    break;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+            // The tab closed while the plan ran, so its session is gone.
+        }
+        catch (TableProException exception)
+        {
+            if (!_closed)
+            {
+                Results.ShowError(exception.Error);
+            }
         }
     }
 
@@ -319,7 +431,13 @@ public sealed partial class QueryTabView
 
     void IQueryTabView.ShowRefused() => Results.ShowError(Strings.Get("Error_driver_read_only"));
 
-    void IQueryTabView.ShowTransactionLost() => Results.ShowError(Strings.Get("TransactionLost"));
+    void IQueryTabView.ShowSessionLost(SessionLoss loss) => Results.ShowError(SessionLossText.Stopped(loss));
+
+    void IQueryTabView.ShowSessionLeft(string database, IReadOnlyList<SessionStateKind> kinds) =>
+        Results.ShowError(SessionLossText.Left(database, kinds));
+
+    void IQueryTabView.ShowRunLost(CoreError failure, SessionLoss loss) =>
+        Results.ShowError(SessionLossText.After(failure, loss));
 
     void IQueryTabView.ShowSortedHeld(long rows) => StatusText.Text = Strings.Format("StatusSortedHeld", rows);
 
@@ -396,6 +514,9 @@ public sealed partial class QueryTabView
     void IQueryTabView.CloseEditor()
     {
         _closed = true;
+        _explainCancel?.Cancel();
+        _explainCancel?.Dispose();
+        _explainCancel = null;
         SqlText.Dispose();
     }
 
@@ -476,32 +597,37 @@ public sealed partial class QueryTabView
         }
     }
 
-    Task IQueryFileView.ShowSaveFailedAsync(string path, Exception failure) => ShowFileFailedAsync(
-        Strings.Format("FileSaveFailedTitle", Path.GetFileName(path)),
-        failure is SqlFileEncodingException encoding
-            ? Strings.Format("FileEncodingFailedMessage", encoding.Character, EncodingName(encoding.FileEncoding))
-            : failure.Message);
+    Task IQueryFileView.ShowSaveFailedAsync(string path, Exception failure) => FileDialogs.ShowSaveFailedAsync(
+        Owner,
+        path,
+        failure switch
+        {
+            SqlFileEncodingException encoding =>
+                Strings.Format("FileEncodingFailedMessage", encoding.Character, EncodingName(encoding.FileEncoding)),
+            SqlFileChangedException => Strings.Get("FileChangedWhileSavingMessage"),
+            _ => failure.Message,
+        });
 
     Task IQueryFileView.ShowReloadFailedAsync(string path, Exception failure) =>
-        ShowFileFailedAsync(Strings.Format("FileReloadFailedTitle", Path.GetFileName(path)), failure.Message);
+        FileDialogs.ShowReloadFailedAsync(Owner, path, failure.Message);
 
-    bool IResultEditView.HasOpenEdit => Results.GridView.IsEditing;
+    bool IRowEditView.HasOpenEdit => Results.GridView.IsEditing;
 
-    void IResultEditView.ShowEdits() => UpdateEditing();
+    void IRowEditView.ShowEdits() => UpdateEditing();
 
-    void IResultEditView.ShowSaving(bool saving)
+    void IRowEditView.ShowSaving(bool saving)
     {
         RunButton.IsEnabled = !saving && !_model.IsRunning;
         StatusText.Text = saving ? Strings.Get("StatusSaving") : _resultsStatus;
     }
 
-    void IResultEditView.ShowEditRefusal(EditRefusal refusal) => ShowRefusal(refusal);
+    void IRowEditView.ShowEditRefusal(EditRefusal refusal) => ShowRefusal(refusal);
 
-    void IResultEditView.ShowSaveCancelled() => StatusText.Text = Strings.Get("SaveCancelled");
+    void IRowEditView.ShowSaveCancelled() => StatusText.Text = Strings.Get("SaveCancelled");
 
-    bool IResultEditView.CommitOpenEdit() => Results.GridView.CommitEdit();
+    bool IRowEditView.CommitOpenEdit() => Results.GridView.CommitEdit();
 
-    void IResultEditView.FocusRow(int row)
+    void IRowEditView.FocusRow(int row)
     {
         var grid = Results.GridView;
         var column = Math.Max(0, grid.FocusedColumn);
@@ -509,29 +635,35 @@ public sealed partial class QueryTabView
         grid.ScrollIntoView(row, column);
     }
 
-    Task<bool> IResultEditView.ConfirmDiscardForReplaceAsync(ResultReplacement reason) =>
-        RowEditDialogs.ConfirmReloadAsync(Owner, Strings.Get(reason switch
-        {
-            ResultReplacement.Sort => "ReloadDiscardSort",
-            ResultReplacement.Database => "ResultEditDiscardDatabase",
-            _ => "ResultEditDiscardRun",
-        }));
+    Task<SaveBeforeClose> IResultEditView.AskSaveBeforeReplaceAsync(ResultReplacement reason, string table, bool offerSave) =>
+        RowEditDialogs.AskSaveBeforeReloadAsync(
+            Owner,
+            table,
+            Strings.Get(reason switch
+            {
+                ResultReplacement.Sort => "SaveBeforeSort",
+                ResultReplacement.Database => "SaveBeforeDatabase",
+                _ => "SaveBeforeRun",
+            }),
+            offerSave);
 
-    Task<bool> IResultEditView.ConfirmDiscardAsync() => RowEditDialogs.ConfirmDiscardAsync(Owner);
+    Task<bool> IRowEditView.ConfirmDiscardAsync() => RowEditDialogs.ConfirmDiscardAsync(Owner);
 
-    Task<SaveBeforeClose> IResultEditView.AskSaveBeforeCloseAsync(string tab, bool offerSave) =>
+    Task<SaveBeforeClose> IRowEditView.AskSaveBeforeCloseAsync(string tab, bool offerSave) =>
         RowEditDialogs.AskSaveBeforeCloseAsync(Owner, tab, offerSave);
 
-    Task<bool> IResultEditView.ConfirmDeleteAsync(string table, int rows) =>
+    Task<bool> IRowEditView.ConfirmDeleteAsync(string table, int rows) =>
         RowEditDialogs.ConfirmDeleteAsync(Owner, table, rows);
 
-    Task<bool> IResultEditView.ConfirmSaveAsync(string connection, IReadOnlyList<PlannedStatement> statements) =>
+    Task<bool> IRowEditView.ConfirmPasteAsync(long rows) => RowEditDialogs.ConfirmPasteAsync(Owner, rows);
+
+    Task<bool> IRowEditView.ConfirmSaveAsync(string connection, IReadOnlyList<PlannedStatement> statements) =>
         RowEditDialogs.ConfirmSaveAsync(Owner, connection, statements);
 
-    Task IResultEditView.ShowPreviewAsync(IReadOnlyList<PlannedStatement> statements, CoreError? failure) =>
+    Task IRowEditView.ShowPreviewAsync(IReadOnlyList<PlannedStatement> statements, CoreError? failure) =>
         RowEditDialogs.ShowPreviewAsync(Owner, statements, failure is null ? null : Strings.Error(failure));
 
-    Task IResultEditView.ShowSaveFailedAsync(CoreError failure, bool incomplete) =>
+    Task IRowEditView.ShowSaveFailedAsync(CoreError failure, bool incomplete) =>
         RowEditDialogs.ShowSaveFailedAsync(Owner, Strings.Error(failure), incomplete, "ResultEditSaveUnknown");
 
     private static string EncodingName(SqlFileEncoding encoding) => Strings.Get(encoding switch
@@ -545,19 +677,6 @@ public sealed partial class QueryTabView
     });
 
     private FrameworkElement Owner => DialogOwner ?? this;
-
-    private async Task ShowFileFailedAsync(string title, string message)
-    {
-        var dialog = new ContentDialog
-        {
-            RequestedTheme = Owner.ActualTheme,
-            Title = title,
-            Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true },
-            CloseButtonText = Strings.Get("Close"),
-            DefaultButton = ContentDialogButton.Close,
-        };
-        await WindowDialogs.ShowAsync(dialog, Owner).ConfigureAwait(true);
-    }
 
     private void OnModelStateChanged()
     {
@@ -576,7 +695,7 @@ public sealed partial class QueryTabView
             return;
         }
 
-        _editQueued = DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        _editQueued = DispatcherQueue.TryEnqueueUi(DispatcherQueuePriority.Low, () =>
         {
             _editQueued = false;
             if (!_closed)
@@ -707,8 +826,14 @@ public sealed partial class QueryTabView
             AddEditItems(menu, grid.FocusedRow, grid.FocusedColumn);
         }
 
-        menu.Items.Add(GridMenus.Copy(grid));
+        GridMenus.AddCopies(menu, grid, _rows);
+        if (_model.EditsResult)
+        {
+            menu.Items.Add(GridMenus.Paste(_rows));
+        }
+
         menu.Items.Add(GridMenus.ViewValue(Results));
+        menu.Items.Add(Results.HighlightMenu());
         menu.Items.Add(new MenuFlyoutSeparator());
         menu.Items.Add(GridMenus.Item("GridMenuExport", finished, () => ExportRequested?.Invoke(this, EventArgs.Empty)));
         menu.Items.Add(GridMenus.Item(
@@ -749,7 +874,7 @@ public sealed partial class QueryTabView
 
     private MenuFlyoutItem ValueItem(string text, int row, int column, CellValueKind kind) =>
         GridMenus.Item(
-            text, _model.CanSetValue(row, column, kind), () => ShowRefusal(_model.SetValue(row, column, kind)));
+            text, _model.CanSetValue(row, column, kind), () => ShowCellRefusal(_model.SetValue(row, column, kind)));
 
     public bool CanDiscardRows => _model.CanDiscardRows;
 
@@ -864,7 +989,7 @@ public sealed partial class QueryTabView
         if (_model.StartEdit(e.Row, e.Column, out var text) is { } refusal)
         {
             e.Cancel = true;
-            ShowRefusal(refusal);
+            ShowCellRefusal(refusal);
             return;
         }
 
@@ -885,7 +1010,7 @@ public sealed partial class QueryTabView
         bool IsCurrent() => ReferenceEquals(shown, Results.ShownSet) && cell == (grid.FocusedRow, grid.FocusedColumn);
         CellEditorFlyouts.Open(
             editor,
-            new CellEditRequest(grid, column, text, IsCurrent, value => ShowRefusal(_model.CommitEdit(row, at, value))));
+            new CellEditRequest(grid, column, text, IsCurrent, value => ShowCellRefusal(_model.CommitEdit(row, at, value))));
     }
 
     // A refusal keeps the editor open with the reason on it; a focus loss closes the editor, so the status says it too.
@@ -905,6 +1030,16 @@ public sealed partial class QueryTabView
         if (refusal is not null && RefusalText(refusal) is { } text)
         {
             StatusText.Text = text;
+        }
+    }
+
+    // Said at the cell too, since the status is far from it.
+    private void ShowCellRefusal(EditRefusal? refusal)
+    {
+        ShowRefusal(refusal);
+        if (refusal is not null && RefusalText(refusal) is { } text)
+        {
+            Results.GridView.ShowRefusal(text);
         }
     }
 
@@ -939,6 +1074,7 @@ public sealed partial class QueryTabView
         ResultEditBlock.UnknownTransaction => "ResultEditUnknownTransaction",
         ResultEditBlock.OtherDatabase => "ResultEditOtherDatabase",
         ResultEditBlock.ColumnsUnread => "ResultEditColumnsUnread",
+        ResultEditBlock.Script => "ResultEditScript",
         _ => "ResultEditRunAgain",
     });
 
@@ -976,8 +1112,33 @@ public sealed partial class QueryTabView
             item.Click += (_, _) => AskAssistant(action);
             items.Add(item);
         }
+
+        if (_explainVariants.Count > 0)
+        {
+            var plan = new MenuFlyoutSubItem { Text = Strings.Get("ExplainPlanCommand") };
+            foreach (var variant in _explainVariants)
+            {
+                var item = new MenuFlyoutItem { Text = ExplainLabel(variant) };
+                item.Click += (_, _) => ExplainPlan(variant);
+                plan.Items.Add(item);
+            }
+
+            items.Add(plan);
+        }
     }
 
+
+    // A prefix variant's label is the SQL it sends; a driver plan's is words, which the app says itself.
+    private static string ExplainLabel(ExplainVariant variant) =>
+        Strings.Get("ExplainVariant_" + variant.Id) is { Length: > 0 } text ? text : variant.Label;
+
+    // The keys come from the shortcut preset, so the tooltips name them from it.
+    private void ShowKeys()
+    {
+        ToolTipService.SetToolTip(RunButton, DisplaySettings.Tip(RunButton.Label, "executeAllStatements"));
+        ToolTipService.SetToolTip(StopButton, DisplaySettings.Tip(StopButton.Label, "cancelQuery"));
+        ToolTipService.SetToolTip(SaveChangesButton, DisplaySettings.Tip(SaveChangesButton.Label, "saveChanges"));
+    }
     private void OnRun(object sender, RoutedEventArgs e) => Run();
 
     // :w runs the query, as the macOS editor's does.

@@ -81,7 +81,9 @@ struct PluginMetadataSnapshot: Sendable {
         // A URL or port that asks for TLS without naming a mode gets Verify Identity rather than Required. Kept apart from
         // `verifiesServerWithSystemTrust`: a libpq server on a private CA that connects with `ssl=true` today would stop.
         var requestedTLSVerifiesIdentity: Bool = false
-        var supportsPerConnectionCertificatePaths: Bool = true
+        // Whether the form offers a client certificate and key. SQL Server's FreeTDS and Teradata's
+        // driver send neither.
+        var supportsClientCertificates: Bool = true
         var supportsClientKeyPassphrase: Bool = false
         var supportsConnectionPooling: Bool = true
         // Whether two pooled drivers for the same connection sit on one physical session. Snowflake
@@ -96,6 +98,10 @@ struct PluginMetadataSnapshot: Sendable {
         // database, such as ClickHouse's `default`, leaves this false.
         var browsingRequiresSelectedDatabase: Bool = false
         var pagination: PaginationCapability = .offset
+        // Whether a table page in key order is read past the edge row of the page beside it rather than at its offset.
+        // A seek trusts the key to name one row, so only an engine that enforces a primary key as unique seeks:
+        // Redshift, Snowflake and BigQuery accept duplicate keys, and a seek past one would skip its twins.
+        var seeksKeyedPages: Bool = false
         // Whether an exact count reads the whole table with no estimate to stand in for it, and only the driver
         // knows how to count it. DynamoDB bills a `Scan` of every item and has no `COUNT(*)`; Cassandra reads
         // every partition, because `LIMIT` does not bound `COUNT(*)`, and a filtered count needs CQL the host
@@ -104,8 +110,15 @@ struct PluginMetadataSnapshot: Sendable {
         // Whether a table can be ordered by any of its columns. CQL orders rows only by clustering columns inside
         // one partition, so a Cassandra table offers no column sort and a query result sorts the rows it holds.
         var supportsColumnSort: Bool = true
+        // Whether a sorted page of an engine with a SQL dialect takes the primary key after the sorted columns. False
+        // where the driver breaks ties itself, as SurrealDB's does, or where a second column costs the engine's own
+        // order: DynamoDB runs an ORDER BY of its sort key alone, and the driver keeps ties in the order it read them.
+        var sortsTiesByPrimaryKey: Bool = true
         // Whether filters can ask for rows matching any one of several conditions. CQL has no `OR`.
         var supportsMatchAnyFilters: Bool = true
+        // Who writes a regex filter. An engine whose dialect has none is offered no regex operator unless its driver
+        // writes one of its own.
+        var regexFilters: RegexFilterSyntax = .dialect
         // Whether a filter row can hold a condition written in the engine's own query language. A
         // driver that answers one with an error, such as etcd or DynamoDB, or reads it as a column
         // name, is not offered the row at all.
@@ -166,17 +179,31 @@ struct PluginMetadataSnapshot: Sendable {
         // remote agent opens the file with the server's `libsqlite3`.
         var supportsRemoteDatabaseSession: Bool = false
 
+        // Whether the file can be encrypted, with the connection's password as its key. The form shows a row for it,
+        // and a connect the driver refuses for the key asks for one.
+        var takesFileEncryptionKey: Bool = false
+
         var supportsPrincipalConnectionLimit: Bool = true
+
+        // False where the server makes the secret itself, so there is no password to type for a new principal.
+        var supportsPrincipalPassword: Bool = true
 
         // False where users and roles are different kinds: there a role never logs in, and Can log in is a user's lock.
         var supportsRoleLogin: Bool = true
 
-        // Set, a table page reads a large binary value's size through it and loads the value on demand.
-        var binaryLengthFunction: String?
+        // Set, a table page reads a large value's size and the start of its text through them, and loads the value on demand.
+        var largeValueFunctions: LargeValueFunctions?
+
+        // Whether `SELECT *` can leave out a column the table has, as MySQL's does an INVISIBLE one, so a read of every
+        // column looks for one and names the columns when it finds it.
+        var leavesColumnsOutOfStar: Bool = false
 
         // Whether a table's DDL can state a CHECK value list in the form `QuerySqlParser` reads. False where the
         // server rewrites the clause into another shape, or where the driver fills `allowedValues` itself.
         var readsCheckListsFromDDL: Bool = true
+
+        // Whether the host may be `HOST\NAME`, whose port the driver looks up with SQL Server Browser.
+        var hostNamesInstance: Bool = false
 
         var readOnlyEnforcement: ReadOnlyEnforcement = .loginPrivileges
 
@@ -241,6 +268,12 @@ struct PluginMetadataSnapshot: Sendable {
         // wraps only the keyless comparison, and only for the types measured to need it: `CONCAT`
         // over a `BIT` column returns its raw bytes and breaks a match that works today.
         let rowMatchTextTypePrefixes: [String]
+        // The driver reads text it cannot convert with U+FFFD, the same text a stored U+FFFD reads as, so text holding
+        // U+FFFD names no row and is never written back as read. SQL Server, through FreeTDS's replacement character.
+        let readsUnreadableTextAsReplacement: Bool
+        // Column types whose every value holds a type of its own, which the text a grid reads leaves out, so a value
+        // written back from its text can come back as another type. SQL Server's sql_variant.
+        let typedValueTypePrefixes: [String]
         // Teradata and Snowflake compare database names without regard to case, so `dbc` is the
         // system database `DBC`. Every other engine keeps case: MySQL can hold a user database `MySQL`.
         let systemDatabaseNamesIgnoreCase: Bool
@@ -264,6 +297,8 @@ struct PluginMetadataSnapshot: Sendable {
             implicitSchemaName: String? = nil,
             rowMatchExcludedTypePrefixes: [String] = [],
             rowMatchTextTypePrefixes: [String] = [],
+            readsUnreadableTextAsReplacement: Bool = false,
+            typedValueTypePrefixes: [String] = [],
             systemDatabaseNamesIgnoreCase: Bool = false,
             identifierRules: SQLIdentifierRules? = nil
         ) {
@@ -283,6 +318,8 @@ struct PluginMetadataSnapshot: Sendable {
             self.implicitSchemaName = implicitSchemaName
             self.rowMatchExcludedTypePrefixes = rowMatchExcludedTypePrefixes
             self.rowMatchTextTypePrefixes = rowMatchTextTypePrefixes
+            self.readsUnreadableTextAsReplacement = readsUnreadableTextAsReplacement
+            self.typedValueTypePrefixes = typedValueTypePrefixes
             self.systemDatabaseNamesIgnoreCase = systemDatabaseNamesIgnoreCase
             self.identifierRules = identifierRules
         }
@@ -425,6 +462,8 @@ struct PluginMetadataSnapshot: Sendable {
                 implicitSchemaName: schema.implicitSchemaName,
                 rowMatchExcludedTypePrefixes: schema.rowMatchExcludedTypePrefixes,
                 rowMatchTextTypePrefixes: schema.rowMatchTextTypePrefixes,
+                readsUnreadableTextAsReplacement: schema.readsUnreadableTextAsReplacement,
+                typedValueTypePrefixes: schema.typedValueTypePrefixes,
                 systemDatabaseNamesIgnoreCase: schema.systemDatabaseNamesIgnoreCase,
                 identifierRules: schema.identifierRules
             ),
@@ -498,6 +537,8 @@ struct PluginMetadataSnapshot: Sendable {
                 implicitSchemaName: source.schema.implicitSchemaName,
                 rowMatchExcludedTypePrefixes: schema.rowMatchExcludedTypePrefixes,
                 rowMatchTextTypePrefixes: schema.rowMatchTextTypePrefixes,
+                readsUnreadableTextAsReplacement: schema.readsUnreadableTextAsReplacement,
+                typedValueTypePrefixes: schema.typedValueTypePrefixes,
                 systemDatabaseNamesIgnoreCase: schema.systemDatabaseNamesIgnoreCase,
                 identifierRules: schema.identifierRules
             ),
@@ -678,6 +719,11 @@ final class PluginMetadataRegistry: @unchecked Sendable {
         return snapshots[primary]
     }
 
+    func holdsTypedValues(typeName: String?, databaseType: DatabaseType) -> Bool {
+        guard let typeName = typeName?.uppercased() else { return false }
+        return snapshot(for: databaseType)?.schema.typedValueTypePrefixes.contains { typeName.hasPrefix($0) } == true
+    }
+
     func typeId(forUrlScheme scheme: String) -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -835,8 +881,7 @@ final class PluginMetadataRegistry: @unchecked Sendable {
                     .verifiesServerWithSystemTrust ?? false,
                 requestedTLSVerifiesIdentity: existingSnapshot?.capabilities
                     .requestedTLSVerifiesIdentity ?? false,
-                supportsPerConnectionCertificatePaths: existingSnapshot?.capabilities
-                    .supportsPerConnectionCertificatePaths ?? true,
+                supportsClientCertificates: existingSnapshot?.capabilities.supportsClientCertificates ?? true,
                 supportsClientKeyPassphrase: existingSnapshot?.capabilities.supportsClientKeyPassphrase ?? false,
                 supportsConnectionPooling: existingSnapshot?.capabilities.supportsConnectionPooling ?? true,
                 pooledDriversShareOneSession: existingSnapshot?.capabilities
@@ -846,9 +891,12 @@ final class PluginMetadataRegistry: @unchecked Sendable {
                 browsingRequiresSelectedDatabase: existingSnapshot?.capabilities
                     .browsingRequiresSelectedDatabase ?? false,
                 pagination: existingSnapshot?.capabilities.pagination ?? .offset,
+                seeksKeyedPages: existingSnapshot?.capabilities.seeksKeyedPages ?? false,
                 exactRowCountIsFullScan: existingSnapshot?.capabilities.exactRowCountIsFullScan ?? false,
                 supportsColumnSort: existingSnapshot?.capabilities.supportsColumnSort ?? true,
+                sortsTiesByPrimaryKey: existingSnapshot?.capabilities.sortsTiesByPrimaryKey ?? true,
                 supportsMatchAnyFilters: existingSnapshot?.capabilities.supportsMatchAnyFilters ?? true,
+                regexFilters: existingSnapshot?.capabilities.regexFilters ?? .dialect,
                 supportsRawFilter: existingSnapshot?.capabilities.supportsRawFilter ?? true,
                 columnsAreSampled: existingSnapshot?.capabilities.columnsAreSampled ?? false,
                 patternFiltersReadAnyColumn: existingSnapshot?.capabilities.patternFiltersReadAnyColumn ?? false,
@@ -862,11 +910,15 @@ final class PluginMetadataRegistry: @unchecked Sendable {
                     .supportsRemoteDatabaseFile ?? false,
                 supportsRemoteDatabaseSession: existingSnapshot?.capabilities
                     .supportsRemoteDatabaseSession ?? false,
+                takesFileEncryptionKey: existingSnapshot?.capabilities.takesFileEncryptionKey ?? false,
                 supportsPrincipalConnectionLimit: existingSnapshot?.capabilities
                     .supportsPrincipalConnectionLimit ?? true,
+                supportsPrincipalPassword: existingSnapshot?.capabilities.supportsPrincipalPassword ?? true,
                 supportsRoleLogin: existingSnapshot?.capabilities.supportsRoleLogin ?? true,
-                binaryLengthFunction: existingSnapshot?.capabilities.binaryLengthFunction,
+                largeValueFunctions: existingSnapshot?.capabilities.largeValueFunctions,
+                leavesColumnsOutOfStar: existingSnapshot?.capabilities.leavesColumnsOutOfStar ?? false,
                 readsCheckListsFromDDL: existingSnapshot?.capabilities.readsCheckListsFromDDL ?? true,
+                hostNamesInstance: existingSnapshot?.capabilities.hostNamesInstance ?? false,
                 readOnlyEnforcement: existingSnapshot?.capabilities.readOnlyEnforcement ?? .loginPrivileges,
                 statementPolicyInDriver: existingSnapshot?.capabilities.statementPolicyInDriver ?? false,
                 dataCommands: existingSnapshot?.capabilities.dataCommands
@@ -888,6 +940,8 @@ final class PluginMetadataRegistry: @unchecked Sendable {
                 implicitSchemaName: existingSnapshot?.schema.implicitSchemaName,
                 rowMatchExcludedTypePrefixes: existingSnapshot?.schema.rowMatchExcludedTypePrefixes ?? [],
                 rowMatchTextTypePrefixes: existingSnapshot?.schema.rowMatchTextTypePrefixes ?? [],
+                readsUnreadableTextAsReplacement: existingSnapshot?.schema.readsUnreadableTextAsReplacement ?? false,
+                typedValueTypePrefixes: existingSnapshot?.schema.typedValueTypePrefixes ?? [],
                 systemDatabaseNamesIgnoreCase: existingSnapshot?.schema.systemDatabaseNamesIgnoreCase ?? false,
                 identifierRules: existingSnapshot?.schema.identifierRules
             ),

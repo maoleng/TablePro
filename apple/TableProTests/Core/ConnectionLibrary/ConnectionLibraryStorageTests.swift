@@ -20,18 +20,19 @@ struct ConnectionLibraryStorageTests {
     private let appEvents: AppEvents
     private let storage: ConnectionStorage
     private let groupStorage: GroupStorage
-    /// The system keychain is out of reach in a test host, so a store stamped through it reads back
-    /// untrusted and the migration's trust assertion would turn on the environment.
+    // The system keychain is out of reach in a test host, so a store stamped through it reads back
+    // untrusted and the migration's trust assertion would turn on the environment.
     private let integrity: ConnectionStoreIntegrity
 
     init() throws {
         let unique = UUID().uuidString
         let ephemeral = try EphemeralDefaults()
         let suiteDefaults = ephemeral.defaults
-        let tracker = SyncChangeTracker(metadataStorage: SyncMetadataStorage(userDefaults: suiteDefaults))
+        let tracker = SyncJournalRecorder()
         let storeURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("tablepro-tests")
-            .appendingPathComponent("library-connections_\(unique).json")
+            .appendingPathComponent("library-connections_\(unique)", isDirectory: true)
+            .appendingPathComponent("connections.json")
         try? FileManager.default.createDirectory(
             at: storeURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -41,7 +42,7 @@ struct ConnectionLibraryStorageTests {
         let connectionStorage = ConnectionStorage(
             fileURL: storeURL,
             userDefaults: suiteDefaults,
-            syncTracker: tracker,
+            syncJournal: tracker.journal,
             appEvents: events,
             integrity: storeIntegrity
         )
@@ -51,8 +52,7 @@ struct ConnectionLibraryStorageTests {
         appEvents = events
         storage = connectionStorage
         groupStorage = GroupStorage(
-            userDefaults: suiteDefaults,
-            syncTracker: tracker,
+            syncJournal: tracker.journal,
             connectionStorage: connectionStorage,
             appEvents: events
         )
@@ -90,6 +90,39 @@ struct ConnectionLibraryStorageTests {
         subscription.cancel()
     }
 
+    @Test("A mutation that only respells the file a setting was given for is saved")
+    func respelledFileAccessPathIsSaved() {
+        let composed = "/data/caf\u{E9}.duckdb"
+        let decomposed = "/data/cafe\u{301}.duckdb"
+        let sales = DatabaseConnection(
+            name: "Sales",
+            type: .duckdb,
+            additionalFields: [
+                "duckdbFilePath": decomposed,
+                "duckdbMode": "local",
+                "duckdbAllowFileAccess": "true",
+                "duckdbFileAccessPath": composed
+            ]
+        )
+        storage.addConnection(sales)
+        var announcements: [UUID?] = []
+        let subscription = appEvents.connectionUpdated.sink { announcements.append($0) }
+
+        #expect(storage.mutateConnections(ids: [sales.id]) { $0.additionalFields["duckdbFileAccessPath"] = decomposed })
+
+        let reopened = ConnectionStorage(
+            fileURL: fileURL,
+            userDefaults: defaults,
+            syncJournal: SyncJournalRecorder().journal,
+            appEvents: AppEvents(),
+            integrity: integrity
+        )
+        let stored = reopened.loadConnection(id: sales.id)?.additionalFields["duckdbFileAccessPath"]
+        #expect(stored.map { Array($0.utf8) } == Array(decomposed.utf8))
+        #expect(announcements == [sales.id])
+        subscription.cancel()
+    }
+
     @Test("A new connection goes to the end of its group")
     func addAppendsToGroup() {
         let groupId = UUID()
@@ -118,7 +151,7 @@ struct ConnectionLibraryStorageTests {
             storage.addConnection(connection)
         }
 
-        #expect(storage.moveConnections([c.id], toGroup: nil, before: a.id, validGroupIds: []))
+        #expect(storage.moveConnections([c.id], toGroup: nil, before: a.id, groups: []))
 
         let order = LibrarySorting.sorted(storage.loadConnections(), mode: .manual).map(\.id)
         #expect(order == [c.id, a.id, b.id])
@@ -134,7 +167,7 @@ struct ConnectionLibraryStorageTests {
         let groupId = UUID()
         #expect(storage.mutateConnections(ids: [moving.id]) { $0.groupId = groupId })
 
-        #expect(storage.moveConnections([moving.id], toGroup: nil, before: nil, validGroupIds: [groupId]))
+        #expect(storage.moveConnections([moving.id], toGroup: nil, before: nil, groups: [ConnectionGroup(id: groupId, name: "Group")]))
 
         let stored = storage.loadConnection(id: moving.id)
         #expect(stored?.groupId == nil)

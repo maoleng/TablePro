@@ -130,6 +130,8 @@ actor SQLSchemaProvider {
 
     // Every table-slot request reads all of them, so they are built once per table list, not per keystroke.
     private var unqualifiedTableItems: (defaultSchema: String?, items: [SQLCompletionItem])?
+    // What SQL completion ranks the same tables from: folded names, a small fraction of an item per table.
+    private var unqualifiedTableIndex: (defaultSchema: String?, index: SQLCompletionNameIndex)?
 
     private struct TableColumnItems {
         let defaultSchema: String?
@@ -481,6 +483,7 @@ actor SQLSchemaProvider {
     private func noteTableListWritten() {
         tableListGeneration &+= 1
         unqualifiedTableItems = nil
+        unqualifiedTableIndex = nil
         cachedTableColumnItems = nil
         listedNames = nil
         listedSpellings = nil
@@ -742,9 +745,17 @@ actor SQLSchemaProvider {
     func tableCompletionItems() async -> [SQLCompletionItem] {
         let defaultSchema = getDefaultSchema()
         if let cached = unqualifiedTableItems, cached.defaultSchema == defaultSchema { return cached.items }
-        let items = tablesResolvableUnqualified.map { SQLCompletionItem.table($0.name, isView: $0.type == .view) }
+        let items = tablesResolvableUnqualified.map { SQLCompletionItem.table($0.name, relation: SQLCompletionRelation($0.type)) }
         unqualifiedTableItems = (defaultSchema, items)
         return items
+    }
+
+    func tableNameIndex() async -> SQLCompletionNameIndex? {
+        let defaultSchema = getDefaultSchema()
+        if let cached = unqualifiedTableIndex, cached.defaultSchema == defaultSchema { return cached.index }
+        let index = SQLCompletionNameIndex(relations: tablesResolvableUnqualified.map { ($0.name, SQLCompletionRelation($0.type)) })
+        unqualifiedTableIndex = (defaultSchema, index)
+        return index
     }
 
     func setNamespaces(schemas: [String], databases: [String]) {
@@ -752,6 +763,9 @@ actor SQLSchemaProvider {
         knownDatabases = databases
         listedSpellings = nil
         listedNames = nil
+        // A schema's spelling decides which tables a bare name reaches.
+        unqualifiedTableItems = nil
+        unqualifiedTableIndex = nil
     }
 
     func isKnownSchema(_ name: String) -> Bool {
@@ -785,7 +799,7 @@ actor SQLSchemaProvider {
 
     func tableCompletionItems(inSchema schema: String, isQuoted: Bool) async -> [SQLCompletionItem] {
         await knownTables(inSchema: schema, isQuoted: isQuoted).map {
-            SQLCompletionItem.table($0.name, isView: $0.type == .view)
+            SQLCompletionItem.table($0.name, relation: SQLCompletionRelation($0.type))
         }
     }
 
@@ -893,7 +907,7 @@ actor SQLSchemaProvider {
                 continue
             }
             if let match = columns.first(where: { $0.name.lowercased() == name }),
-               let values = match.allowedValues, !values.isEmpty {
+               let values = SQLCompletionValueLabels.values(match.allowedValues, ofColumnType: match.dataType) {
                 return values
             }
         }

@@ -1,13 +1,13 @@
 use gtk4::prelude::*;
 use gtk4::{self as gtk, gdk, glib};
 use tablepro_core::edit::CellInput;
+use tablepro_core::import::PASTE_CONFIRM_ROWS;
 use tablepro_core::{ColumnInfo, Value};
 
 use super::{pending, press, toasts};
 use crate::services::grid::{RowSnapshot, edit_policy};
 use crate::test_support::{drain_main_context, respond, wait_until};
 use crate::ui::clipboard::{CopyKind, CopyRequest, copy_rows};
-use crate::ui::data_grid::edit::paste::PASTE_CONFIRM_ROWS;
 use crate::ui::data_grid::test_grid::{Grid, GridSpec, WAIT, named, persisted};
 
 /// An `id` key, a name and an age, with Ada and Grace saved.
@@ -242,7 +242,7 @@ fn one_value_a_cell_cannot_take_says_why() {
     assert_eq!(grid.tracker.pending_count(), 0);
     assert_eq!(
         said,
-        ["A saved row's key can't be changed here", "Enter a whole number"]
+        ["A saved row’s key can’t be changed here", "Enter a whole number"]
     );
 }
 
@@ -294,7 +294,7 @@ fn a_value_the_column_refuses_stops_the_paste_and_names_it() {
     assert_eq!(drafts(&grid), 0, "part of the paste landed");
     assert_eq!(
         alerts,
-        ["Couldn't Paste: Line 2, column age: Enter a whole number (the value was “forty”)"]
+        ["Could Not Paste: Line 2, column age: Enter a whole number (the value was “forty”)"]
     );
 }
 

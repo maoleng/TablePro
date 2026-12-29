@@ -13,6 +13,7 @@ struct InsertRowView: View {
     var onInserted: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(ConnectionCoordinator.self) private var coordinator
 
     // A column absent from this dictionary is left out of the `INSERT` so the database applies
@@ -39,8 +40,21 @@ struct InsertRowView: View {
     private var insertWrite: PlannedRowWrite {
         PlannedRowWrite.insert(
             table: table.name, schema: schema, database: database, type: databaseType, columns: columnDetails,
-            values: fields
+            values: fields.reduce(into: [:]) { values, field in
+                values[field.key] = Self.written(field.value, in: columnDetails.first { $0.name == field.key })
+            }
         )
+    }
+
+    // The word NULL in a field whose type cannot hold it inserts NULL, as the row editor saves it. Sent as text, MySQL
+    // without strict mode stored 0 in a NOT NULL column; NULL is refused there with the server's own message.
+    static func written(_ value: PayloadValue, in column: ColumnInfo?) -> PayloadValue {
+        guard case .text(let text) = value, let column, column.readsAsNull(text) else { return value }
+        return .null
+    }
+
+    static func confirmationTitle(table: String) -> String {
+        String(format: String(localized: "Add a Row to “%@”?"), table)
     }
 
     var body: some View {
@@ -56,7 +70,7 @@ struct InsertRowView: View {
                     }
                 }
 
-                if !canSave {
+                if session != nil, !canSave {
                     Section {
                         Text("Fill in at least one column. This database cannot insert a row made only of defaults.")
                             .font(.footnote)
@@ -68,7 +82,7 @@ struct InsertRowView: View {
             .interactiveDismissDisabled(isSaving || hasChanges)
             .holdsScene(withUnsavedChanges: isSaving || hasChanges)
             .formStyle(.grouped)
-            .navigationTitle("Insert Row")
+            .navigationTitle("Add Row")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -89,7 +103,7 @@ struct InsertRowView: View {
             }
             .sensoryFeedback(.success, trigger: hapticSuccess)
             .sensoryFeedback(.error, trigger: hapticError)
-            .alert(operationError?.title ?? "Error", isPresented: $showOperationError) {
+            .alert(operationError?.title ?? "", isPresented: $showOperationError) {
                 Button("OK", role: .cancel) {}
             } message: {
                 if let recovery = operationError?.recovery {
@@ -98,13 +112,11 @@ struct InsertRowView: View {
                     Text(operationError?.message ?? "")
                 }
             }
-            .alert("Insert Row?", isPresented: $showInsertConfirmation) {
-                Button(String(localized: "Insert"), role: .destructive) {
+            .alert(Self.confirmationTitle(table: table.name), isPresented: $showInsertConfirmation) {
+                Button(String(localized: "Add Row")) {
                     Task { await executePendingInsert() }
                 }
                 Button(String(localized: "Cancel"), role: .cancel) { writeGate.cancel() }
-            } message: {
-                Text(String(format: String(localized: "This will insert a row into %@. Continue?"), table.name))
             }
             .sheet(item: $jsonEditorColumn) { field in
                 jsonEditor(for: field.values)
@@ -116,7 +128,10 @@ struct InsertRowView: View {
 
     @ViewBuilder
     private func columnRow(_ column: ColumnInfo) -> some View {
-        HStack {
+        // At the largest text sizes the menu takes the width the value needs.
+        let stacks = dynamicTypeSize.isAccessibilitySize
+        let layout = stacks ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
+        layout {
             if column.isGenerated {
                 Text("Computed by the database")
                     .font(.body)
@@ -144,7 +159,9 @@ struct InsertRowView: View {
                     .accessibilityLabel(Text(verbatim: column.name))
                 }
 
-                Spacer()
+                if !stacks {
+                    Spacer()
+                }
 
                 stateMenu(for: column)
             }
@@ -154,7 +171,7 @@ struct InsertRowView: View {
                 guard let index = columnDetails.firstIndex(where: { $0.name == column.name }) else { return }
                 jsonEditorColumn = IndexedRow(id: index, values: column)
             } label: {
-                Label("Edit JSON", systemImage: "pencil")
+                Label("Edit JSON…", systemImage: "pencil")
             }
         }
     }
@@ -199,11 +216,13 @@ struct InsertRowView: View {
             }
         } label: {
             Text(stateBadge(for: column))
+                .touchTargetLabel()
         }
         .menuStyle(.button)
         .buttonStyle(.bordered)
-        .controlSize(.mini)
         .accessibilityLabel(Text(String(format: String(localized: "Value for %@"), column.name)))
+        // The label replaces the title, which is where the choice shows.
+        .accessibilityValue(Text(verbatim: stateBadge(for: column)))
     }
 
     @ViewBuilder
@@ -235,9 +254,9 @@ struct InsertRowView: View {
 
             Group {
                 if column.isAutoIncrement {
-                    Text("auto-increment")
+                    Text("Auto Increment")
                 } else if column.isPrimaryKey {
-                    Text("primary key")
+                    Text("Primary Key")
                 }
             }
             .font(.caption2)
@@ -305,6 +324,14 @@ struct InsertRowView: View {
 
     private func executePendingInsert() async {
         guard let confirmed = writeGate.confirm(under: safeModeLevel()) else { return }
+        let proof = await SafeModeProof().checkWrite(under: safeModeLevel)
+        guard proof == .passed else {
+            if let error = proof.error {
+                operationError = error
+                showOperationError = true
+            }
+            return
+        }
         await executeInsert(confirmed)
     }
 

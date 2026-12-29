@@ -21,15 +21,30 @@ struct SceneObjectsTests {
         )
     }
 
-    @Test("The connection cover renders with no environment from its presenter")
-    func coverRendersOnItsOwn() throws {
+    @Test("The connection info sheet renders with no environment from its presenter")
+    func infoSheetRendersOnItsOwn() throws {
         let absent = DatabaseConnection(name: "Absent", type: .sqlite, host: "", port: 0, database: "absent.sqlite")
-        try expectRenders(ConnectionCover(connection: absent, objects: objects) {})
+        let coordinator = objects.coordinatorStore.coordinator(for: absent, appState: objects.appState)
+        try expectRenders(ConnectionInfoSheet(coordinator: coordinator, objects: objects))
     }
 
     @Test("The connection form sheet renders with no environment from its presenter")
     func formSheetRendersOnItsOwn() throws {
         try expectRenders(ConnectionFormSheet(connection: nil, objects: objects) { _ in })
+    }
+
+    @Test("A row renders with no coordinator from the stack that pushed it", arguments: [TableInfo(name: "users"), nil])
+    func rowRendersOnItsOwn(table: TableInfo?) throws {
+        let absent = DatabaseConnection(name: "Absent", type: .sqlite, host: "", port: 0, database: "absent.sqlite")
+        let coordinator = objects.coordinatorStore.coordinator(for: absent, appState: objects.appState)
+        let row = RowDetailViewModel(
+            columns: [ColumnInfo(name: "id", typeName: "INTEGER", ordinalPosition: 0)],
+            rows: [Row(cells: [.text("1")])],
+            initialIndex: 0,
+            table: table
+        )
+        let pushed = PushedRowDetail(viewModel: row, coordinator: coordinator)
+        try expectRenders(NavigationStack { pushed }.sceneObjects(objects))
     }
 
     private func expectRenders(_ root: some View) throws {

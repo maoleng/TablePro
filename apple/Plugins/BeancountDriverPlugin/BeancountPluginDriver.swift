@@ -111,7 +111,9 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     private var sourceSignatures: [String: BeancountSourceSignature] = [:]
     private var projectionGeneration: UInt64 = 0
     private var pendingConnectionGeneration: UInt64?
-    private var activeBackendVersion = "Beancount"
+    // The tool behind the open ledger, nil while none is open. Read on the main thread, so it sits apart from `lock`,
+    // which a query holds while SQLite steps.
+    private let openedBackendVersion = OSAllocatedUnfairLock<String?>(initialState: nil)
 
     private static let transactionsCoreColumns =
         "id, date, flag, payee, narration, filename, lineno"
@@ -173,7 +175,8 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     var currentSchema: String? { nil }
     // The ledger it opened, as the connection names it, so the host can tell a caller naming it from one naming another.
     var currentDatabase: String? { config.database }
-    var serverVersion: String? { lock.withLock { activeBackendVersion } }
+    var serverVersion: String? { openedBackendVersion.withLock { $0 } ?? "Beancount" }
+    var serverIdentity: PluginServerIdentity? { openedBackendVersion.withLock { $0 }.map(Self.backendIdentity) }
     var supportsSchemas: Bool { false }
     var supportsTransactions: Bool { false }
     var parameterStyle: ParameterStyle { .questionMark }
@@ -191,6 +194,8 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     }
 
     func connect() async throws {
+        await PluginToolEnvironment.resolve()
+        try Task.checkCancellation()
         let connectTimeoutMilliseconds = PluginConnectTimeout.milliseconds(
             in: config.additionalFields,
             default: 30_000
@@ -250,7 +255,7 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             ledgerURL = fileURL
             watchedURLs = projection.watchedURLs
             sourceSignatures = projection.signatures
-            activeBackendVersion = projection.backendVersion
+            openedBackendVersion.withLock { $0 = projection.backendVersion }
             return true
         }
         guard installed else { throw CancellationError() }
@@ -267,7 +272,7 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             self.ledgerURL = ledgerURL
             watchedURLs = []
             sourceSignatures = [:]
-            activeBackendVersion = "Beancount"
+            openedBackendVersion.withLock { $0 = "Beancount" }
         }
     }
 
@@ -282,7 +287,7 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             ledgerURL = nil
             watchedURLs = []
             sourceSignatures.removeAll()
-            activeBackendVersion = "Beancount"
+            openedBackendVersion.withLock { $0 = nil }
         }
     }
 
@@ -328,6 +333,29 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         return try await perform { [self] in
             try executeSQLite(query: query, parameters: parameters)
         }
+    }
+
+    // The projection is SQLite in this process, so a read under a byte limit stops stepping at the row that passes it.
+    // BQL runs in rledger, which prints its whole answer as one JSON document and has no offset to page by, so that
+    // answer is read whole and cut after.
+    func executeUserQuery(
+        query: String,
+        rowCap: Int?,
+        parameters: [PluginCellValue]?,
+        context: PluginStatementContext
+    ) async throws -> PluginQueryResult {
+        guard let byteLimit = context.resultByteLimit, Self.extractBQLQuery(from: query) == nil else {
+            let result = try await PluginParameterBinder.withHostContext(context) {
+                try await executeUserQuery(query: query, rowCap: rowCap, parameters: parameters)
+            }
+            guard let byteLimit = context.resultByteLimit else { return result }
+            return PluginBoundedStream.trimmed(result, rowCap: rowCap, byteLimit: byteLimit)
+        }
+        let bounds = BeancountReadBounds(rowCap: rowCap, byteLimit: byteLimit)
+        let result = try await perform { [self] in
+            try executeSQLite(query: query, parameters: parameters ?? [], bounds: bounds)
+        }
+        return PluginBoundedStream.trimmed(result, rowCap: rowCap, byteLimit: byteLimit)
     }
 
     func fetchRowCount(query: String) async throws -> Int {
@@ -396,7 +424,7 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             """)
         guard let ddl = result.rows.first?.first?.asText else {
             throw BeancountDriverError.queryFailed(
-                String(format: String(localized: "Failed to fetch DDL for table '%@'"), table)
+                String(format: String(localized: "Failed to fetch DDL for table “%@”"), table)
             )
         }
         return ddl.hasSuffix(";") ? ddl : ddl + ";"
@@ -413,7 +441,24 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     func fetchTableMetadata(table: String, schema: String?) async throws -> PluginTableMetadata {
         let result = try await execute(query: "SELECT COUNT(*) FROM \(quoteIdentifier(table))")
         let rowCount = result.rows.first?.first?.asText.flatMap(Int64.init)
-        return PluginTableMetadata(tableName: table, rowCount: rowCount, engine: "Beancount")
+        return PluginTableMetadata(tableName: table, rowCount: rowCount)
+    }
+
+    // Reads back what `resolvedBackendVersion` wrote: "rledger 0.8.0", "Python Beancount 3.1.0", or the name alone.
+    static func backendIdentity(_ backendVersion: String) -> PluginServerIdentity {
+        let tools = [(name: "rledger", product: "rustledger"), (name: "Python Beancount", product: "Beancount")]
+        for tool in tools where backendVersion.lowercased().hasPrefix(tool.name.lowercased()) {
+            let said = backendVersion.dropFirst(tool.name.count).trimmingCharacters(in: .whitespaces)
+            var release = said.prefix { !$0.isWhitespace }
+            if release.first == "v" { release = release.dropFirst() }
+            return PluginServerIdentity(
+                product: tool.product,
+                version: release.isEmpty ? nil : String(release),
+                report: said.contains(" ") ? said : nil,
+                kind: .library
+            )
+        }
+        return PluginServerIdentity(product: "Beancount", kind: .library)
     }
 
     func fetchDatabases() async throws -> [String] { [] }
@@ -494,7 +539,11 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
 
     // MARK: - SQLite Projection
 
-    private func executeSQLite(query: String, parameters: [PluginCellValue]) throws -> PluginQueryResult {
+    private func executeSQLite(
+        query: String,
+        parameters: [PluginCellValue],
+        bounds: BeancountReadBounds? = nil
+    ) throws -> PluginQueryResult {
         guard Self.isReadOnlyQuery(query) else {
             throw BeancountDriverError.readOnly
         }
@@ -537,6 +586,7 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
 
             var rows: [[PluginCellValue]] = []
             var truncated = false
+            var budget = PluginReadBudget(byteLimit: bounds?.byteLimit)
 
             while true {
                 let step = sqlite3_step(statement)
@@ -548,7 +598,11 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
                     truncated = true
                     break
                 }
-                rows.append((0..<columnCount).map { Self.cellValue(statement: statement, column: $0) })
+                let row = (0..<columnCount).map { Self.cellValue(statement: statement, column: $0) }
+                rows.append(row)
+                guard let bounds else { continue }
+                budget.keep(row)
+                if budget.isSpent || bounds.rowLimit.map({ rows.count >= $0 }) == true { break }
             }
 
             return PluginQueryResult(
@@ -594,7 +648,7 @@ final class BeancountPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             db = projection.handle
             watchedURLs = projection.watchedURLs
             sourceSignatures = projection.signatures
-            activeBackendVersion = projection.backendVersion
+            openedBackendVersion.withLock { $0 = projection.backendVersion }
             projectionGeneration &+= 1
         }
     }
@@ -1236,5 +1290,16 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 private extension Array {
     subscript(safe index: Int) -> Element? {
         indices.contains(index) ? self[index] : nil
+    }
+}
+
+// One row past the host's cap tells a cut result from one that ended there.
+private struct BeancountReadBounds {
+    let rowLimit: Int?
+    let byteLimit: Int
+
+    init(rowCap: Int?, byteLimit: Int) {
+        rowLimit = rowCap.flatMap { $0 > 0 ? min($0, Int.max - 1) + 1 : nil }
+        self.byteLimit = byteLimit
     }
 }

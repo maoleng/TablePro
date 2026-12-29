@@ -38,15 +38,19 @@ extension QueryExecutionCoordinator {
         )
     }
 
-    func parseSchemaMetadata(_ schema: FetchedTableSchema) -> ParsedSchemaMetadata {
-        QueryExecutor.parseSchemaMetadata(
+    // Only a table tab's rows hold their FLOAT values in full; a typed query keeps the server's text for them.
+    func parseSchemaMetadata(_ schema: FetchedTableSchema, tabId: UUID) -> ParsedSchemaMetadata {
+        let isTableTab = parent.tabManager.tabs.first { $0.id == tabId }?.tabType == .table
+        return QueryExecutor.parseSchemaMetadata(
             schema,
             rowMatchExcludedTypePrefixes: PluginManager.shared.rowMatchExcludedTypePrefixes(
                 for: parent.connection.type
             ),
             rowMatchTextTypePrefixes: PluginManager.shared.rowMatchTextTypePrefixes(
                 for: parent.connection.type
-            )
+            ),
+            readsWholeFloats: isTableTab
+                && MySQLServerValues.sendsWholeFloats(parent.connection.type, server: parent.serverIdentity)
         )
     }
 
@@ -181,6 +185,9 @@ extension QueryExecutionCoordinator {
             let kept = sameRelation ? tab.tableContext.viewRowEditing : nil
             tab.tableContext.adoptViewAnswer(viewRowEditing ?? kept, tabType: tab.tabType)
         }
+        if parent.tabManager.tabs.indices.contains(index) {
+            parent.releaseStructureSessionBuiltForAnotherKind(ofTab: parent.tabManager.tabs[index].id)
+        }
     }
 
     // Read before and inside `applyPhase1Result`, so rows built off the main actor install as built. A Reveal stays only on its table.
@@ -224,6 +231,9 @@ extension QueryExecutionCoordinator {
         absentCells: [Int: Set<Int>] = [:],
         unloadedCells: [Int: [Int: Int]] = [:],
         columnOrigins: [PluginColumnOrigin?]? = nil,
+        valueTypes: [Int: [String?]] = [:],
+        unreadableColumn: String? = nil,
+        store: StoredResult? = nil,
         prepared: TableRows.PreparedRows? = nil,
         trigger: TableLoadTrigger = .userInitiated
     ) {
@@ -272,10 +282,12 @@ extension QueryExecutionCoordinator {
             exportDocuments: exportDocuments,
             absentCells: absentCells,
             unloadedCells: unloadedCells,
-            shape: shape
+            valueTypes: valueTypes,
+            shape: shape,
+            store: store
         )
 
-        let newTableRows = TableRows.from(
+        var newTableRows = TableRows.from(
             prepared: builtRows,
             columnTypes: columnTypes,
             columnDefaults: resolved.columnDefaults,
@@ -291,6 +303,7 @@ extension QueryExecutionCoordinator {
             foreignKeysFetched: resolved.foreignKeysFetched,
             columnOrigins: columnOrigins
         )
+        newTableRows.unreadableColumn = unreadableColumn
         let previousTableName = parent.tabManager.tabs[idx].tableContext.tableName
         let definitionChanged = parent.tabSessionRegistry.needsDefinition(existingTabId)
         parent.flushBufferToActiveResult(tabId: existingTabId, pinnedOnly: true)
@@ -298,6 +311,8 @@ extension QueryExecutionCoordinator {
         // A pre-change count can land late with the old total; a kept total over the auto-count threshold stops this read's count.
         let answeredRowsChange = parent.tabSessionRegistry.recordRead(read, for: existingTabId)
 
+        let browseSearchIsSupported = parent.filterCoordinator.usesBrowseSearch
+        let countThreshold = parent.paginationCoordinator.automaticCountThreshold
         parent.tabManager.mutate(at: idx) { tab in
             tab.schemaVersion += 1
             tab.execution.executionTime = executionTime
@@ -311,6 +326,12 @@ extension QueryExecutionCoordinator {
             if answeredRowsChange {
                 tab.pagination.retireDerivedRowCount()
             }
+            // On every landed page, not in the count: a tick never counts, and an engine counted only on request or a settled scope skips.
+            tab.reconcileRowTotal(
+                withPageOf: newTableRows.count,
+                browseSearchIsSupported: browseSearchIsSupported,
+                countThreshold: countThreshold
+            )
             if hasSchema {
                 tab.metadataVersion += 1
             }
@@ -334,12 +355,7 @@ extension QueryExecutionCoordinator {
                 tab.display.replaceUnpinnedResults(with: [rs])
             }
 
-            if isTruncated {
-                tab.pagination.hasMoreRows = true
-                tab.pagination.isLoadingMore = false
-            } else {
-                tab.pagination.resetLoadMore()
-            }
+            tab.pagination.followRead(isTruncated: isTruncated)
             tab.pagination.setBaseQueryForMore(sql, parameterValues: nil)
 
             if tab.display.isResultsCollapsed {
@@ -347,7 +363,7 @@ extension QueryExecutionCoordinator {
             }
         }
         if parent.tabManager.selectedTabId == tabId {
-            parent.toolbarState.isResultsCollapsed = false
+            parent.toolbarState.expandResults()
         }
 
         let resolvedPKs = Self.resolvedPrimaryKeys(
@@ -385,7 +401,7 @@ extension QueryExecutionCoordinator {
         if trigger.recordsHistory {
             recordSuccessfulRun(
                 query: historySQL ?? sql, tabId: tabId,
-                executionTime: executionTime, rowCount: rows.count, timing: timing
+                executionTime: executionTime, rowCount: newTableRows.count, timing: timing
             )
         }
     }
@@ -546,7 +562,7 @@ extension QueryExecutionCoordinator {
         tableName: String,
         resultSetId: UUID?
     ) {
-        let parsed = parseSchemaMetadata(schema)
+        let parsed = parseSchemaMetadata(schema, tabId: tabId)
         guard resultStillActive(tabId, resultSetId) else {
             // Dropping it left the result with no account of server-owned columns, and nothing re-fetches on the way back.
             applyPhase2MetadataToInactiveResult(parsed: parsed, tabId: tabId, resultSetId: resultSetId)
@@ -636,6 +652,7 @@ extension QueryExecutionCoordinator {
             tab.display.activeResultSet?.origin?.objectType = tab.tableContext.objectType
             tab.metadataVersion += 1
         }
+        parent.releaseStructureSessionBuiltForAnotherKind(ofTab: tabId)
 
         let changeManager = parent.changeManager(forTab: tabId)
         if !parsed.primaryKeyColumns.isEmpty {
@@ -671,7 +688,7 @@ extension QueryExecutionCoordinator {
     }
 
     // Checks content identity, not the execution claim: the claim settles before phase 2 dispatches, so the count never landed.
-    // `readsEstimate` is set where a definition read ran beside the rows, the one place the estimate was read before.
+    // `readsEstimate` is set where a definition read ran beside the rows; a reload that kept its estimate asks through the tab.
     func resolveRowCount(
         tableName: String,
         tabId: UUID,
@@ -683,8 +700,13 @@ extension QueryExecutionCoordinator {
         let countsAutomatically = PluginManager.shared.countsRowsAutomatically(for: connectionType)
         let contentEpoch = parent.tabExecution.contentEpoch(for: tabId)
         let token = UUID()
+        let pagination = parent.tabManager.tabs.first { $0.id == tabId }?.pagination
+        let needsFreshEstimate = pagination?.needsFreshEstimate == true
+        let landed = parent.tabSessionRegistry.tableRows(for: tabId)
+        let rowsReached = pagination?.rowsReached(byPageOf: landed.rows.count - landed.overlay.insertedCount) ?? 0
+        let countThreshold = parent.paginationCoordinator.automaticCountThreshold
         // An engine whose plan reads the estimate itself would read it twice.
-        let readsEstimateFirst = readsEstimate && !(isNonSQL && countsAutomatically)
+        let readsEstimateFirst = (readsEstimate || needsFreshEstimate) && !(isNonSQL && countsAutomatically)
 
         parent.tabManager.mutate(tabId: tabId) { $0.pagination.isCountPending = true }
 
@@ -698,7 +720,9 @@ extension QueryExecutionCoordinator {
                     try await driver.fetchApproximateRowCount(table: tableName, schema: scope.schema)
                 }
                 await MainActor.run {
-                    self.applyRowEstimate(estimate, tabId: tabId, contentEpoch: contentEpoch)
+                    self.applyRowEstimate(
+                        estimate, rowsReached: rowsReached, countThreshold: countThreshold, tabId: tabId, contentEpoch: contentEpoch
+                    )
                 }
             }
 
@@ -784,7 +808,11 @@ extension QueryExecutionCoordinator {
                     }
                     guard isCurrent, let outcome else { return }
                     if let applied = outcome.appliedTotal {
-                        tab.pagination.applyDerivedRowCount(applied.total, isApproximate: applied.isApproximate)
+                        if applied.isApproximate, let estimate = applied.total {
+                            tab.pagination.applyRowEstimate(estimate, rowsReached: rowsReached, countThreshold: nil)
+                        } else {
+                            tab.pagination.applyDerivedRowCount(applied.total, isApproximate: applied.isApproximate)
+                        }
                     }
                     // The total on screen belongs to other filters, and this count could not replace it.
                     if outcome == .failed, tab.pagination.hasExactRowCount {
@@ -808,12 +836,14 @@ extension QueryExecutionCoordinator {
         return parent.scope(for: tab)
     }
 
-    private func applyRowEstimate(_ estimate: Int?, tabId: UUID, contentEpoch: Int) {
-        guard let estimate, estimate > 0, parent.tabExecution.isSameContent(contentEpoch, for: tabId) else { return }
+    private func applyRowEstimate(_ estimate: Int?, rowsReached: Int, countThreshold: Int?, tabId: UUID, contentEpoch: Int) {
+        guard parent.tabExecution.isSameContent(contentEpoch, for: tabId) else { return }
         let usesBrowseSearch = parent.filterCoordinator.usesBrowseSearch
         parent.tabManager.mutate(tabId: tabId) { tab in
-            guard !tab.filterState.narrowsRows(browseSearchIsSupported: usesBrowseSearch) else { return }
-            tab.pagination.applyDerivedRowCount(estimate, isApproximate: true)
+            // Asked once per reload: a read with no answer keeps the estimate on screen rather than asking on every page.
+            tab.pagination.needsFreshEstimate = false
+            guard let estimate, estimate > 0, !tab.filterState.narrowsRows(browseSearchIsSupported: usesBrowseSearch) else { return }
+            tab.pagination.applyRowEstimate(estimate, rowsReached: rowsReached, countThreshold: countThreshold)
         }
     }
 
@@ -932,17 +962,21 @@ extension QueryExecutionCoordinator {
         connection conn: DatabaseConnection,
         serverOutput: PluginServerOutput = .none,
         trigger: TableLoadTrigger = .userInitiated,
-        historySource: QueryHistorySource? = nil
+        historySource: QueryHistorySource? = nil,
+        origin: TabErrorOrigin = .statement(nil)
     ) {
         let diagnosis = DatabaseWriteRejectionDiagnosis.formatted(error)
         let message = ServerOutputCapture.failureMessage(diagnosis, output: serverOutput)
         helpersLogger.error(
             "Query failed on tab \(tabId, privacy: .public): \(error.publicLogShape, privacy: .public)"
         )
+        let offer = ConnectionSettingOffer(error)
         presentTabFailure(message, announcing: diagnosis, onTab: tabId) { tab in
             tab.execution.errorQuery = sql
+            tab.execution.errorOrigin = origin
             tab.execution.lastExecutedAt = Date()
             tab.execution.executionTime = nil
+            tab.execution.settingOffer = offer
         }
 
         guard trigger.recordsHistory else { return }
@@ -967,8 +1001,13 @@ extension QueryExecutionCoordinator {
         onTab tabId: UUID,
         recordingExecution: (inout QueryTab) -> Void = { _ in }
     ) {
+        let connectionIsLost = parent.connectionIsLost
         parent.tabManager.mutate(tabId: tabId) { tab in
-            tab.execution.errorMessage = message
+            if connectionIsLost {
+                tab.execution.failBecauseConnectionIsLost(message)
+            } else {
+                tab.execution.errorMessage = message
+            }
             tab.pagination.isLoading = false
             recordingExecution(&tab)
 
@@ -979,7 +1018,7 @@ extension QueryExecutionCoordinator {
         }
         // The toolbar mirrors the selected tab, so a background tab's failure leaves the window chrome alone.
         if parent.tabManager.selectedTabId == tabId {
-            parent.toolbarState.isResultsCollapsed = false
+            parent.toolbarState.expandResults()
             parent.toolbarState.clearQueryTiming(forTab: tabId)
             parent.announceQueryError(diagnosis)
         }

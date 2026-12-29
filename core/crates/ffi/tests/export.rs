@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
 use tablepro_ffi::{
-    CancelToken, ColumnSort, CombinatorTag, Core, CoreError, DatabaseSession, ExportFormatTag, ExportProgress,
-    FileOpenRequest, FilterOpTag, FilterRuleArg, FilterValueArg, HostConfig, HostSecretError, HostSecrets, ResultSet,
-    RunListener, RunOutcome, RunSettings, SecretItemTag, SecretKindTag, TableFilterArg, TableName,
+    CancelToken, ColumnSort, CombinatorTag, Core, CoreError, CsvExportDecimal, CsvExportDelimiter, CsvExportLineBreak,
+    CsvExportOptions, CsvExportQuote, DatabaseSession, ExportFormatTag, ExportProgress, FileOpenRequest, FilterOpTag,
+    FilterRuleArg, FilterValueArg, HostConfig, HostSecretError, HostSecrets, ProfileKindTag, ResultSet, RunListener,
+    RunOutcome, RunSettings, SecretDeletionTag, SecretItemTag, SecretKindTag, TableFilterArg, TableName,
 };
 
 struct NoSecrets;
@@ -36,6 +37,10 @@ impl HostSecrets for NoSecrets {
 
     fn delete_connection(&self, _: String) -> Result<(), HostSecretError> {
         Ok(())
+    }
+
+    fn delete_profile(&self, _: String, _: ProfileKindTag) -> Result<SecretDeletionTag, HostSecretError> {
+        Ok(SecretDeletionTag::Deleted)
     }
 
     fn load_item(&self, _: SecretItemTag) -> Result<Option<SecretString>, HostSecretError> {
@@ -88,6 +93,7 @@ async fn fixture(dir: &Path) -> (Arc<Core>, Arc<DatabaseSession>) {
         driver_id: None,
         read_only: false,
         create: true,
+        key: None,
     };
     let session = core.open_file(request, None).await.unwrap();
     run(
@@ -129,11 +135,20 @@ async fn csv_and_json_of_a_result_set_hold_exactly_its_rows() {
     std::fs::write(&csv, "an older export").unwrap();
 
     let csv_rows = session
-        .export_rows(set.clone(), 4, ExportFormatTag::Csv, None, spelled(&csv), None, None)
+        .export_rows(
+            set.clone(),
+            4,
+            ExportFormatTag::Csv,
+            None,
+            None,
+            spelled(&csv),
+            None,
+            None,
+        )
         .await
         .unwrap();
     let json_rows = session
-        .export_rows(set, 4, ExportFormatTag::Json, None, spelled(&json), None, None)
+        .export_rows(set, 4, ExportFormatTag::Json, None, None, spelled(&json), None, None)
         .await
         .unwrap();
 
@@ -156,6 +171,127 @@ async fn csv_and_json_of_a_result_set_hold_exactly_its_rows() {
 }
 
 #[tokio::test]
+async fn csv_export_options_shape_the_bytes_of_a_result_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_core, session) = fixture(dir.path()).await;
+    let set = run(&session, "SELECT id, name, score, note FROM people ORDER BY id")
+        .await
+        .unwrap();
+    let path = dir.path().join("people.csv");
+    let options = CsvExportOptions {
+        null_to_empty: false,
+        line_break_to_space: true,
+        header_row: false,
+        sanitize_formulas: false,
+        delimiter: CsvExportDelimiter::Semicolon,
+        quote: CsvExportQuote::Always,
+        line_break: CsvExportLineBreak::CrLf,
+        decimal: CsvExportDecimal::Comma,
+    };
+
+    let rows = session
+        .export_rows(
+            set,
+            4,
+            ExportFormatTag::Csv,
+            Some(options),
+            None,
+            spelled(&path),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(rows, 2);
+    assert_eq!(
+        text(&path),
+        "\"1\";\"Ada\";\"1,5\";\"NULL\"\r\n\
+         \"2\";\"Grace, \"\"Amazing\"\"\";\"2,25\";\"line one line two\"\r\n"
+    );
+}
+
+#[tokio::test]
+async fn csv_export_options_shape_a_table_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_core, session) = fixture(dir.path()).await;
+    run(&session, "INSERT INTO people VALUES (3, '=SUM(A1)', NULL, NULL)").await;
+    let path = dir.path().join("people.csv");
+    let options = CsvExportOptions {
+        null_to_empty: true,
+        line_break_to_space: false,
+        header_row: true,
+        sanitize_formulas: true,
+        delimiter: CsvExportDelimiter::Pipe,
+        quote: CsvExportQuote::IfNeeded,
+        line_break: CsvExportLineBreak::Cr,
+        decimal: CsvExportDecimal::Period,
+    };
+
+    let rows = session
+        .export_table(
+            table("people"),
+            Some(ColumnSort {
+                column: 0,
+                ascending: true,
+            }),
+            None,
+            ExportFormatTag::Csv,
+            Some(options),
+            spelled(&path),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(rows, 3);
+    assert_eq!(
+        text(&path),
+        "\"id\"|\"name\"|\"score\"|\"note\"\r\
+         \"1\"|\"Ada\"|\"1.5\"|\"\"\r\
+         \"2\"|\"Grace, \"\"Amazing\"\"\"|\"2.25\"|\"line one\nline two\"\r\
+         \"3\"|\"'=SUM(A1)\"|\"\"|\"\"\r"
+    );
+}
+
+#[tokio::test]
+async fn json_lines_of_a_result_set_holds_one_object_per_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_core, session) = fixture(dir.path()).await;
+    let set = run(&session, "SELECT id, name, score, note FROM people ORDER BY id")
+        .await
+        .unwrap();
+    let path = dir.path().join("people.jsonl");
+
+    let rows = session
+        .export_rows(
+            set,
+            4,
+            ExportFormatTag::JsonLines,
+            None,
+            None,
+            spelled(&path),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(rows, 2);
+    assert_eq!(
+        text(&path),
+        concat!(
+            r#"{"id":1,"name":"Ada","score":1.5,"note":null}"#,
+            "\n",
+            r#"{"id":2,"name":"Grace, \"Amazing\"","score":2.25,"note":"line one\nline two"}"#,
+            "\n"
+        )
+    );
+    assert_eq!(named(dir.path(), "people."), ["people.jsonl"]);
+}
+
+#[tokio::test]
 async fn an_excel_export_is_a_workbook() {
     let dir = tempfile::tempdir().unwrap();
     let (_core, session) = fixture(dir.path()).await;
@@ -165,7 +301,7 @@ async fn an_excel_export_is_a_workbook() {
     let path = dir.path().join("people.xlsx");
 
     let rows = session
-        .export_rows(set, 4, ExportFormatTag::Excel, None, spelled(&path), None, None)
+        .export_rows(set, 4, ExportFormatTag::Excel, None, None, spelled(&path), None, None)
         .await
         .unwrap();
 
@@ -205,6 +341,7 @@ async fn a_page_exports_only_its_visible_columns() {
             set,
             visible,
             ExportFormatTag::Csv,
+            None,
             Some(table("notes")),
             spelled(&path),
             None,
@@ -236,6 +373,7 @@ async fn sql_insert_of_a_table_names_it_and_leaves_out_what_the_server_computes(
             None,
             None,
             ExportFormatTag::SqlInsert,
+            None,
             spelled(&path),
             None,
             None,
@@ -261,7 +399,16 @@ async fn sql_insert_of_a_query_result_writes_into_query_results_under_its_own_co
     let path = dir.path().join("people.sql");
 
     let rows = session
-        .export_rows(set, 2, ExportFormatTag::SqlInsert, None, spelled(&path), None, None)
+        .export_rows(
+            set,
+            2,
+            ExportFormatTag::SqlInsert,
+            None,
+            None,
+            spelled(&path),
+            None,
+            None,
+        )
         .await
         .unwrap();
 
@@ -283,7 +430,16 @@ async fn sql_insert_of_a_result_naming_a_column_twice_is_refused_before_any_file
     let path = dir.path().join("pairs.sql");
 
     let error = session
-        .export_rows(set, 2, ExportFormatTag::SqlInsert, None, spelled(&path), None, None)
+        .export_rows(
+            set,
+            2,
+            ExportFormatTag::SqlInsert,
+            None,
+            None,
+            spelled(&path),
+            None,
+            None,
+        )
         .await
         .unwrap_err();
 
@@ -301,7 +457,16 @@ async fn sql_insert_of_a_computed_result_writes_into_query_results() {
     let path = dir.path().join("loud.sql");
 
     session
-        .export_rows(set, 2, ExportFormatTag::SqlInsert, None, spelled(&path), None, None)
+        .export_rows(
+            set,
+            2,
+            ExportFormatTag::SqlInsert,
+            None,
+            None,
+            spelled(&path),
+            None,
+            None,
+        )
         .await
         .unwrap();
 
@@ -347,6 +512,7 @@ async fn a_table_export_writes_every_row_the_filter_selects_in_the_sort_order() 
             Some(newest_first),
             Some(filter),
             ExportFormatTag::Csv,
+            None,
             spelled(&path),
             Some(progress.clone()),
             None,
@@ -380,6 +546,7 @@ async fn a_cancelled_export_leaves_no_file_and_no_part_file() {
         None,
         None,
         ExportFormatTag::Csv,
+        None,
         path,
         None,
         Some(cancel.clone()),
@@ -400,6 +567,68 @@ async fn a_cancelled_export_leaves_no_file_and_no_part_file() {
     assert_eq!(named(dir.path(), "endless.csv"), Vec::<String>::new());
 }
 
+// Whether this process still has `path` open: Windows refuses to remove a file a handle holds.
+#[cfg(windows)]
+fn held_open(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARING_VIOLATION: i32 = 32;
+    match std::fs::OpenOptions::new().read(true).share_mode(0).open(path) {
+        Ok(_) => false,
+        Err(error) => error.raw_os_error() == Some(SHARING_VIOLATION),
+    }
+}
+
+// Elsewhere an open file can be removed, so the process's descriptors are read for it.
+#[cfg(unix)]
+fn held_open(path: &Path) -> bool {
+    tablepro_core::held_by_this_process(path)
+}
+
+// A cancelled export lets go of the database before it returns, so a session closed right after holds the file no
+// longer (#5158).
+#[tokio::test]
+async fn a_cancelled_export_holds_no_handle_on_the_database_once_its_session_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("app.sqlite");
+    let (core, session) = fixture(dir.path()).await;
+    run(
+        &session,
+        "CREATE VIEW endless AS WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT x FROM c",
+    )
+    .await;
+    for round in 0..5 {
+        let path = spelled(&dir.path().join(format!("endless-{round}.csv")));
+        let cancel = CancelToken::new();
+        let export = session.export_table(
+            table("endless"),
+            None,
+            None,
+            ExportFormatTag::Csv,
+            None,
+            path,
+            None,
+            Some(cancel.clone()),
+        );
+        let watch = async {
+            let started = Instant::now();
+            while named(dir.path(), &format!("endless-{round}.csv")).is_empty() {
+                assert!(started.elapsed() < Duration::from_secs(10), "the export never wrote");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancel.cancel();
+        };
+        let (exported, ()) = tokio::join!(export, watch);
+        assert_eq!(exported.unwrap_err(), CoreError::Cancelled);
+    }
+
+    session.close().await.unwrap();
+    drop(session);
+    drop(core);
+
+    assert!(!held_open(&database), "a cancelled export still holds the database");
+    std::fs::remove_file(&database).unwrap();
+}
+
 #[tokio::test]
 async fn a_failed_export_keeps_the_file_it_would_have_replaced() {
     let dir = tempfile::tempdir().unwrap();
@@ -410,7 +639,7 @@ async fn a_failed_export_keeps_the_file_it_would_have_replaced() {
     std::fs::write(&path, "an older export").unwrap();
 
     let error = session
-        .export_rows(set, 2, ExportFormatTag::Xml, None, spelled(&path), None, None)
+        .export_rows(set, 2, ExportFormatTag::Xml, None, None, spelled(&path), None, None)
         .await
         .unwrap_err();
 
@@ -445,7 +674,7 @@ async fn rows_still_arriving_are_not_exported() {
     let path = spelled(&dir.path().join("endless.csv"));
 
     let refused = session
-        .export_rows(set, 1, ExportFormatTag::Csv, None, path, None, None)
+        .export_rows(set, 1, ExportFormatTag::Csv, None, None, path, None, None)
         .await
         .unwrap_err();
     run.cancel();

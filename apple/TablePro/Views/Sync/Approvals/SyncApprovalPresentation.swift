@@ -1,0 +1,551 @@
+//
+//  SyncApprovalPresentation.swift
+//  TablePro
+//
+
+import Foundation
+import TableProConnectionLibrary
+import TableProFFI
+import TableProPluginKit
+import TableProSSHConfig
+
+// What the Mac knows about the values a pulled Team Library record names: its SSH profiles, and each driver's traits as
+// the connection form reads them.
+internal struct SyncApprovalLookup {
+    var sshProfileName: @MainActor (_ id: String) -> String?
+    // Nil for a driver this Mac has no metadata for.
+    var traits: @MainActor (_ type: String) -> ConnectionTypeTraits?
+
+    static let none = SyncApprovalLookup(sshProfileName: { _ in nil }, traits: { _ in nil })
+
+    @MainActor static var live: SyncApprovalLookup {
+        SyncApprovalLookup(
+            sshProfileName: { id in
+                UUID(uuidString: id).flatMap { SSHProfileStorage.shared.profile(for: $0)?.name }
+            },
+            traits: { type in
+                let databaseType = DatabaseType(rawValue: type)
+                guard PluginMetadataRegistry.shared.snapshot(for: databaseType) != nil else { return nil }
+                return ConnectionTypeTraits.live(for: databaseType, pluginManager: .shared)
+            }
+        )
+    }
+}
+
+// One Team Library record waiting for the person, in the words the connection form uses. A value that signs in is
+// never shown, though the core sends none: a driver field this Mac knows as secure reads as hidden.
+internal struct SyncApprovalItem: Identifiable, Equatable {
+    enum Value: Equatable {
+        case text(String)
+        case code(String)
+        // A list of objects, one line per object with every member it holds, since the core approves the list whole.
+        case lines([String])
+        case notSet
+        case hidden
+    }
+
+    struct Row: Identifiable, Equatable {
+        let id: String
+        let label: String
+        // Nil for a record new to this Mac, which has no value of its own.
+        let from: Value?
+        let to: Value
+        // The two values read alike because what changed is a part the review never shows, such as a URL's password.
+        var changedOutOfSight = false
+    }
+
+    let id: SyncRecordRef
+    // The copy this item was built from, which a decision on it sends back.
+    let record: RecordApprovalInfo
+    let title: String
+    let subtitle: String
+    let symbolName: String
+    let isNew: Bool
+    let rows: [Row]
+}
+
+@MainActor
+internal enum SyncApprovalPresentation {
+    static func items(_ records: [RecordApprovalInfo], lookup: SyncApprovalLookup) -> [SyncApprovalItem] {
+        records.map { item($0, lookup: lookup) }
+    }
+
+    static func item(_ record: RecordApprovalInfo, lookup: SyncApprovalLookup) -> SyncApprovalItem {
+        let kind = record.record.kind
+        let isConnection = kind == "library_connection"
+        // Only the pulled values: the lookup does not read this Mac's copy of a Team Library connection.
+        var state = SyncApprovalConnectionState()
+        for field in record.fields {
+            state.apply(path(of: field.field), field.pulled.flatMap(parse))
+        }
+        var traits: ConnectionTypeTraits?
+        if isConnection, let type = state.type {
+            traits = lookup.traits(type)
+        }
+        let sshProfileResolves = state.sshProfileId.map { lookup.sshProfileName($0) != nil } ?? false
+        let context = Context(traits: traits, lookup: lookup)
+        let rows = record.fields.compactMap { field -> SyncApprovalItem.Row? in
+            let parts = Self.path(of: field.field)
+            if record.newRecord, !setsSomething(field.pulled, at: parts, context: context) {
+                return nil
+            }
+            if isConnection,
+               !SyncApprovalVisibility.shows(parts, state: state, traits: traits, sshProfileResolves: sshProfileResolves) {
+                return nil
+            }
+            let from = record.newRecord ? nil : value(field.current, at: parts, context: context)
+            let to = value(field.pulled, at: parts, context: context)
+            return SyncApprovalItem.Row(
+                id: field.field,
+                label: label(of: parts, context: context),
+                from: from,
+                to: to,
+                changedOutOfSight: from == to && field.current != field.pulled
+                    && (namesDestination(parts) || [field.current, field.pulled].contains { $0?.contains("://") == true })
+            )
+        }
+        return SyncApprovalItem(
+            id: record.record,
+            record: record,
+            title: title(of: record),
+            subtitle: subtitle(kind: kind, isNew: record.newRecord),
+            symbolName: isConnection ? "cylinder.split.1x2" : "doc",
+            isNew: record.newRecord,
+            rows: distinctLabels(order(rows))
+        )
+    }
+
+    // MARK: - Record
+
+    private static func title(of record: RecordApprovalInfo) -> String {
+        guard let name = record.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+            return String(localized: "Unnamed")
+        }
+        return TeamLibraryConflictText.name(name)
+    }
+
+    static func subtitle(kind: String, isNew: Bool) -> String {
+        switch (kind, isNew) {
+        case ("library_connection", true): String(localized: "New Team Library connection")
+        case ("library_connection", false): String(localized: "Changed Team Library connection")
+        case (_, true): String(localized: "New item")
+        case (_, false): String(localized: "Changed item")
+        }
+    }
+
+    // MARK: - Fields
+
+    private struct Context {
+        let traits: ConnectionTypeTraits?
+        let lookup: SyncApprovalLookup
+    }
+
+    // A JSON Pointer (RFC 6901) in snake case, the words the labels and the form's rules use. A driver field's id stays
+    // as written.
+    static func path(of pointer: String) -> [String] {
+        var parts = pointer.split(separator: "/", omittingEmptySubsequences: false).dropFirst().map { part in
+            part.replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
+        }
+        for index in parts.indices {
+            if index > 0, parts[index - 1] == "additional_fields" { break }
+            parts[index] = snakeCase(parts[index])
+        }
+        return parts
+    }
+
+    private static func snakeCase(_ key: String) -> String {
+        var out = ""
+        for character in key {
+            if character.isUppercase {
+                out += "_" + character.lowercased()
+            } else {
+                out.append(character)
+            }
+        }
+        return out
+    }
+
+    private static func label(of path: [String], context: Context) -> String {
+        guard !path.isEmpty else { return String(localized: "Unnamed") }
+        let sub = path.count > 1 ? path[1] : nil
+        switch path[0] {
+        case "type": return String(localized: "Type")
+        case "host": return String(localized: "Host")
+        case "port": return String(localized: "Port")
+        // A file driver keeps its path there, which its form calls File Path.
+        case "database":
+            return context.traits?.connectionMode == .fileBased ? String(localized: "File Path") : String(localized: "Database")
+        case "username": return String(localized: "Username")
+        case "safe_mode_level": return String(localized: "Safe Mode")
+        case "ai_policy": return String(localized: "AI Policy")
+        case "redis_database": return String(localized: "Database Index")
+        case "ssh_profile_id": return String(localized: "SSH Profile")
+        case "ssh_config":
+            switch sub {
+            case "enabled": return String(localized: "SSH Tunnel")
+            case "host": return String(localized: "SSH Host")
+            case "port": return String(localized: "SSH Port")
+            case "username": return String(localized: "SSH User")
+            case "auth_method": return String(localized: "SSH Authentication")
+            case "private_key_path": return String(localized: "Private Key")
+            case "agent_socket_path": return String(localized: "Agent Socket")
+            case "jump_hosts": return String(localized: "Jump Hosts")
+            case "remote_file_access": return String(localized: "Remote File Access")
+            case "remote_file_path": return String(localized: "Remote File")
+            default: return String(localized: "SSH Tunnel")
+            }
+        case "ssl_config":
+            switch sub {
+            case "mode": return String(localized: "SSL Mode")
+            case "ca_certificate_path": return String(localized: "CA Certificate")
+            case "client_certificate_path": return String(localized: "Client Certificate")
+            case "client_key_path": return String(localized: "Client Key")
+            default: return String(localized: "SSL/TLS")
+            }
+        case "tunnel_command":
+            return tunnelLabel(sub) ?? verbatim(path)
+        case "additional_fields":
+            guard let id = sub else { return verbatim(path) }
+            return driverLabel(id, traits: context.traits)
+        default:
+            return verbatim(path)
+        }
+    }
+
+    private static func tunnelLabel(_ member: String?) -> String? {
+        switch member {
+        case nil: String(localized: "Tunnel Command")
+        case "method": String(localized: "Tunnel Method")
+        case "kubernetes_resource": String(localized: "Kubernetes Resource")
+        case "kubernetes_namespace": String(localized: "Kubernetes Namespace")
+        case "kubernetes_context": String(localized: "Kubernetes Context")
+        case "aws_target_kind": String(localized: "Target Kind")
+        case "aws_target": String(localized: "SSM Target")
+        case "aws_tag_key": String(localized: "Target Tag Key")
+        case "aws_tag_value": String(localized: "Target Tag Value")
+        case "aws_profile": String(localized: "AWS Profile")
+        case "aws_region": String(localized: "AWS Region")
+        default: nil
+        }
+    }
+
+    // Two rows of a record never read alike: a label that repeats also names each row's member, a technical name.
+    private static func distinctLabels(_ rows: [SyncApprovalItem.Row]) -> [SyncApprovalItem.Row] {
+        let counts = Dictionary(rows.map { ($0.label, 1) }, uniquingKeysWith: +)
+        return rows.map { row in
+            guard counts[row.label, default: 0] > 1 else { return row }
+            let member = visible(path(of: row.id).last ?? row.id)
+            return SyncApprovalItem.Row(
+                id: row.id,
+                label: String(format: String(localized: "%1$@ (%2$@)"), row.label, member),
+                from: row.from,
+                to: row.to,
+                changedOutOfSight: row.changedOutOfSight
+            )
+        }
+    }
+
+    // A key the Mac has no words for came from the pull, so it shows every character it holds, as a value does.
+    private static func verbatim(_ path: [String]) -> String {
+        visible(path.joined(separator: "."))
+    }
+
+    // Destination first, then how it signs in, then what AI may do, as the connection form orders them. The tunnel
+    // command's members follow its method, in the form's order.
+    private static func order(_ rows: [SyncApprovalItem.Row]) -> [SyncApprovalItem.Row] {
+        let known = [
+            "type", "host", "port", "database", "username", "redis_database", "additional_fields", "ssh_profile_id",
+            "ssh_config", "tunnel_command", "ssl_config", "safe_mode_level", "ai_policy"
+        ]
+        let tunnelMembers = [
+            "method", "kubernetes_resource", "kubernetes_namespace", "kubernetes_context", "aws_target_kind",
+            "aws_target", "aws_tag_key", "aws_tag_value", "aws_profile", "aws_region"
+        ]
+        func rank(_ row: SyncApprovalItem.Row) -> (Int, Int) {
+            let parts = path(of: row.id)
+            let head = parts.first.flatMap { known.firstIndex(of: $0) } ?? known.count
+            guard parts.first == "tunnel_command" else { return (head, 0) }
+            return (head, parts.count > 1 ? tunnelMembers.firstIndex(of: parts[1]) ?? tunnelMembers.count : -1)
+        }
+        return rows.enumerated().sorted { left, right in
+            let (leftRank, rightRank) = (rank(left.element), rank(right.element))
+            return leftRank == rightRank ? left.offset < right.offset : leftRank < rightRank
+        }.map(\.element)
+    }
+
+    // MARK: - Values
+
+    // Nothing to show for a new record: no value, an empty one, or a switch left off. A driver field reads by its value.
+    private static func setsSomething(_ json: String?, at path: [String], context: Context) -> Bool {
+        if path.first == "additional_fields", path.count == 2 {
+            guard let text = SyncApprovalVisibility.entryValue(json.flatMap(parse)), !text.isEmpty else { return false }
+            if case .toggle? = context.traits?.field(path[1])?.fieldType {
+                return text == "true"
+            }
+            return true
+        }
+        return setsSomething(json)
+    }
+
+    static func setsSomething(_ json: String?) -> Bool {
+        guard let json, let value = parse(json) else { return false }
+        switch value {
+        case is NSNull: return false
+        case let text as String: return !text.isEmpty
+        case let number as NSNumber where isBool(number): return number.boolValue
+        case let list as [Any]: return !list.isEmpty
+        case let object as [String: Any]: return !object.isEmpty
+        default: return true
+        }
+    }
+
+    private static func parse(_ json: String) -> Any? {
+        try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])
+    }
+
+    private static func isBool(_ number: NSNumber) -> Bool {
+        CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+
+    private static func value(_ json: String?, at path: [String], context: Context) -> SyncApprovalItem.Value {
+        if path.first == "additional_fields", path.count == 2 {
+            return driverValue(json, id: path[1], context: context)
+        }
+        guard let json, let parsed = parse(json), !(parsed is NSNull) else { return .notSet }
+        let key = path.joined(separator: "/")
+        switch parsed {
+        case let number as NSNumber where isBool(number):
+            return .text(number.boolValue ? String(localized: "On") : String(localized: "Off"))
+        case let number as NSNumber:
+            return .text(number.stringValue)
+        case let text as String:
+            return text.isEmpty ? .notSet : textValue(text, key: key, context: context)
+        case let list as [Any]:
+            return listValue(list, key: key)
+        default:
+            return code(parsed)
+        }
+    }
+
+    private static func driverValue(_ json: String?, id: String, context: Context) -> SyncApprovalItem.Value {
+        let given = SyncApprovalVisibility.entryValue(json.flatMap(parse)).flatMap { $0.isEmpty ? nil : $0 }
+        return driverValue(given, id: id, traits: context.traits)
+    }
+
+    // A driver field by the label its form gives it; a field this Mac's driver does not declare by its id.
+    static func driverLabel(_ id: String, traits: ConnectionTypeTraits?) -> String {
+        traits?.field(id)?.label ?? visible(id)
+    }
+
+    // In the words the form shows it in: a choice by its label, a switch On or Off, and a field left unset at the
+    // driver's default, which is what the form shows and the connection uses. A server or URL reads as the consent
+    // prompts name it.
+    static func driverValue(_ given: String?, id: String, traits: ConnectionTypeTraits?) -> SyncApprovalItem.Value {
+        let field = traits?.field(id)
+        if isSecret(id, value: given ?? "", field: field) {
+            return .hidden
+        }
+        guard let text = given ?? field?.defaultValue, !text.isEmpty else { return .notSet }
+        switch field?.fieldType {
+        case .dropdown(let options)?:
+            return .text(visible(options.first { $0.value == text }?.label ?? text))
+        case .toggle?:
+            return .text(text == "true" ? String(localized: "On") : String(localized: "Off"))
+        case .hostList? where namesDestination(["additional_fields", id]):
+            return .text(visible(destinations(text.split(separator: ",").map(String.init))))
+        default:
+            // A field the catalog does not know, such as one a newer build added, can still hold a URL.
+            guard namesDestination(["additional_fields", id]) || text.contains("://") else { return .text(visible(text)) }
+            let isFile = traits?.localFilePathField == .additionalField(id)
+            return .text(visible(isFile ? ConnectionDestinationText.shownFile(text) : ConnectionDestinationText.shown(text)))
+        }
+    }
+
+    // A value that names a server or a URL, which a team member may have typed with a password or token in it, or that
+    // picks where a tunnel command's session goes and whose credentials it runs with.
+    static func namesDestination(_ path: [String]) -> Bool {
+        switch path.joined(separator: "/") {
+        case "host", "database", "ssh_config/host", "ssh_config/jump_hosts", "network_options/more_hosts":
+            return true
+        case _ where path.count == 2 && path[0] == "tunnel_command":
+            return true
+        default:
+            // Attached databases are a JSON list of files, not one destination.
+            guard path.count == 2, path[0] == "additional_fields", path[1] != AttachedDatabaseList.fieldId else {
+                return false
+            }
+            return ConnectionFieldCatalog.trust(of: path[1]) == .destination
+        }
+    }
+
+    private static func destinations(_ values: [String]) -> String {
+        values.map(ConnectionDestinationText.shown).filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
+    private static func isSecret(_ id: String, value: String, field: ConnectionField?) -> Bool {
+        ConnectionFieldCatalog.trust(of: id) == .secret
+            || ConnectionSecretOptions.isSecret(key: id, value: value)
+            || field?.isSecure == true
+    }
+
+    private static func textValue(_ text: String, key: String, context: Context) -> SyncApprovalItem.Value {
+        switch key {
+        case "safe_mode_level":
+            return .text(SafeModeLevel(wireValue: text, isReadOnly: false).displayName)
+        case "ai_policy":
+            return .text(AIConnectionPolicy(rawValue: text)?.displayName ?? visible(text))
+        case "ssh_config/auth_method":
+            return .text(SSHAuthMethod(rawValue: text)?.displayName ?? visible(text))
+        case "ssh_profile_id":
+            return .text(
+                context.lookup.sshProfileName(text).map(TeamLibraryConflictText.name)
+                    ?? String(localized: "A profile not on this Mac")
+            )
+        case "host", "ssh_config/host":
+            return .text(visible(ConnectionDestinationText.shown(text)))
+        // A file driver keeps a path there, which may name a file with a `#` or `@` in it.
+        case "database" where context.traits?.connectionMode == .fileBased:
+            return .text(visible(ConnectionDestinationText.shownFile(text)))
+        case "database":
+            return .text(visible(ConnectionDestinationText.shown(text)))
+        case "tunnel_command/method":
+            return .text(tunnelMethod(text))
+        case "tunnel_command/aws_target_kind":
+            switch text {
+            case SSMTargetKind.instance.rawValue: return .text(String(localized: "Instance ID"))
+            case SSMTargetKind.tag.rawValue: return .text(String(localized: "Tag"))
+            default: return .text(visible(text))
+            }
+        default:
+            return .text(visible(text))
+        }
+    }
+
+    // The core reads only a kubectl or AWS SSM preset from a team, so any other method runs nothing on this Mac.
+    private static func tunnelMethod(_ wire: String) -> String {
+        guard let method = TunnelCommandMethod(rawValue: wire) else {
+            return String(format: String(localized: "%@ (not used from a team)"), visible(wire))
+        }
+        switch method {
+        case .kubectl, .awsSSM: return method.displayName
+        case .custom: return String(localized: "Custom Command (not used from a team)")
+        }
+    }
+
+    private static func listValue(_ list: [Any], key: String) -> SyncApprovalItem.Value {
+        if list.isEmpty {
+            return .text(String(localized: "None"))
+        }
+        if let texts = list as? [String] {
+            return .text(visible(key == "network_options/more_hosts" ? destinations(texts) : texts.joined(separator: ", ")))
+        }
+        guard let objects = list as? [[String: Any]] else { return code(list) }
+        return .lines(objects.map { object in members(of: object, key: key) })
+    }
+
+    // Every member but the item's own id, known ones first in the words their editor uses, so a change to any of them
+    // shows: the core applies the list whole.
+    private static func members(of object: [String: Any], key: String) -> String {
+        let known: [(key: String, label: String)] = key == "ssh_config/jump_hosts"
+            ? [
+                ("username", String(localized: "Username")),
+                ("host", String(localized: "Host")),
+                ("port", String(localized: "Port")),
+                ("authMethod", String(localized: "Authentication")),
+                ("privateKeyPath", String(localized: "Private Key"))
+            ]
+            : []
+        let rest = object.keys.filter { name in name != "id" && !known.contains { $0.key == name } }.sorted()
+        let pairs = known.compactMap { entry in object[entry.key].map { (entry.label, member($0, key: entry.key)) } }
+            + rest.map { name in (visible(name), member(object[name] as Any, key: name)) }
+        return pairs.map { String(format: String(localized: "%1$@: %2$@"), $0.0, $0.1) }.joined(separator: ", ")
+    }
+
+    private static func member(_ value: Any, key: String) -> String {
+        switch value {
+        case is NSNull:
+            return String(localized: "Not set")
+        case let number as NSNumber where isBool(number):
+            return number.boolValue ? String(localized: "On") : String(localized: "Off")
+        case let number as NSNumber:
+            return number.stringValue
+        case let text as String where key == "authMethod":
+            return SSHAuthMethod(rawValue: text)?.displayName ?? visible(text)
+        case let text as String where key == "host" && !text.isEmpty:
+            return visible(ConnectionDestinationText.shown(text))
+        case let text as String:
+            return text.isEmpty ? String(localized: "Empty") : visible(text)
+        default:
+            guard JSONSerialization.isValidJSONObject(value),
+                  let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
+            else { return String(localized: "Not set") }
+            return String(bytes: data, encoding: .utf8).map(visible) ?? String(localized: "Not set")
+        }
+    }
+
+    private static func code(_ value: Any) -> SyncApprovalItem.Value {
+        guard JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
+        else { return .notSet }
+        guard let json = String(bytes: data, encoding: .utf8) else { return .notSet }
+        return .code(TeamLibraryConflictText.visible(json, keepingLineBreaks: false))
+    }
+
+    private static func visible(_ text: String) -> String {
+        TeamLibraryConflictText.visible(text, keepingLineBreaks: false)
+    }
+
+    // MARK: - Intro
+
+    // A team record's pull, never the person's own devices: their changes apply with no approval (core ADR 0114). Who in
+    // the team made the change is not known here.
+    nonisolated static var intro: String {
+        String(
+            localized: """
+                These changes came from your team. They can change where a Team Library connection signs in, its \
+                Safe Mode, or its AI policy, so nothing here applies on this Mac until you approve it.
+                """
+        )
+    }
+
+    // MARK: - Counts
+
+    // The status line, the Welcome window and the sheet say it the same way. Two keys rather than inflection markup,
+    // which reads verbatim when a catalog lacks it.
+    nonisolated static func waitingLine(_ count: Int) -> String {
+        count == 1
+            ? String(localized: "1 change needs your approval")
+            : String.localizedStringWithFormat(String(localized: "%lld changes need your approval"), Int64(count))
+    }
+
+    nonisolated static func approvingLine(_ count: Int) -> String {
+        count == 1
+            ? String(localized: "Approving 1 change…")
+            : String.localizedStringWithFormat(String(localized: "Approving %lld changes…"), Int64(count))
+    }
+
+    // MARK: - Spoken
+
+    static func spoken(_ value: SyncApprovalItem.Value) -> String {
+        switch value {
+        case .text(let text), .code(let text): text
+        case .lines(let lines): lines.joined(separator: "; ")
+        case .notSet: String(localized: "Not set")
+        case .hidden: String(localized: "Hidden")
+        }
+    }
+
+    // What VoiceOver reads for one field: its label and the change, never only the new value.
+    static func spoken(_ row: SyncApprovalItem.Row) -> String {
+        guard let from = row.from else {
+            return String(format: String(localized: "%1$@: %2$@"), row.label, spoken(row.to))
+        }
+        let change = String(format: String(localized: "%1$@, from %2$@ to %3$@"), row.label, spoken(from), spoken(row.to))
+        guard row.changedOutOfSight else { return change }
+        return String(format: String(localized: "%@, changed in a part not shown"), change)
+    }
+
+    static var changedOutOfSightNote: String {
+        String(localized: "(changed in a part not shown)")
+    }
+}

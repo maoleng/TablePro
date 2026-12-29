@@ -25,16 +25,34 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
     private let appliesRowScope: Bool
     private let commentableKinds: Set<PluginExportObjectKind>
     private let cappedTables = OSAllocatedUnfairLock<[(table: String, limit: Int)]>(initialState: [])
+    private let unreadableText: UnreadableTextTally
+    // The rules a masking layer applies to these rows after they leave here.
+    private let maskingPolicy: MaskingPolicy
     // The caller reads the connection's level on the main actor, where the gate reads it.
     private let safeModeIsReadOnly: Bool
+    private let namesColumnsForStar: Bool
+    // What each table's rows are selected by, from the column reads of this run. Empty where `*` returns every column.
+    private let columnNamesForStar = OSAllocatedUnfairLock<[String: [String]]>(initialState: [:])
 
-    init(driver: DatabaseDriver, databaseType: DatabaseType, safeModeIsReadOnly: Bool = false) {
+    init(
+        driver: DatabaseDriver,
+        databaseType: DatabaseType,
+        safeModeIsReadOnly: Bool = false,
+        maskingPolicy: MaskingPolicy = .none,
+        countsUnreadableText: Bool = true
+    ) {
         self.safeModeIsReadOnly = safeModeIsReadOnly
+        self.maskingPolicy = maskingPolicy
+        // A transfer turns it off and counts only the values its column mapping writes.
+        self.unreadableText = countsUnreadableText
+            ? UnreadableTextTally(databaseType: databaseType)
+            : UnreadableTextTally(holdsUnreadableText: nil)
         let snapshot = PluginMetadataRegistry.shared.snapshot(for: databaseType)
         self.supportsCascadeDrop = snapshot?.capabilities.supportsCascadeDrop ?? false
         self.lexicalFeatures = SQLLexicalResolver.executionFeatures(for: databaseType, session: driver.sessionLexicalState)
         self.implicitSchemaName = snapshot?.schema.implicitSchemaName
         self.pagination = PaginationCapability.of(databaseType)
+        self.namesColumnsForStar = StarSelectList.canLeaveColumnsOut(databaseType)
         self.appliesRowScope = Self.canApplyRowScope(on: databaseType)
         self.commentableKinds = Self.commentableKinds(of: driver)
         self.driver = driver
@@ -65,6 +83,11 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
         cappedTables.withLock { $0 }.map { StreamRowCutWarning.text(table: $0.table, limit: $0.limit) }
     }
 
+    // One line per table whose rows held text the server sent unreadable, so the U+FFFD in their place is never silent.
+    var unreadableTextWarnings: [String] {
+        unreadableText.warnings()
+    }
+
     func streamRows(table: String, databaseName: String) -> AsyncThrowingStream<PluginStreamElement, Error> {
         PluginExportStreamElement.cells(streamExportRows(table: table, databaseName: databaseName))
     }
@@ -74,6 +97,28 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
     }
 
     func streamExportRows(table: String, databaseName: String) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
+        streamExportRows(for: PluginExportTable(
+            name: table, databaseName: databaseName, tableType: "table", schema: exportSchema(for: databaseName), kind: .table
+        ))
+    }
+
+    // The masking layer looks a table up by its bare name, so the masks the count follows are found the same way.
+    private func countingUnreadableText(
+        in rows: AsyncThrowingStream<PluginExportStreamElement, Error>,
+        of object: PluginExportTable
+    ) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
+        unreadableText.counting(
+            rows,
+            of: object,
+            rewriteFor: UnreadableTextTally.masked(by: maskingPolicy, table: object.name)
+        )
+    }
+
+    private func wholeTableRows(
+        table: String,
+        databaseName: String,
+        adding items: [String]
+    ) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
         guard let pluginDriver else {
             return AsyncThrowingStream { $0.finish(throwing: PluginExportError.exportFailed("No plugin driver available")) }
         }
@@ -90,7 +135,7 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
             )
         }
         let query = leadingRowsQuery(
-            columns: "*",
+            columns: (["*"] + items).joined(separator: ", "),
             from: qualifiedTableRef(table: table, databaseName: databaseName),
             where: nil,
             limit: nil,
@@ -106,7 +151,8 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
         from source: String,
         where condition: String?,
         limit: Int?,
-        driver: any PluginDatabaseDriver
+        driver: any PluginDatabaseDriver,
+        windowedColumns: String? = nil
     ) -> String {
         SQLRowLimitClause.select(
             columns: columns,
@@ -114,7 +160,8 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
             where: condition,
             limit: Self.rowLimit(requested: limit, pagination: pagination),
             driver: driver,
-            databaseType: dbType
+            databaseType: dbType,
+            windowedColumns: windowedColumns
         )
     }
 
@@ -143,11 +190,92 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
     }
 
     func streamExportRows(for object: PluginExportTable) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
-        let scope = object.rowScope
-        guard !scope.isUnrestricted else {
-            return streamExportRows(table: object.name, databaseName: object.databaseName)
+        streamExportRows(for: object, from: nil)
+    }
+
+    func streamRows(
+        for object: PluginExportTable,
+        excludingDescendants descendants: [PluginExportTable]?
+    ) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        let source = pluginDriver?.rowSource(
+            of: qualifiedTableRef(table: object.name, databaseName: object.databaseName),
+            excludingDescendants: descendants?.map { qualifiedTableRef(table: $0.name, databaseName: $0.databaseName) }
+        )
+        guard let source else { return streamRows(for: object) }
+        return PluginExportStreamElement.cells(streamExportRows(for: object, from: source))
+    }
+
+    private func streamExportRows(
+        for object: PluginExportTable,
+        from source: PluginRowSource?
+    ) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
+        countingUnreadableText(in: scopedRows(for: object, from: source), of: object)
+    }
+
+    private func scopedRows(
+        for object: PluginExportTable,
+        from source: PluginRowSource?
+    ) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
+        guard namesColumnsForStar, object.rowScope.columns.isEmpty, let pluginDriver else {
+            return selectedRows(for: object, from: source, columns: object.rowScope.columns)
         }
-        guard appliesRowScope else {
+        return DeferredExportRows.opening { [self] in
+            let names = try await columnsForStar(
+                of: object.name, databaseName: object.databaseName, driver: pluginDriver
+            )
+            return selectedRows(for: object, from: source, columns: names)
+        }
+    }
+
+    func readColumnsForStar(of table: String, databaseName: String) async throws {
+        guard namesColumnsForStar, let pluginDriver else { return }
+        _ = try await columnsForStar(of: table, databaseName: databaseName, driver: pluginDriver)
+    }
+
+    // A failed read fails the table's export, so no file is written with a column missing.
+    private func columnsForStar(
+        of table: String,
+        databaseName: String,
+        driver: any PluginDatabaseDriver
+    ) async throws -> [String] {
+        let key = Self.columnNamesKey(table: table, databaseName: databaseName)
+        if let known = columnNamesForStar.withLock({ $0[key] }) { return known }
+        let columns = try await driver.fetchColumns(table: table, schema: exportSchema(for: databaseName))
+        return rememberColumnNames(columns, key: key)
+    }
+
+    @discardableResult
+    private func rememberColumnNames(_ columns: [PluginColumnInfo], key: String) -> [String] {
+        let names = StarSelectList.names(over: columns) ?? []
+        columnNamesForStar.withLock { $0[key] = names }
+        return names
+    }
+
+    // The bulk read describes the permanent table where the session has a temporary one of its name, so a table with a
+    // column to name is read again alone.
+    private func rememberTablesReadByStar(_ columnsByTable: [String: [PluginColumnInfo]], databaseName: String) {
+        guard namesColumnsForStar else { return }
+        for (table, columns) in columnsByTable where StarSelectList.names(over: columns) == nil {
+            rememberColumnNames(columns, key: Self.columnNamesKey(table: table, databaseName: databaseName))
+        }
+    }
+
+    // By bytes, so two tables whose names Swift's String equates keep lists of their own.
+    private static func columnNamesKey(table: String, databaseName: String) -> String {
+        "\(CatalogName(databaseName).exactKey):\(CatalogName(table).exactKey)"
+    }
+
+    // `source` replaces the table's name after FROM, and with it the driver's own export query. No `columns` selects `*`.
+    private func selectedRows(
+        for object: PluginExportTable,
+        from source: PluginRowSource?,
+        columns selected: [String]
+    ) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
+        let scope = object.rowScope
+        if scope.isUnrestricted, source == nil, selected.isEmpty {
+            return wholeTableRows(table: object.name, databaseName: object.databaseName, adding: object.addedSelectItems)
+        }
+        guard scope.isUnrestricted || appliesRowScope else {
             let reason = String(
                 format: String(localized: "%@ cannot be narrowed to some rows or columns, because this database has no SQL."),
                 object.name
@@ -157,17 +285,21 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
         guard let pluginDriver else {
             return AsyncThrowingStream { $0.finish(throwing: PluginExportError.exportFailed("No plugin driver available")) }
         }
-        let projection = scope.columns.isEmpty
-            ? "*"
-            : scope.columns.map { driver.quoteIdentifier($0) }.joined(separator: ", ")
+        let columns = selected.isEmpty ? ["*"] : selected.map { driver.quoteIdentifier($0) }
+        let conditions = [source?.condition, scope.sanitizedFilter.nilIfEmpty].compactMap { $0 }
+        let aliased = SQLRowLimitClause.distinctlyNamedList(selected, quote: driver.quoteIdentifier)
         let query = leadingRowsQuery(
-            columns: projection,
-            from: qualifiedTableRef(table: object.name, databaseName: object.databaseName),
-            where: scope.sanitizedFilter.nilIfEmpty,
+            columns: (columns + object.addedSelectItems).joined(separator: ", "),
+            from: source?.from ?? qualifiedTableRef(table: object.name, databaseName: object.databaseName),
+            where: conditions.count > 1
+                ? conditions.map { "(\(SQLRowLimitClause.closedCondition($0)))" }.joined(separator: " AND ")
+                : conditions.first,
             limit: scope.rowLimit,
-            driver: pluginDriver
+            driver: pluginDriver,
+            windowedColumns: aliased.map { ([$0] + object.addedSelectItems).joined(separator: ", ") }
         )
-        return streamLeadingRows(query: query, table: object.name)
+        let rows = streamLeadingRows(query: query, table: object.name)
+        return aliased == nil ? rows : ExportHeaderNaming.naming(selected, adding: object.addedSelectItems.count, in: rows)
     }
 
     func fetchTableDDL(table: String, databaseName: String) async throws -> String {
@@ -204,36 +336,51 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
         return try await pluginDriver.fetchApproximateRowCount(table: table, schema: schema)
     }
 
+    // Nil when the driver has no schema-wide read; a table the catalog holds no estimate for is absent.
+    func fetchBulkApproximateRowCounts(databaseName: String) async throws -> [String: Int]? {
+        guard let pluginDriver, pluginDriver.providesBulkTableMetadataFetch else { return nil }
+        let metadata = try await pluginDriver.fetchAllTableMetadata(schema: exportSchema(for: databaseName))
+        return metadata.compactMapValues { entry in
+            entry.rowCount.map { Int(clamping: $0) }
+        }
+    }
+
     func fetchDependentSequences(table: String, databaseName: String) async throws -> [PluginSequenceInfo] {
         let schema = exportSchema(for: databaseName)
-        let sequences: [(name: String, ddl: String)]
-        if let pluginDriver {
-            sequences = try await pluginDriver.fetchDependentSequences(table: table, schema: schema)
-        } else {
-            sequences = try await driver.fetchDependentSequences(forTable: table, schema: schema)
+        guard let pluginDriver else {
+            return try await driver.fetchDependentSequences(forTable: table, schema: schema)
+                .map { PluginSequenceInfo(name: $0.name, ddl: $0.ddl) }
         }
-        return sequences.map { PluginSequenceInfo(name: $0.name, ddl: $0.ddl) }
+        return try await pluginDriver.fetchDependentSequencesForExport(table: table, schema: schema)
     }
 
     func fetchDependentTypes(table: String, databaseName: String) async throws -> [PluginEnumTypeInfo] {
         let schema = exportSchema(for: databaseName)
-        let types: [(name: String, labels: [String])]
-        if let pluginDriver {
-            types = try await pluginDriver.fetchDependentTypes(table: table, schema: schema)
-        } else {
-            types = try await driver.fetchDependentTypes(forTable: table, schema: schema)
+        guard let pluginDriver else {
+            return try await driver.fetchDependentTypes(forTable: table, schema: schema)
+                .map { PluginEnumTypeInfo(name: $0.name, labels: $0.labels) }
         }
-        return types.map { PluginEnumTypeInfo(name: $0.name, labels: $0.labels) }
+        return try await pluginDriver.fetchDependentTypesForExport(table: table, schema: schema)
     }
 
     func fetchColumns(table: String, databaseName: String) async throws -> [PluginColumnInfo] {
         guard let pluginDriver else { return [] }
-        return try await pluginDriver.fetchColumns(table: table, schema: exportSchema(for: databaseName))
+        let columns = try await pluginDriver.fetchColumns(table: table, schema: exportSchema(for: databaseName))
+        if namesColumnsForStar {
+            rememberColumnNames(columns, key: Self.columnNamesKey(table: table, databaseName: databaseName))
+        }
+        return columns
+    }
+
+    func valueTypeExpression(for column: PluginColumnInfo) -> String? {
+        driver.valueTypeExpression(forColumn: column.name, typeName: column.typeNameForClassification)
     }
 
     func fetchAllColumns(databaseName: String) async throws -> [String: [PluginColumnInfo]] {
         guard let pluginDriver else { return [:] }
-        return try await pluginDriver.fetchAllColumnsForExport(schema: exportSchema(for: databaseName))
+        let columns = try await pluginDriver.fetchAllColumnsForExport(schema: exportSchema(for: databaseName))
+        rememberTablesReadByStar(columns, databaseName: databaseName)
+        return columns
     }
 
     func fetchForeignKeys(table: String, databaseName: String) async throws -> [PluginForeignKeyInfo] {
@@ -264,6 +411,16 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
         return try await pluginDriver.fetchAllIndexDDL(schema: exportSchema(for: databaseName))
     }
 
+    func fetchAllTableDDL(databaseName: String) async throws -> [String: String] {
+        guard let pluginDriver else { return [:] }
+        return try await pluginDriver.fetchAllTableDDL(schema: exportSchema(for: databaseName))
+    }
+
+    func fetchAllTableInheritance(databaseName: String) async throws -> [String: PluginTableInheritance] {
+        guard let pluginDriver else { return [:] }
+        return try await pluginDriver.fetchAllTableInheritance(schema: exportSchema(for: databaseName))
+    }
+
     func fetchAllCommentDDL(databaseName: String) async throws -> [String: [String]] {
         guard let pluginDriver else { return [:] }
         return try await pluginDriver.fetchAllCommentDDL(schema: exportSchema(for: databaseName))
@@ -282,6 +439,11 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
     func fetchIndexDDL(table: String, databaseName: String) async throws -> [String] {
         guard let pluginDriver else { return [] }
         return try await pluginDriver.fetchIndexDDL(table: table, schema: exportSchema(for: databaseName))
+    }
+
+    func fetchForeignKeyDDL(table: String, databaseName: String) async throws -> [String]? {
+        guard let pluginDriver else { return nil }
+        return try await pluginDriver.fetchForeignKeyDDL(table: table, schema: exportSchema(for: databaseName))
     }
 
     func fetchCommentDDL(table: String, databaseName: String) async throws -> [String] {
@@ -318,30 +480,25 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
         case .table, .foreignTable:
             return try await pluginDriver.fetchTableDDL(table: object.name, schema: schema)
         case .view:
-            return try await pluginDriver.fetchViewDefinition(view: object.name, schema: schema)
+            return try await pluginDriver.fetchViewDefinitionForExport(view: object.name, schema: schema)
         case .materializedView:
             // No fallback to `fetchTableDDL`: on several engines it answers a materialized view with a `CREATE TABLE`,
             // and the dump restored an empty table where the view had been.
-            return try await pluginDriver.fetchViewDefinition(view: object.name, schema: schema)
+            return try await pluginDriver.fetchViewDefinitionForExport(view: object.name, schema: schema)
         case .routine:
             let routine = try await matchedRoutine(object, schema: schema)
-            return try await pluginDriver.fetchRoutineDDL(routine)
+            return try await pluginDriver.fetchRoutineDDLForExport(routine)
         case .trigger:
             let trigger = try await matchedTrigger(object, schema: schema)
-            return try await pluginDriver.fetchTriggerDDL(trigger)
+            return try await pluginDriver.fetchTriggerDDLForExport(trigger)
         case .event:
             let event = try await matchedEvent(object, schema: schema)
             return try await pluginDriver.fetchEventDDL(event)
         case .sequence:
-            guard let sequence = try await cachedSequences(schema: schema, databaseName: object.databaseName)
-                .first(where: { $0.name == object.name })
-            else {
-                throw PluginObjectSourceError.unsupported(object.name)
-            }
-            return sequence.ddl
+            return try await matchedSequence(object, schema: schema).ddl
         case .userType:
             guard let type = try await cachedUserTypes(schema: schema, databaseName: object.databaseName)
-                .first(where: { $0.name == object.name })
+                .first(where: { CatalogName.same($0.name, object.name) })
             else {
                 throw PluginObjectSourceError.unsupported(object.name)
             }
@@ -353,6 +510,11 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
         default:
             throw PluginObjectSourceError.unsupported(object.name)
         }
+    }
+
+    func fetchSequence(_ object: PluginExportTable) async throws -> PluginSequenceInfo? {
+        guard pluginDriver != nil, object.kind == .sequence else { return nil }
+        return try await matchedSequence(object, schema: exportSchema(for: object.databaseName))
     }
 
     // Matched the way `fetchObjectDDL` matches, so the settings wrap the definition the dump writes.
@@ -379,8 +541,8 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
         let kind = Self.routineKind(of: object)
         guard let routine = try await cachedRoutines(schema: schema, databaseName: object.databaseName)
             .first(where: { candidate in
-                candidate.name == object.name
-                    && (candidate.argumentSignature ?? "") == (object.identity ?? "")
+                CatalogName.same(candidate.name, object.name)
+                    && CatalogName.same(candidate.argumentSignature ?? "", object.identity ?? "")
                     && (kind == nil || candidate.kind == kind)
             })
         else {
@@ -391,7 +553,9 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
 
     private func matchedTrigger(_ object: PluginExportTable, schema: String?) async throws -> PluginTriggerInfo {
         guard let trigger = try await cachedTriggers(schema: schema, databaseName: object.databaseName)
-            .first(where: { $0.name == object.name && $0.table == object.parentTable })
+            .first(where: {
+                CatalogName.same($0.name, object.name) && CatalogName.same($0.table, object.parentTable)
+            })
         else {
             throw PluginObjectSourceError.unsupported(object.name)
         }
@@ -400,11 +564,20 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
 
     private func matchedEvent(_ object: PluginExportTable, schema: String?) async throws -> PluginEventInfo {
         guard let event = try await cachedEvents(schema: schema, databaseName: object.databaseName)
-            .first(where: { $0.name == object.name })
+            .first(where: { CatalogName.same($0.name, object.name) })
         else {
             throw PluginObjectSourceError.unsupported(object.name)
         }
         return event
+    }
+
+    private func matchedSequence(_ object: PluginExportTable, schema: String?) async throws -> PluginSequenceInfo {
+        guard let sequence = try await cachedSequences(schema: schema, databaseName: object.databaseName)
+            .first(where: { CatalogName.same($0.name, object.name) })
+        else {
+            throw PluginObjectSourceError.unsupported(object.name)
+        }
+        return sequence
     }
 
     // MARK: - Session Scope
@@ -421,12 +594,7 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
     // separates two principals of one name.
     func fetchGrantStatements(principal: String, host: String?) async throws -> [String] {
         guard let management = pluginDriver as? any PluginPrincipalManagement else { return [] }
-        let ref = PluginPrincipalRef(name: principal, host: host)
-        let grants = try await management.fetchGrants(for: ref)
-        guard !grants.isEmpty else { return [] }
-        return management.generateGrantSQL(
-            changeSet: PluginPrincipalChangeSet(principal: ref, grantsToAdd: grants)
-        ) ?? []
+        return try await management.fetchGrantStatementsForExport(for: PluginPrincipalRef(name: principal, host: host))
     }
 
     // The owner Compare & Sync saves its scripts with, so a dump ends an Oracle unit on a `/` line and wraps a MySQL
@@ -535,5 +703,40 @@ final class ExportDataSourceAdapter: PluginExportDataSource, @unchecked Sendable
         mapped.exportDocuments = result.exportDocuments
         mapped.absentCells = result.absentCells
         return mapped
+    }
+}
+
+// A window that aliased a repeated column reads it under the alias, so the header names the columns as chosen. The items
+// a format added after them keep their own aliases.
+// One consumer reads an export stream, so one call at a time reaches the iterator.
+final class ExportHeaderNaming: @unchecked Sendable {
+    private var iterator: AsyncThrowingStream<PluginExportStreamElement, Error>.AsyncIterator
+    private let names: [String]
+    private let addedCount: Int
+
+    private init(_ upstream: AsyncThrowingStream<PluginExportStreamElement, Error>, names: [String], addedCount: Int) {
+        self.iterator = upstream.makeAsyncIterator()
+        self.names = names
+        self.addedCount = addedCount
+    }
+
+    static func naming(
+        _ names: [String],
+        adding addedCount: Int = 0,
+        in upstream: AsyncThrowingStream<PluginExportStreamElement, Error>
+    ) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
+        let naming = ExportHeaderNaming(upstream, names: names, addedCount: addedCount)
+        return AsyncThrowingStream(unfolding: { try await naming.next() })
+    }
+
+    private func next() async throws -> PluginExportStreamElement? {
+        guard let element = try await iterator.next() else { return nil }
+        guard case .header(let header) = element, header.columns.count == names.count + addedCount else { return element }
+        var named = PluginStreamHeader(
+            columns: names + header.columns.suffix(addedCount), columnTypeNames: header.columnTypeNames, estimatedRowCount: header.estimatedRowCount
+        )
+        named.columnOrigins = header.columnOrigins
+        named.rowLimit = header.rowLimit
+        return .header(named)
     }
 }

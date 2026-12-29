@@ -13,7 +13,7 @@ struct ConnectionTypeTraits: Sendable {
         var supportsOpportunisticTLS = true
         var tlsImpliedPorts: [Int] = []
         var modeWhenTLSEnabled: SSLMode = .required
-        var supportsPerConnectionCertificatePaths = true
+        var supportsClientCertificates = true
         var verifiesServerWithSystemTrust = false
         var supportsClientKeyPassphrase = false
         var note = ""
@@ -32,7 +32,7 @@ struct ConnectionTypeTraits: Sendable {
         }
 
         func requiresCACertificate(for mode: SSLMode) -> Bool {
-            guard mode == .verifyCa || mode == .verifyIdentity, supportsPerConnectionCertificatePaths else { return false }
+            guard mode == .verifyCa || mode == .verifyIdentity else { return false }
             return mode == .verifyCa || !verifiesServerWithSystemTrust
         }
     }
@@ -47,6 +47,8 @@ struct ConnectionTypeTraits: Sendable {
     var hidesBuiltInPassword = false
     var showsBuiltInDatabaseField = true
     var containerEntityName = String(localized: "Database")
+    // An example of a name on the server, so it keeps the engine's English word.
+    var databasePrompt = String(format: String(localized: "%@_name"), "database")
     var fileExtensions: [String] = []
     var newDatabaseFileExtensions: [String] = []
     var localFilePathField: LocalFilePathField?
@@ -62,6 +64,7 @@ struct ConnectionTypeTraits: Sendable {
     var supportsCloudSQLProxy = false
     var supportsRemoteDatabaseFile = false
     var supportsRemoteDatabaseSession = false
+    var takesFileEncryptionKey = false
     var serverEndpointFields: ServerEndpointFields?
     var ssl = SSLTraits()
     var isEngineReadOnly = false
@@ -117,6 +120,10 @@ struct ConnectionTypeTraits: Sendable {
             switchesDatabases: pluginManager.supportsDatabaseSwitching(for: type)
         )
         traits.containerEntityName = pluginManager.containerEntityName(for: type)
+        traits.databasePrompt = String(
+            format: String(localized: "%@_name"),
+            pluginManager.declaredContainerEntityName(for: type).lowercased()
+        )
         traits.fileExtensions = pluginManager.fileExtensions(for: type)
         traits.newDatabaseFileExtensions = pluginManager.newDatabaseFileExtensions(for: type)
         traits.localFilePathField = pluginManager.localFilePathField(for: type)
@@ -132,11 +139,12 @@ struct ConnectionTypeTraits: Sendable {
         traits.supportsCloudSQLProxy = type.supportsCloudSQLProxy
         traits.supportsRemoteDatabaseFile = pluginManager.supportsRemoteDatabaseFile(for: type)
         traits.supportsRemoteDatabaseSession = pluginManager.supportsRemoteDatabaseSession(for: type)
+        traits.takesFileEncryptionKey = pluginManager.takesFileEncryptionKey(for: type)
         traits.serverEndpointFields = snapshot?.capabilities.serverEndpointFields
         traits.ssl = sslTraits(for: type, pluginManager: pluginManager)
         traits.isEngineReadOnly = pluginManager.isEngineReadOnly(for: type)
         traits.manualCommitAvailable = ManualCommit.isAvailable(for: type)
-        traits.supportsBinaryInlineLimit = pluginManager.binaryLengthFunction(for: type) != nil
+        traits.supportsBinaryInlineLimit = pluginManager.largeValueFunctions(for: type) != nil
         traits.supportsIdentifierCase = type.identifierRules != nil
         traits.storedSecureFieldIds = pluginManager.secureConnectionFieldIds(for: type)
         return traits
@@ -157,7 +165,7 @@ struct ConnectionTypeTraits: Sendable {
         ssl.supportsOpportunisticTLS = type.supportsOpportunisticTLS
         ssl.tlsImpliedPorts = type.tlsImpliedPorts
         ssl.modeWhenTLSEnabled = type.sslModeWhenTLSEnabled
-        ssl.supportsPerConnectionCertificatePaths = type.supportsPerConnectionCertificatePaths
+        ssl.supportsClientCertificates = type.supportsClientCertificates
         ssl.verifiesServerWithSystemTrust = type.verifiesServerWithSystemTrust
         ssl.supportsClientKeyPassphrase = type.supportsClientKeyPassphrase
         ssl.note = type.sslPaneTooltip

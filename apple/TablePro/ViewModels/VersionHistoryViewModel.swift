@@ -46,7 +46,6 @@ internal final class VersionHistoryViewModel: ObservableObject {
     @Published private(set) var detailState: DetailState = .empty
     @Published private(set) var isRestoring = false
     @Published var displayMode: DisplayMode = .changes
-    @Published var diffLayout: TextDiffLayout = .split
     @Published var selection: VersionHistoryReference? {
         didSet {
             guard selection != oldValue else { return }
@@ -143,6 +142,11 @@ internal final class VersionHistoryViewModel: ObservableObject {
         } catch {
             reportRestoreFailure(error.localizedDescription)
         }
+    }
+
+    func retryDetail() {
+        guard case .failed = detailState else { return }
+        loadDetail()
     }
 
     private func loadDetail() {

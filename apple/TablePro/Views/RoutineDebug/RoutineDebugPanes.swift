@@ -18,7 +18,11 @@ internal struct RoutineDebugVariablesView: View {
     var body: some View {
         RoutineDebugPane(title: String(localized: "Variables")) {
             if rows.isEmpty {
-                UnavailableStateView(String(localized: "No Variables"), systemImage: "list.bullet.rectangle")
+                UnavailableStateView(
+                    String(localized: "No Variables"),
+                    systemImage: "list.bullet.rectangle",
+                    description: Text(String(localized: "Variables appear when the routine stops at a breakpoint."))
+                )
             } else {
                 Table(rows) {
                     TableColumn(String(localized: "Name")) { row in
@@ -37,6 +41,7 @@ internal struct RoutineDebugVariablesView: View {
                     }
                     .width(min: 50, ideal: 100)
                 }
+                .accessibilityLabel(String(localized: "Variables"))
             }
         }
     }
@@ -68,7 +73,11 @@ internal struct RoutineDebugCallStackView: View {
     var body: some View {
         RoutineDebugPane(title: String(localized: "Call Stack")) {
             if controller.frames.isEmpty {
-                UnavailableStateView(String(localized: "No Call Stack"), systemImage: "square.stack.3d.up")
+                UnavailableStateView(
+                    String(localized: "No Call Stack"),
+                    systemImage: "square.stack.3d.up",
+                    description: Text(String(localized: "The calls that led here appear while the routine is paused."))
+                )
             } else {
                 // The previous pause's stack stays in view, dimmed, until the new one arrives.
                 List(controller.frames.map(Row.init(frame:)), selection: selection) { row in
@@ -82,6 +91,7 @@ internal struct RoutineDebugCallStackView: View {
                     }
                 }
                 .listStyle(.inset)
+                .accessibilityLabel(String(localized: "Call Stack"))
                 .disabled(!controller.stackIsCurrent)
             }
         }
@@ -113,7 +123,11 @@ internal struct RoutineDebugOutputView: View {
                     DataGridView(model: grid.model)
                 }
             } else if controller.outputLines.isEmpty {
-                UnavailableStateView(String(localized: "No Output"), systemImage: "text.alignleft")
+                UnavailableStateView(
+                    String(localized: "No Output"),
+                    systemImage: "text.alignleft",
+                    description: Text(String(localized: "Notices the routine raises appear here."))
+                )
             } else {
                 outputLines
             }

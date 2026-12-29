@@ -13,7 +13,7 @@ ZERO = "0" * 40
 
 SEED = [
     "apple/TablePro/App.swift",
-    "apple/Plugins/OracleDriverPlugin/OraclePlugin.swift",
+    "apple/Plugins/KafkaDriverPlugin/KafkaPlugin.swift",
     "apple/Packages/TableProCore/Sources/Core.swift",
     "apple/CHANGELOG.md",
     "README.md",
@@ -67,13 +67,15 @@ class DetectChangedPathsTests(unittest.TestCase):
         return out
 
     def test_unknown_suite_exits_2(self):
-        self.assertEqual(self.detect("android")[0], 2)
+        self.assertEqual(self.detect("solaris")[0], 2)
 
     def test_linux_runs_on_the_linux_tree_and_what_its_jobs_read(self):
         for path in [
             "linux/crates/app/src/main.rs",
             "linux/meson.build",
             ".github/workflows/build-linux.yml",
+            ".github/actions/setup-ghostty-vt/action.yml",
+            "scripts/ghostty-vt/fetch.sh",
         ]:
             with self.subTest(path=path):
                 self.assertEqual(self.verdict_after("linux", path), "true")
@@ -104,6 +106,7 @@ class DetectChangedPathsTests(unittest.TestCase):
             "linux/po/LINGUAS",
             ".github/workflows/linux-packages.yml",
             ".github/actions/linux-package-disk/action.yml",
+            "core/crates/ghostty-vt-sys/ghostty-vt.lock",
         ]:
             with self.subTest(path=path):
                 self.assertEqual(self.verdict_after("packages", path), "true")
@@ -123,6 +126,46 @@ class DetectChangedPathsTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.verdict_after("packages", path), "false")
 
+    def test_zig_packages_run_on_the_zig_packaging_and_what_builds_with_it(self):
+        for path in [
+            "linux/build-aux/zig/zig0.17.spec",
+            "linux/build-aux/zig/debian/rules",
+            "linux/build-aux/zig/zig.lock",
+            "linux/build-aux/packaging/build-deb.sh",
+            "linux/build-aux/packaging/build-rpm.sh",
+            "linux/build-aux/packaging/smoke-test.sh",
+            "linux/build-aux/packaging/release-matrix.json",
+            "linux/build-aux/packaging/make-sources.sh",
+            "linux/build-aux/packaging/make-dist.sh",
+            "linux/build-aux/packaging/build-source.sh",
+            ".github/actions/linux-package-disk/action.yml",
+            "linux/build-aux/debian/control",
+            "linux/build-aux/debian/rules",
+            "linux/build-aux/rpm/tablepro.spec",
+            "linux/crates/app/meson.build",
+            "linux/crates/app/Cargo.toml",
+            "linux/meson.options",
+            ".github/workflows/linux-zig-packages.yml",
+            ".github/workflows/linux-packages.yml",
+            "core/crates/ghostty-vt-sys/ghostty-vt.lock",
+            "core/crates/ghostty-vt-sys/build.rs",
+            "core/crates/ghostty-vt-sys/Cargo.toml",
+            "core/crates/terminal/Cargo.toml",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict_after("zig-packages", path), "true")
+        for path in [
+            "linux/build-aux/flatpak/app.tablepro.TablePro.json",
+            "linux/build-aux/about/bundled/ghostty-vt-sys/manifest.json",
+            "linux/build-aux/zig/README.md",
+            "core/crates/terminal/src/lib.rs",
+            "Cargo.lock",
+            "Cargo.toml",
+            ".github/workflows/build-linux.yml",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict_after("zig-packages", path), "false")
+
     def test_linux_deps_run_on_toolchain_dependency_and_manifest_changes(self):
         for path in [
             "Cargo.toml",
@@ -133,6 +176,7 @@ class DetectChangedPathsTests(unittest.TestCase):
             "linux/crates/platform/Cargo.toml",
             "linux/build-aux/flatpak/app.tablepro.TablePro.Devel.json",
             "linux/build-aux/debian/control",
+            "linux/build-aux/packaging/add-ppa.sh",
             "linux/build-aux/packaging/add-rust-toolchain-ppa.sh",
             ".github/workflows/build-linux.yml",
         ]:
@@ -153,9 +197,20 @@ class DetectChangedPathsTests(unittest.TestCase):
             "apple/Packages/TableProFFI/Package.swift",
             "apple/scripts/build-core.sh",
             "apple/scripts/lib/deployment-target.sh",
+            "apple/scripts/lib/system-sqlite.sh",
+            "apple/scripts/update-core-licenses.sh",
+            "apple/scripts/about/core-crates.txt.hbs",
+            "apple/TablePro/Resources/ThirdPartyLicenses/texts/tablepro-core-crates.txt",
+            "linux/about.toml",
+            "linux/build-aux/about/fallbacks.hbs",
+            "linux/build-aux/packaging/crate_notices.py",
             "apple/project.yml",
             "scripts/ci/start-windows-sshd.ps1",
             ".github/workflows/core.yml",
+            ".github/actions/setup-ghostty-vt/action.yml",
+            "scripts/ghostty-vt/fetch.sh",
+            "scripts/ghostty-vt/fetch.ps1",
+            "scripts/ghostty-vt/build-prefix.sh",
         ]:
             with self.subTest(path=path):
                 self.assertEqual(self.verdict_after("core", path), "true")
@@ -188,11 +243,6 @@ class DetectChangedPathsTests(unittest.TestCase):
     def test_linux_skips_the_apple_apps(self):
         for path in ["apple/TablePro/App.swift", "apple/TableProMobile/App.swift", "apple/Plugins/Shared/Timeout.swift",
                      "apple/CHANGELOG.md", ".github/workflows/macos-tests.yml"]:
-            with self.subTest(path=path):
-                self.assertEqual(self.verdict_after("linux", path), "false")
-
-    def test_linux_skips_the_shared_doc_scripts(self):
-        for path in ["scripts/check-banned-words.sh", "scripts/banned-words.txt"]:
             with self.subTest(path=path):
                 self.assertEqual(self.verdict_after("linux", path), "false")
 
@@ -230,7 +280,6 @@ class DetectChangedPathsTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.verdict_after("linux", path), "true")
                 self.assertEqual(self.verdict_after("linux-docs", path), "true")
-                self.assertEqual(self.verdict_after("macos", path), "false")
         self.assertEqual(self.verdict_after("linux", "core/AGENTS.md"), "false")
         self.assertEqual(self.verdict_after("linux-docs", "core/docs/decisions/0001-shared-core.md"), "true")
 
@@ -246,7 +295,6 @@ class DetectChangedPathsTests(unittest.TestCase):
         ]:
             with self.subTest(path=path):
                 self.assertEqual(self.verdict_after("linux", path), "true")
-                self.assertEqual(self.verdict_after("macos", path), "false")
         self.assertEqual(self.verdict_after("linux", "apple/Packages/TableProCore/Package.toml"), "false")
 
     def test_linux_docs_runs_on_every_linux_path(self):
@@ -269,7 +317,16 @@ class DetectChangedPathsTests(unittest.TestCase):
         ]:
             with self.subTest(path=path):
                 self.assertEqual(self.verdict_after("windows", path), "true")
-                self.assertEqual(self.verdict_after("macos", path), "false")
+
+    def test_windows_runs_on_the_terminal_library_s_build(self):
+        for path in [
+            ".github/actions/setup-ghostty-vt/action.yml",
+            "scripts/ghostty-vt/fetch.sh",
+            "scripts/ghostty-vt/fetch.ps1",
+            "scripts/ghostty-vt/build-prefix.sh",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict_after("windows", path), "true")
 
     def test_windows_runs_on_every_core_crate_and_the_workspace_files(self):
         for path in [
@@ -282,7 +339,6 @@ class DetectChangedPathsTests(unittest.TestCase):
         ]:
             with self.subTest(path=path):
                 self.assertEqual(self.verdict_after("windows", path), "true")
-                self.assertEqual(self.verdict_after("macos", path), "false")
 
     def test_windows_skips_the_other_apps_markdown_and_other_tool_settings(self):
         for path in [
@@ -301,6 +357,48 @@ class DetectChangedPathsTests(unittest.TestCase):
         ]:
             with self.subTest(path=path):
                 self.assertEqual(self.verdict_after("windows", path), "false")
+
+    def test_android_runs_on_its_app_and_the_core_it_links(self):
+        for path in [
+            "android/settings.gradle.kts",
+            "android/gradle/libs.versions.toml",
+            "android/app/src/main/kotlin/app/tablepro/MainActivity.kt",
+            "android/ci/junit-cases.py",
+            "core/crates/ffi/src/android.rs",
+            "core/crates/ffi/uniffi.toml",
+            "core/crates/bindgen/Cargo.toml",
+            "core/crates/drivers/postgres/src/lib.rs",
+            "core/crates/drivers/sqlite/src/lib.rs",
+            "core/crates/sqlcipher-sys/build.rs",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            ".editorconfig",
+            ".github/workflows/android.yml",
+            ".github/actions/setup-android/action.yml",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict_after("android", path), "true")
+
+    def test_android_skips_the_other_apps_the_engines_it_leaves_out_and_markdown(self):
+        for path in [
+            "android/AGENTS.md",
+            "android/changelog.d/5800.added.md",
+            "android/docs/decisions/0001-toolchain.md",
+            "apple/TablePro/App.swift",
+            "linux/crates/app/src/main.rs",
+            "windows/TablePro.slnx",
+            "core/AGENTS.md",
+            "core/crates/drivers/duckdb/src/lib.rs",
+            "core/crates/drivers/oracle/Cargo.toml",
+            "core/crates/drivers/postgres/tests/integration/main.rs",
+            "core/crates/ffi/tests/encrypted_file.rs",
+            "core/crates/terminal/src/lib.rs",
+            "core/crates/keys/vectors/encoding.json",
+            "deny.toml",
+            ".github/workflows/core.yml",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict_after("android", path), "false")
 
     def test_the_ffi_crate_also_runs_the_linux_suite(self):
         self.assertEqual(self.verdict_after("linux", "core/crates/ffi/src/lib.rs"), "true")
@@ -326,8 +424,8 @@ class DetectChangedPathsTests(unittest.TestCase):
         spec.write_text("sources:\n  - path: ../Packages/TableProCore\n", encoding="utf-8")
         self.seed = self.commit([])
         for suite in [
-            "macos", "plugins", "ios", "oracle", "hana", "release", "swiftlint", "linux", "linux-docs", "linux-deps",
-            "packages", "core", "windows",
+            "macos", "macos-ui", "plugins", "ios", "hana", "release", "swiftlint", "linux", "linux-docs", "linux-deps",
+            "packages", "zig-packages", "core", "windows", "android",
         ]:
             with self.subTest(suite=suite):
                 self.assertEqual(self.verdict_after(suite, ".github/workflows/ci.yml"), "true")
@@ -342,7 +440,8 @@ class DetectChangedPathsTests(unittest.TestCase):
     def test_release_runs_on_what_the_release_build_reads(self):
         for path in [
             "apple/TablePro/App.swift",
-            "apple/Plugins/OracleDriverPlugin/OraclePlugin.swift",
+            "apple/TableProDockTile/TableProDockTile.swift",
+            "apple/Plugins/KafkaDriverPlugin/KafkaPlugin.swift",
             "apple/Plugins/TableProPluginKit/PluginKit.swift",
             "apple/Packages/TableProCore/Sources/Core.swift",
             "apple/Packages/TableProCore/Package.swift",
@@ -393,6 +492,8 @@ class DetectChangedPathsTests(unittest.TestCase):
     def test_macos_keeps_its_test_folders_and_ignores_the_release_workflow(self):
         self.assertEqual(self.verdict_after("macos", "apple/TableProTests/AppTests.swift"), "true")
         self.assertEqual(self.verdict_after("macos", "apple/Plugins/MySQLDriverTests/MySQLTests.swift"), "true")
+        self.assertEqual(self.verdict_after("macos", "apple/TableProDockTile/TableProDockTile.swift"), "true")
+        self.assertEqual(self.verdict_after("macos-ui", "apple/TableProDockTile/TableProDockTile.swift"), "true")
         self.assertEqual(self.verdict_after("macos", ".github/workflows/nightly.yml"), "false")
         self.assertEqual(self.verdict_after("macos", "apple/scripts/release/build.sh"), "false")
 
@@ -406,17 +507,27 @@ class DetectChangedPathsTests(unittest.TestCase):
                 self.assertEqual(self.verdict_after(suite, "apple/scripts/localization.py"), "true")
                 self.assertEqual(self.verdict_after(suite, "apple/scripts/test_localization.py"), "false")
 
+    def test_ios_runs_on_the_simulator_script_its_job_calls(self):
+        spec = self.repo / "apple/TableProMobile/project.yml"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("sources:\n  - path: ../Packages/TableProCore\n", encoding="utf-8")
+        self.seed = self.commit([])
+        self.assertEqual(self.verdict_after("ios", "apple/scripts/ci/boot-ios-simulator.py"), "true")
+        self.assertEqual(self.verdict_after("ios", "apple/scripts/ci/test_boot_ios_simulator.py"), "false")
+        self.assertEqual(self.verdict_after("macos", "apple/scripts/ci/boot-ios-simulator.py"), "false")
+
     def test_ios_and_linux_run_on_the_function_names_both_apps_share(self):
         spec = self.repo / "apple/TableProMobile/project.yml"
         spec.parent.mkdir(parents=True)
         spec.write_text("sources:\n  - path: ../Packages/TableProCore\n", encoding="utf-8")
         self.seed = self.commit([])
-        shared = "core/crates/core/tests/fixtures/state_changing_functions.json"
-        for suite in ["ios", "linux"]:
-            with self.subTest(suite=suite):
-                self.assertEqual(self.verdict_after(suite, shared), "true")
+        for name in ["state_changing_functions", "outside_reach"]:
+            shared = f"core/crates/core/tests/fixtures/{name}.json"
+            for suite in ["ios", "linux"]:
+                with self.subTest(name=name, suite=suite):
+                    self.assertEqual(self.verdict_after(suite, shared), "true")
+            self.assertEqual(self.verdict_after("macos", shared), "false")
         self.assertEqual(self.verdict_after("ios", "core/crates/core/tests/fixtures/other.json"), "false")
-        self.assertEqual(self.verdict_after("macos", shared), "false")
 
     def test_both_apple_suites_and_linux_run_on_the_script_corpus_the_core_shares(self):
         spec = self.repo / "apple/TableProMobile/project.yml"
@@ -434,8 +545,202 @@ class DetectChangedPathsTests(unittest.TestCase):
         for suite in ["macos", "release", "shipped", "linux", "core"]:
             with self.subTest(suite=suite):
                 self.assertEqual(self.verdict_after(suite, catalog), "true")
-        self.assertEqual(self.verdict_after("macos", "core/crates/mcp/src/lib.rs"), "false")
         self.assertEqual(self.verdict_after("plugins", catalog), "false")
+
+    def test_the_apple_apps_run_on_the_core_they_link(self):
+        spec = self.repo / "apple/TableProMobile/project.yml"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("sources:\n  - path: ../Packages/TableProCore\n", encoding="utf-8")
+        self.seed = self.commit([])
+        for path in [
+            "core/crates/ffi/src/lib.rs",
+            "core/crates/ffi/uniffi.toml",
+            "core/crates/account/src/lib.rs",
+            "core/crates/storage/Cargo.toml",
+            "core/crates/bindgen/src/main.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "apple/scripts/build-core.sh",
+            "apple/scripts/lib/system-sqlite.sh",
+        ]:
+            for suite in ["macos", "ios", "release", "shipped"]:
+                with self.subTest(path=path, suite=suite):
+                    self.assertEqual(self.verdict_after(suite, path), "true")
+
+    def test_the_ui_plan_skips_a_change_to_the_core_alone(self):
+        for path in [
+            "core/crates/ffi/src/lib.rs",
+            "core/crates/core/tests/fixtures/sql_script_corpus.json",
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict_after("macos", path), "true")
+                self.assertEqual(self.verdict_after("macos-ui", path), "false")
+
+    def test_the_ui_plan_runs_on_the_app_and_its_build(self):
+        for path in [
+            "apple/TablePro/App.swift",
+            "apple/TableProUITests/LaunchTests.swift",
+            "apple/Plugins/MySQLDriverPlugin/MySQL.swift",
+            "apple/scripts/build-core.sh",
+            ".github/workflows/macos-tests.yml",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict_after("macos-ui", path), "true")
+
+    def test_the_ui_plan_runs_when_a_core_change_also_touches_the_app(self):
+        self.git("checkout", "-q", "-B", "case", self.seed)
+        self.commit(["core/crates/ffi/src/lib.rs", "apple/TablePro/App.swift"])
+        self.assertEqual(self.detect("macos-ui", self.seed), (0, "true"))
+
+    def test_the_apple_apps_skip_the_core_they_do_not_link(self):
+        spec = self.repo / "apple/TableProMobile/project.yml"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("sources:\n  - path: ../Packages/TableProCore\n", encoding="utf-8")
+        self.seed = self.commit([])
+        for path in [
+            "core/crates/drivers/sqlite/src/driver.rs",
+            "core/crates/drivers/postgres/Cargo.toml",
+            "core/crates/account/tests/account.rs",
+            "core/crates/core/tests/fixtures/state_changing_functions.json",
+            "core/crates/core/tests/fixtures/outside_reach.json",
+            "core/AGENTS.md",
+            "core/docs/decisions/0010-macos-on-the-core.md",
+            "rustfmt.toml",
+            "clippy.toml",
+            "deny.toml",
+            ".config/nextest.toml",
+        ]:
+            # The iOS tests read the function names (test_ios_and_linux_run_on_the_function_names_both_apps_share).
+            suites = ["macos", "release", "shipped"]
+            if not path.endswith(("state_changing_functions.json", "outside_reach.json")):
+                suites.append("ios")
+            for suite in suites:
+                with self.subTest(path=path, suite=suite):
+                    self.assertEqual(self.verdict_after(suite, path), "false")
+
+    def test_every_app_runs_on_the_sync_crates_the_core_builds(self):
+        spec = self.repo / "apple/TableProMobile/project.yml"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("sources:\n  - path: ../Packages/TableProCore\n", encoding="utf-8")
+        self.seed = self.commit([])
+        for path in [
+            "core/crates/sync/src/api/transport.rs",
+            "core/crates/sync/Cargo.toml",
+            "core/crates/keys/src/lib.rs",
+            "core/crates/records/src/lib.rs",
+            "core/crates/cloud-api/src/lib.rs",
+        ]:
+            for suite in ["macos", "ios", "release", "shipped", "linux", "core", "windows", "android"]:
+                with self.subTest(path=path, suite=suite):
+                    self.assertEqual(self.verdict_after(suite, path), "true")
+
+    def test_the_apple_apps_skip_the_sync_fakes_and_the_key_vectors(self):
+        spec = self.repo / "apple/TableProMobile/project.yml"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("sources:\n  - path: ../Packages/TableProCore\n", encoding="utf-8")
+        self.seed = self.commit([])
+        for path in [
+            "core/crates/sync/testing/src/lib.rs",
+            "core/crates/sync/testing/Cargo.toml",
+            "core/crates/keys/vectors/encoding.json",
+            "core/crates/keys/fuzz/fuzz_targets/bodies.rs",
+            "core/crates/keys/scripts/update-vectors.sh",
+            "core/crates/records/fixtures/merge.json",
+        ]:
+            for suite in ["macos", "ios", "release", "shipped"]:
+                with self.subTest(path=path, suite=suite):
+                    self.assertEqual(self.verdict_after(suite, path), "false")
+            for suite in ["linux", "core", "windows"]:
+                with self.subTest(path=path, suite=suite):
+                    self.assertEqual(self.verdict_after(suite, path), "true")
+
+    def test_the_package_builds_skip_the_keys_fuzz_project(self):
+        for path in ["core/crates/keys/fuzz/Cargo.toml", "core/crates/keys/fuzz/Cargo.lock"]:
+            for suite in ["linux-deps", "packages"]:
+                with self.subTest(path=path, suite=suite):
+                    self.assertEqual(self.verdict_after(suite, path), "false")
+        for suite in ["linux-deps", "packages"]:
+            with self.subTest(suite=suite):
+                self.assertEqual(self.verdict_after(suite, "core/crates/sync/Cargo.toml"), "true")
+
+    def test_the_sync_swift_folders_run_their_apps(self):
+        spec = self.repo / "apple/TableProMobile/project.yml"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("sources:\n  - path: ../Packages/TableProCore\n", encoding="utf-8")
+        self.seed = self.commit([])
+        transport = "apple/Packages/TableProCore/Sources/TableProSyncTransport/CloudKitTransport.swift"
+        for suite in ["macos", "ios", "release"]:
+            with self.subTest(suite=suite):
+                self.assertEqual(self.verdict_after(suite, transport), "true")
+        self.assertEqual(self.verdict_after("macos", "apple/TablePro/Views/Sync/Keys/AccountKeysView.swift"), "true")
+        self.assertEqual(self.verdict_after("ios", "apple/TableProMobile/TableProMobile/Sync/Keys/KeysView.swift"), "true")
+        self.assertEqual(self.verdict_after("core", "apple/Packages/TableProFFI/Tests/SyncTransportTests.swift"), "true")
+
+    def test_the_mac_app_runs_on_the_ai_model_catalog_it_bundles(self):
+        catalog = "core/crates/ai/ai-models.json"
+        for suite in ["macos", "release", "shipped", "linux", "core", "windows"]:
+            with self.subTest(suite=suite):
+                self.assertEqual(self.verdict_after(suite, catalog), "true")
+        self.assertEqual(self.verdict_after("plugins", catalog), "false")
+
+    def test_the_mac_tests_run_on_the_model_merge_cases_they_share(self):
+        self.assertEqual(self.verdict_after("macos", "core/crates/ai/tests/model-merge-cases.json"), "true")
+
+    def test_the_apple_apps_run_on_the_shortcut_presets_the_core_they_link_bundles(self):
+        spec = self.repo / "apple/TableProMobile/project.yml"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("sources:\n  - path: ../Packages/TableProCore\n", encoding="utf-8")
+        self.seed = self.commit([])
+        presets = "core/crates/core/keymaps.json"
+        for suite in ["macos", "ios", "release", "shipped", "linux", "core", "windows"]:
+            with self.subTest(suite=suite):
+                self.assertEqual(self.verdict_after(suite, presets), "true")
+        self.assertEqual(self.verdict_after("plugins", presets), "false")
+
+    def test_both_apple_apps_run_on_the_sample_database_the_core_holds(self):
+        spec = self.repo / "apple/TableProMobile/project.yml"
+        spec.parent.mkdir(parents=True)
+        spec.write_text(
+            "sources:\n  - path: ../Packages/TableProCore\n  - path: ../../core/resources/Chinook.sqlite\n",
+            encoding="utf-8",
+        )
+        self.seed = self.commit([])
+        sample = "core/resources/Chinook.sqlite"
+        for suite in ["macos", "ios", "release", "shipped", "linux", "windows"]:
+            with self.subTest(suite=suite):
+                self.assertEqual(self.verdict_after(suite, sample), "true")
+        self.assertEqual(self.verdict_after("plugins", sample), "false")
+
+    def test_the_mac_tests_run_on_the_import_cases_the_core_shares(self):
+        fixtures = "core/crates/foreign-import/tests/fixtures/"
+        for shared in ["source_list.json", "mysql_workbench/connections.xml", "mysql_workbench/shell.sql"]:
+            for suite in ["macos", "linux", "core", "windows"]:
+                with self.subTest(suite=suite, shared=shared):
+                    self.assertEqual(self.verdict_after(suite, fixtures + shared), "true")
+            self.assertEqual(self.verdict_after("release", fixtures + shared), "false")
+        self.assertEqual(self.verdict_after("macos", "core/crates/foreign-import/tests/fixtures/other.json"), "false")
+
+    def test_the_apple_builds_that_link_the_mac_core_run_on_the_terminal_library_s_build(self):
+        spec = self.repo / "apple/TableProMobile/project.yml"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("sources:\n  - path: ../Packages/TableProCore\n", encoding="utf-8")
+        self.seed = self.commit([])
+        for suite in ["macos", "plugins", "release", "shipped"]:
+            for path in ["scripts/ghostty-vt/build-prefix.sh", "scripts/ghostty-vt/fetch.sh"]:
+                with self.subTest(suite=suite, path=path):
+                    self.assertEqual(self.verdict_after(suite, path), "true")
+        for suite in ["macos", "plugins", "release"]:
+            with self.subTest(suite=suite):
+                self.assertEqual(self.verdict_after(suite, ".github/actions/setup-ghostty-vt/action.yml"), "true")
+        self.assertEqual(self.verdict_after("shipped", ".github/actions/setup-ghostty-vt/action.yml"), "false")
+        for path in ["scripts/ghostty-vt/build-prefix.sh", ".github/actions/setup-ghostty-vt/action.yml"]:
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict_after("ios", path), "false")
+                self.assertEqual(self.verdict_after("linux", path), "true")
 
     def test_macos_runs_on_the_build_setup_action(self):
         self.assertEqual(self.verdict_after("macos", ".github/actions/prepare-build/action.yml"), "true")
@@ -449,10 +754,9 @@ class DetectChangedPathsTests(unittest.TestCase):
 
     def test_plugins_runs_on_what_the_plugin_build_reads(self):
         for path in [
-            "apple/Plugins/OracleDriverPlugin/OraclePlugin.swift",
+            "apple/Plugins/KafkaDriverPlugin/KafkaPlugin.swift",
             "apple/Plugins/TableProPluginKit/PluginKit.swift",
             "apple/Packages/TableProCore/Sources/Core.swift",
-            "apple/Packages/TableProOracle/Package.swift",
             "apple/Native/HanaBridge/go.mod",
             "apple/Native/DamengBridge/src/lib.rs",
             "apple/Libs/checksums.sha256",
@@ -497,7 +801,8 @@ class DetectChangedPathsTests(unittest.TestCase):
     def test_shipped_is_the_release_build_without_its_ci(self):
         for path in [
             "apple/TablePro/App.swift",
-            "apple/Plugins/OracleDriverPlugin/OraclePlugin.swift",
+            "apple/TableProDockTile/TableProDockTile.swift",
+            "apple/Plugins/KafkaDriverPlugin/KafkaPlugin.swift",
             "apple/Packages/TableProCore/Sources/Core.swift",
             "apple/project.yml",
             ".github/plugin-registry.json",
@@ -527,8 +832,8 @@ class DetectChangedPathsTests(unittest.TestCase):
         self.git("rm", "-q", "apple/changelog.d/3500.fixed.md")
         self.commit(["apple/CHANGELOG.md"])
         for suite in [
-            "macos", "plugins", "ios", "oracle", "hana", "release", "shipped", "swiftlint", "linux", "linux-docs",
-            "linux-deps", "packages", "core", "windows",
+            "macos", "macos-ui", "plugins", "ios", "hana", "release", "shipped", "swiftlint", "linux",
+            "linux-docs", "linux-deps", "packages", "core", "windows", "android",
         ]:
             with self.subTest(suite=suite):
                 self.assertEqual(self.detect(suite, base), (0, "false"))
@@ -540,7 +845,7 @@ class DetectChangedPathsTests(unittest.TestCase):
         self.assertEqual(self.detect("macos", self.seed, head=change), (0, "true"))
 
     def test_changelog_files_run_no_suite(self):
-        for suite in ["macos", "plugins", "oracle", "hana", "release", "shipped"]:
+        for suite in ["macos", "plugins", "hana", "release", "shipped"]:
             for path in ["apple/CHANGELOG.md", "apple/changelog.d/3500.added.md", "apple/towncrier.toml", "appcast.xml"]:
                 with self.subTest(suite=suite, path=path):
                     self.assertEqual(self.verdict_after(suite, path), "false")

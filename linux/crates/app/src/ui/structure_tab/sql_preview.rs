@@ -1,14 +1,14 @@
 use super::context::StructureContext;
 use crate::i18n::gettext;
-use crate::services::pending_structure::PendingStructure;
 use crate::ui::error_text::build_error_text;
+use tablepro_core::ddl::PendingStructure;
 
 /// The SQL page's text for `pending`: the statements Save would run,
 /// or a comment that says why there are none.
 pub(super) fn preview_text(context: &StructureContext, pending: &PendingStructure) -> String {
     match (&context.dialect, context.ddl()) {
         (None, _) => gettext("-- Connect to a database to see the SQL."),
-        (Some(_), None) => gettext("-- This database's structure can't be edited here."),
+        (Some(_), None) => gettext("-- This database’s structure can’t be edited here."),
         (Some(_), Some(_)) if !pending.typed_values_hold() => gettext("-- Fix the highlighted fields to see the SQL."),
         (Some(_), Some(_)) if !pending.has_changes() => no_pending_changes(),
         (Some(_), Some(ddl)) => match pending.plan(ddl) {

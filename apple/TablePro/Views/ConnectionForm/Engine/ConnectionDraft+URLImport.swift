@@ -46,6 +46,7 @@ extension ConnectionDraft {
             setEnvironment(environment)
         }
         applyEngineFields(parsed, traits: traits)
+        settleFileBoundGrant()
 
         // Without a name in the URL the name stays empty, so the form suggests one from what it points at
         // (`ConnectionEditorEngine.suggestedName`) and the suggestion follows later edits of the host.
@@ -66,7 +67,8 @@ extension ConnectionDraft {
         }
         host = parsed.host
         portText = String(parsed.resolvedPort)
-        if isNew || !parsed.database.isEmpty {
+        // A saved DuckDB connection's `database` is the file the other platforms open; the Mac keeps its own in a field.
+        if isNew || (!parsed.database.isEmpty && fileBoundGrant?.hasOwnFileField != true) {
             database = parsed.database
         }
         if isNew || !parsed.username.isEmpty {
@@ -193,15 +195,7 @@ extension ConnectionDraft {
 
     private mutating func applyEngineFields(_ parsed: ParsedConnectionURL, traits: ConnectionTypeTraits) {
         switch traits.pluginTypeId {
-        case "libSQL" where !parsed.host.isEmpty:
-            var urlString = "https://\(HostListEndpoint.urlHost(parsed.host))"
-            if let port = parsed.port {
-                urlString += ":\(port)"
-            }
-            fieldValues["databaseUrl"] = urlString
-        case "Cloudflare D1" where !parsed.host.isEmpty:
-            fieldValues["cfAccountId"] = parsed.host
-        // quack:// and md: fields come from the parser, which a link opened outside the form reads too.
+        // quack://, md:, libsql:// and d1:// fields come from the parser, which a link opened outside the form reads too.
         case "DuckDB" where parsed.namesDatabaseFile:
             fieldValues["duckdbMode"] = "local"
             fieldValues["duckdbFilePath"] = parsed.database
@@ -250,7 +244,8 @@ extension ConnectionDraft {
         note(String(localized: "Color"), old.appearance.color != new.appearance.color)
         note(String(localized: "Safe Mode"), old.safety.safeModeLevel != new.safety.safeModeLevel)
         let keys = Set(old.fieldValues.keys).union(new.fieldValues.keys)
-        for key in keys.sorted() where old.fieldValues[key] != new.fieldValues[key] {
+        let grantedPathKeys = FileBoundGrant.all.map(\.pathFieldId)
+        for key in keys.sorted() where old.fieldValues[key] != new.fieldValues[key] && !grantedPathKeys.contains(key) {
             note(traits.field(key)?.label ?? key, true)
         }
         return changes

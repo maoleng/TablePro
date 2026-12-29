@@ -1,6 +1,8 @@
 import Foundation
 import os
+import TableProConnectionLibrary
 import TableProDatabase
+import TableProDuckDBCore
 import TableProModels
 import TableProPluginKit
 import TableProQuery
@@ -52,18 +54,29 @@ nonisolated final class IOSDriverFactory: DriverFactory {
         case .inMemory, .appFile:
             return try localFiles.existingSource(for: location)
         case .externalFile, .notOnThisDevice:
-            guard let bookmark = bookmarkStore.bookmark(for: connection.id) else {
+            // One read, so the bookmark checked is the one followed, whatever a save does meanwhile.
+            guard let choice = bookmarkStore.choice(for: connection.id) else {
                 return try localFiles.existingSource(for: location)
             }
-            return .securityScoped(try resolve(bookmark, storedPath: connection.database, for: connection.id))
+            // A bookmark for another file asks for the file again: following it opens the wrong one, and passing over it
+            // can open the named one, which nobody chose here, through the app's own permissions.
+            guard !choice.isForAnotherFile(than: connection.database) else {
+                throw LocalDatabaseFileError.unavailable(
+                    fileName: (connection.database as NSString).lastPathComponent,
+                    reason: .chosenForAnotherFile
+                )
+            }
+            return .securityScoped(try resolve(choice, storedPath: connection.database, for: connection.id))
         }
     }
 
-    private func resolve(_ bookmark: Data, storedPath: String, for connectionId: UUID) throws -> URL {
+    private func resolve(_ choice: FileBookmarkStore.Choice, storedPath: String, for connectionId: UUID) throws -> URL {
         var isStale = false
         let url: URL
         do {
-            url = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale)
+            url = try URL(
+                resolvingBookmarkData: choice.bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale
+            )
         } catch {
             Self.logger.error("A DuckDB file bookmark no longer resolves: \(error.localizedDescription, privacy: .private)")
             throw LocalDatabaseFileError.unavailable(
@@ -72,18 +85,23 @@ nonisolated final class IOSDriverFactory: DriverFactory {
             )
         }
         if isStale {
-            refreshBookmark(of: url, for: connectionId)
+            refreshBookmark(choice, of: url, storedPath: storedPath, for: connectionId)
         }
         return url
     }
 
-    private func refreshBookmark(of url: URL, for connectionId: UUID) {
+    private func refreshBookmark(
+        _ choice: FileBookmarkStore.Choice,
+        of url: URL,
+        storedPath: String,
+        for connectionId: UUID
+    ) {
         let didStart = url.startAccessingSecurityScopedResource()
         defer {
             if didStart { url.stopAccessingSecurityScopedResource() }
         }
         do {
-            bookmarkStore.save(try url.bookmarkData(), for: connectionId)
+            bookmarkStore.refresh(choice, with: try url.bookmarkData(), chosenAs: storedPath, for: connectionId)
         } catch {
             Self.logger.error("Refreshing a stale DuckDB file bookmark failed: \(error.localizedDescription, privacy: .private)")
         }
@@ -172,10 +190,19 @@ nonisolated final class IOSDriverFactory: DriverFactory {
             )
         case .sqlite:
             return SQLiteBackedDriver(
-                source: try sqliteSource(for: connection), busyTimeoutSeconds: connection.queryTimeoutSeconds
+                source: try sqliteSource(for: connection),
+                busyTimeoutSeconds: connection.queryTimeoutSeconds,
+                encryptionKey: password ?? ""
             )
         case .duckdb:
-            return DuckDBBackedDriver(source: try duckDBSource(for: connection))
+            // Before the file is resolved: the driver here opens any file in Local mode, whatever mode the record names.
+            if let refusal = Self.duckDBModeRefusal(for: connection) {
+                throw refusal
+            }
+            return DuckDBBackedDriver(
+                source: try duckDBSource(for: connection),
+                allowsFileAccess: connection.allowsDuckDBFileAccess
+            )
         case .mysql, .mariadb, .tidb, .oceanbase:
             guard connection.macSocketPath == nil else {
                 throw ConnectionError.localSocketNotSupported
@@ -228,7 +255,7 @@ nonisolated final class IOSDriverFactory: DriverFactory {
             // The stored mode as it is: this device keeps no certificate file for Oracle, and the form shows none.
             let ssl = DriverSSLConfiguration(sslEnabled: connection.sslEnabled, configuration: connection.sslConfiguration)
             return OracleBackedDriver(
-                oracle: OraclePluginDriver(config: pluginConfig(
+                oracle: OracleEngineDriver(config: pluginConfig(
                     for: connection, password: password, ssl: ssl, preTunnelHost: preTunnelHost
                 )),
                 dialedHosts: [connection.host],
@@ -319,12 +346,29 @@ nonisolated final class IOSDriverFactory: DriverFactory {
         }
         guard connection.macSocketPath == nil else { return .localSocketNotSupported }
         guard !KerberosAuthFields.isSelected(in: connection.additionalFields) else { return .kerberosNotSupported }
+        if let refusal = duckDBModeRefusal(for: connection) { return refusal }
+        guard !connection.forwardNeedsInstancePort else { return .instancePortUnknownOverSSH }
         let sslMode = storedSSLMode(of: connection)
         // A file engine dials nothing, and an API engine always reaches its API over HTTPS: neither reads the SSL mode.
         guard !connection.type.dialsServer || supportedSSLModes(for: connection.type).contains(sslMode) else {
             return .sslModeNotSupported(mode: displayName(of: sslMode), typeName: connection.type.mobileDisplayName)
         }
         return nil
+    }
+
+    // Only Local opens here. Remote and MotherDuck reach a server the Mac dials, and a mode a newer build wrote names
+    // nothing this one can open; any of them would otherwise open the file the record still holds.
+    static func duckDBModeRefusal(for connection: DatabaseConnection) -> ConnectionError? {
+        guard connection.type == .duckdb else { return nil }
+        let stored = connection.additionalFields[DuckDBConnectionMode.fieldId]
+        guard DuckDBConnectionMode(fieldValue: stored) != .local else { return nil }
+        let options = DuckDBPlugin.additionalConnectionFields.first { $0.id == DuckDBConnectionMode.fieldId }
+            .flatMap { field -> [ConnectionField.DropdownOption]? in
+                guard case .dropdown(let options) = field.fieldType else { return nil }
+                return options
+            } ?? []
+        let shown = options.first { $0.value == stored }?.label ?? stored ?? ""
+        return .connectionTypeNotSupported(shown)
     }
 
     private static func storedSSLMode(of connection: DatabaseConnection) -> SSLModeChoice {
@@ -335,7 +379,7 @@ nonisolated final class IOSDriverFactory: DriverFactory {
         switch mode {
         case .disable: String(localized: "Disabled")
         case .preferred: String(localized: "Preferred")
-        case .require: String(localized: "Required")
+        case .require: String(localized: "sslMode.required", defaultValue: "Required", comment: "An SSL or encryption mode")
         case .verifyCa: String(localized: "Verify CA")
         case .verifyFull: String(localized: "Verify Identity")
         }

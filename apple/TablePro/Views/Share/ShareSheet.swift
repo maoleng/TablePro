@@ -4,9 +4,11 @@
 //
 
 import SwiftUI
+import TableProFFI
 
 internal struct ShareSheet: View {
     @StateObject private var model: ShareSheetModel
+    @ObservedObject private var featureAccess = FeatureAccess.shared
     @State private var linkToRevoke: ShareLink?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -16,36 +18,24 @@ internal struct ShareSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Text(model.isResult ? String(localized: "Share Result") : String(localized: "Share Query"))
-                .font(.headline)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 14)
-                .accessibilityAddTraits(.isHeader)
-
-            Divider()
-
+        DialogScaffold(model.isResult ? String(localized: "Share Result") : String(localized: "Share Query")) {
             content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            Divider()
-
-            DialogFooter {
-                if let footer = model.footer {
-                    Text(footer)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .accessibilityIdentifier("share-sheet-usage")
-                }
-            } actions: {
-                actions
+        } auxiliary: {
+            // A longer translation of the usage line stacks the link under it rather than cutting the line short.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { footerUsage; plansLink }
+                VStack(alignment: .leading, spacing: 2) { footerUsage; plansLink }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+            .font(.callout)
+        } actions: {
+            actions
         }
-        .frame(width: 560, height: model.isResult ? 640 : 480)
+        .fittedSheet(
+            minWidth: 520,
+            idealWidth: 560,
+            minHeight: model.isResult ? 560 : 360,
+            idealHeight: model.isResult ? 640 : 440
+        )
         .interactiveDismissDisabled(model.isCreating)
         // Done and Close carry Return, so Esc closes these two through the window.
         .onExitCommand {
@@ -56,23 +46,18 @@ internal struct ShareSheet: View {
         }
         .task { await model.load() }
         .onDisappear { model.close() }
-        .alert(
-            revokeTitle,
-            isPresented: Binding(get: { linkToRevoke != nil }, set: { if !$0 { linkToRevoke = nil } }),
-            presenting: linkToRevoke
-        ) { link in
-            Button(String(localized: "Revoke"), role: .destructive) {
-                Task { await model.revoke(link) }
-            }
-            Button(String(localized: "Cancel"), role: .cancel) {}
-        } message: { _ in
-            Text("Anyone with the link can no longer open it. This can't be undone.")
-        }
-    }
-
-    private var revokeTitle: String {
-        let title = linkToRevoke.map(LiveLinkRow.displayTitle) ?? ""
-        return String(format: String(localized: "Revoke “%@”?"), title)
+        .messageAlert(Binding(
+            get: {
+                guard let link = linkToRevoke else { return nil }
+                return .command(
+                    String(format: String(localized: "Revoke “%@”?"), LiveLinkRow.displayTitle(link)),
+                    message: String(localized: "Anyone with the link can no longer open it. This can't be undone."),
+                    verb: String(localized: "Revoke"),
+                    id: "share-revoke-\(link.id)"
+                ) { Task { await model.revoke(link) } }
+            },
+            set: { if $0 == nil { linkToRevoke = nil } }
+        ))
     }
 
     // MARK: - Content
@@ -81,10 +66,11 @@ internal struct ShareSheet: View {
     private var content: some View {
         switch model.phase {
         case .signedOut:
-            message(
-                String(localized: "Sign in to your TablePro account to share links."),
+            StatePane(.unavailable(PaneState.Unavailable(
+                title: String(localized: "Sign In to Share"),
+                message: String(localized: "Links are made with your TablePro account."),
                 systemImage: "person.crop.circle"
-            )
+            )))
         case .loading:
             ProgressView()
                 .controlSize(.small)
@@ -140,9 +126,9 @@ internal struct ShareSheet: View {
             targetSection
 
             Section {
-                TextField(String(localized: "Title"), text: $model.title)
+                TextField(String(localized: "Title"), text: $model.title, prompt: Text("Revenue by status"))
                     .accessibilityIdentifier("share-sheet-title")
-                TextField(String(localized: "Note"), text: $model.note, axis: .vertical)
+                TextField(String(localized: "Note"), text: $model.note, prompt: Text("Optional"), axis: .vertical)
                     .lineLimit(2...4)
                     .accessibilityIdentifier("share-sheet-note")
             }
@@ -232,20 +218,27 @@ internal struct ShareSheet: View {
             .fixedSize()
             .accessibilityIdentifier("share-sheet-expiry")
         } label: {
-            proLabel(String(localized: "Expires"), showsTag: !model.isAvailable(.never))
+            Text("Expires")
+            if let note = model.expiryPlanNote {
+                Text(note)
+            }
         }
     }
 
     private var passwordRow: some View {
         LabeledContent {
             // A password the plan no longer allows stays editable, so it can be cleared.
-            SecureField(String(localized: "Password"), text: $model.password)
+            // A grouped form draws the field without a border, so the prompt is what shows it is there.
+            SecureField(String(localized: "Password"), text: $model.password, prompt: Text("Optional"))
                 .labelsHidden()
                 .frame(maxWidth: 220)
                 .disabled(!(model.limits?.allowsPassword ?? false) && model.password.isEmpty)
                 .accessibilityIdentifier("share-sheet-password")
         } label: {
-            proLabel(String(localized: "Password"), showsTag: !(model.limits?.allowsPassword ?? false))
+            Text("Password")
+            if let note = model.passwordPlanNote {
+                Text(note)
+            }
         }
     }
 
@@ -257,25 +250,16 @@ internal struct ShareSheet: View {
                 .disabled(!(model.limits?.allowsDisablingDownload ?? false) && model.allowsDownload)
                 .accessibilityIdentifier("share-sheet-allow-download")
         } label: {
-            proLabel(
-                String(localized: "Allow viewers to download"),
-                showsTag: !(model.limits?.allowsDisablingDownload ?? false)
-            )
-        }
-    }
-
-    private func proLabel(_ title: String, showsTag: Bool) -> some View {
-        HStack(spacing: 6) {
-            Text(title)
-            if showsTag {
-                ProTag()
+            Text("Allow viewers to download")
+            if let note = model.downloadPlanNote {
+                Text(note)
             }
         }
     }
 
     private var previewSection: some View {
         Section {
-            if let message = model.resultGoneMessage {
+            if let message = model.noRowsMessage {
                 NoticeLabel(message, severity: .error)
                     .accessibilityIdentifier("share-sheet-result-gone")
             } else if model.isSnapshotTooLarge {
@@ -315,17 +299,19 @@ internal struct ShareSheet: View {
         } header: {
             Text("Columns")
         } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(model.columnSummary)
-                    .accessibilityIdentifier("share-sheet-column-summary")
-                if model.hasDetections {
-                    Text("TablePro masked columns that look sensitive. Check them before sharing.")
-                        .accessibilityIdentifier("share-sheet-detection-notice")
+            FormFooter {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.columnSummary)
+                        .accessibilityIdentifier("share-sheet-column-summary")
+                    if model.hasDetections {
+                        Text("TablePro masked columns that look sensitive. Check them before sharing.")
+                            .accessibilityIdentifier("share-sheet-detection-notice")
+                    }
                 }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -339,11 +325,9 @@ internal struct ShareSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if model.showsProUpsell {
-                    HStack(spacing: 6) {
-                        Text("Pro allows up to 1,000.")
-                            .foregroundStyle(.secondary)
-                        ProTag()
-                    }
+                    Text("Pro allows up to 1,000.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -381,8 +365,8 @@ internal struct ShareSheet: View {
             Label {
                 Text("Link copied")
             } icon: {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
+                Image(systemName: NoticeSeverity.success.symbolName)
+                    .foregroundStyle(NoticeSeverity.success.tint)
             }
             .font(.title3.weight(.semibold))
             .accessibilityAddTraits(.isHeader)
@@ -413,18 +397,40 @@ internal struct ShareSheet: View {
     // MARK: - Buttons
 
     @ViewBuilder
+    private var footerUsage: some View {
+        if let footer = model.footer {
+            Text(footer)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .accessibilityIdentifier("share-sheet-usage")
+        }
+    }
+
+    @ViewBuilder
+    private var plansLink: some View {
+        if let offer = model.purchaseOffer(state: featureAccess.state) {
+            LicensePurchaseLink(offer: offer)
+                .accessibilityIdentifier("share-sheet-buy-license")
+                .fixedSize()
+        }
+    }
+
+    @ViewBuilder
     private var actions: some View {
         switch model.phase {
         case .signedOut:
             cancelButton
-            Button(String(localized: "Sign In…")) { SignInWindowController.present() }
+            Button(String(localized: "Sign In…")) { model.signIn() }
                 .keyboardShortcut(.defaultAction)
+                .primaryActionStyle()
+                .accessibilityIdentifier("share-sheet-sign-in")
         case .emailUnverified:
             cancelButton
             Button(String(localized: "Open Account")) {
-                openURL(AccountServices.shared.configuration.accountURL)
+                openURL(AccountServices.shared.portal.accountURL)
             }
             .keyboardShortcut(.defaultAction)
+            .primaryActionStyle()
         case .form:
             if model.isCreating {
                 ProgressView()
@@ -438,14 +444,17 @@ internal struct ShareSheet: View {
                 Task { await model.create() }
             }
             .keyboardShortcut(.defaultAction)
+            .primaryActionStyle()
             .disabled(!model.canCreate)
             .accessibilityIdentifier("share-sheet-create")
         case .created:
             Button(String(localized: "Done")) { dismiss() }
                 .keyboardShortcut(.defaultAction)
+                .primaryActionStyle()
         case .sharingDisabled:
             Button(String(localized: "Close")) { dismiss() }
                 .keyboardShortcut(.defaultAction)
+                .primaryActionStyle()
         case .loading, .loadFailed, .atCap:
             cancelButton
         }
@@ -454,6 +463,7 @@ internal struct ShareSheet: View {
     private var cancelButton: some View {
         Button(String(localized: "Cancel"), role: .cancel) { dismiss() }
             .keyboardShortcut(.cancelAction)
+            .secondaryActionStyle()
     }
 }
 
@@ -471,27 +481,6 @@ private struct TeamChoice: View {
                     .foregroundStyle(.secondary)
             }
         }
-    }
-}
-
-// Opens the plan details in the browser rather than a sheet over a sheet.
-private struct ProTag: View {
-    @Environment(\.openURL) private var openURL
-
-    var body: some View {
-        Button {
-            openURL(SupportLinks.pricing(.shareSheet))
-        } label: {
-            Text("Pro")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(Capsule().fill(.quaternary))
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .accessibilityHint(Text("Opens the Pro plan details in your browser."))
     }
 }
 
@@ -531,7 +520,7 @@ private struct LiveLinkRow: View {
         let created = link.createdAt.formatted(date: .abbreviated, time: .omitted)
         guard let expires = link.expiresAt else { return created }
         return String(
-            format: String(localized: "%1$@ · Expires %2$@"),
+            format: String(localized: "%1$@, expires %2$@"),
             created,
             expires.formatted(date: .abbreviated, time: .omitted)
         )
@@ -634,7 +623,7 @@ private struct SharePreviewGrid: View {
         case .null:
             Text(verbatim: "NULL")
                 .font(.caption.monospaced())
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
         default:
             Text(verbatim: Self.text(value))
                 .font(.caption.monospaced())

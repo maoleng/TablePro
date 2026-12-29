@@ -86,23 +86,27 @@ struct PostgreSQLCatalogSQLPinTests {
     }
 
     @Test(
-        "The table DDL and the column reorder rebuild write one column definition",
+        "The column reorder rebuild declares identity inline, the table DDL leaves it to the statement naming its sequence",
         arguments: [Int32(90_600), 100_000, 120_000, 180_000]
     )
-    func tableDDLAndRebuildShareTheColumnDefinition(serverVersion: Int32) {
+    func tableDDLAndRebuildColumnDefinitions(serverVersion: Int32) {
         let capabilities = PostgreSQLCapabilities(serverVersion: serverVersion)
-        let definition = PostgreSQLSchemaQueries.columnDefinition(capabilities: capabilities)
         let ddl = PostgreSQLSchemaQueries.tableDDLColumnsQuery(
             schema: "public", table: "orders", capabilities: capabilities
         )
         let rebuild = PostgreSQLSchemaQueries.rebuildColumnsQuery(
             schema: "public", table: "orders", capabilities: capabilities
         )
-        #expect(ddl.contains(definition))
-        #expect(rebuild.contains(definition))
-        #expect(definition.contains(Self.virtualGenerationArm) == capabilities.hasGeneratedColumns)
+        #expect(ddl.contains(PostgreSQLSchemaQueries.columnDefinition(
+            capabilities: capabilities, identity: false, inheritance: true
+        )))
+        #expect(rebuild.contains(PostgreSQLSchemaQueries.columnDefinition(capabilities: capabilities)))
+        #expect(!ddl.contains("AS IDENTITY"))
+        #expect(rebuild.contains("AS IDENTITY") == capabilities.hasIdentityColumns)
         #expect(ddl.contains("attgenerated") == capabilities.hasGeneratedColumns)
         #expect(ddl.contains("attidentity") == capabilities.hasIdentityColumns)
+        #expect(ddl.contains("ni.connoinherit") == capabilities.hasNotNullConstraints)
+        #expect(ddl.contains(PostgreSQLSchemaQueries.notNullConstraintName) == capabilities.hasNotNullConstraints)
     }
 
     private static let storedGenerationArm =
@@ -263,7 +267,9 @@ struct PostgreSQLCatalogSQLPinTests {
             cols.udt_schema,
             cols.generation_expression,
             cols.declared_type,
-            cols.domain_name
+            cols.domain_name,
+            cols.identity_start,
+            cols.identity_increment
         FROM (
         SELECT
             c.column_name AS column_name,
@@ -280,6 +286,20 @@ struct PostgreSQLCatalogSQLPinTests {
             NULL::text AS generation_expression,
             NULL::text AS declared_type,
             c.domain_name AS domain_name,
+            (SELECT ps.seqstart::text FROM pg_catalog.pg_depend idep
+                    JOIN pg_catalog.pg_sequence ps ON ps.seqrelid = idep.objid
+                    WHERE idep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                        AND idep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                        AND idep.refobjid = rel.oid
+                        AND idep.refobjsubid = a.attnum
+                        AND idep.deptype = 'i') AS identity_start,
+            (SELECT ps.seqincrement::text FROM pg_catalog.pg_depend idep
+                    JOIN pg_catalog.pg_sequence ps ON ps.seqrelid = idep.objid
+                    WHERE idep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                        AND idep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                        AND idep.refobjid = rel.oid
+                        AND idep.refobjsubid = a.attnum
+                        AND idep.deptype = 'i') AS identity_increment,
             c.ordinal_position AS ordinal_position
         FROM information_schema.columns c
         LEFT JOIN pg_catalog.pg_namespace relns
@@ -326,6 +346,8 @@ struct PostgreSQLCatalogSQLPinTests {
             NULL::text AS generation_expression,
             NULL::text AS declared_type,
             CASE WHEN mvt.typtype = 'd' THEN mvt.typname END AS domain_name,
+            NULL::text AS identity_start,
+            NULL::text AS identity_increment,
             mva.attnum AS ordinal_position
         FROM pg_catalog.pg_class mvc
         JOIN pg_catalog.pg_namespace mvn ON mvn.oid = mvc.relnamespace
@@ -352,10 +374,13 @@ struct PostgreSQLCatalogSQLPinTests {
         """
 
     private static let redshiftListing = """
-        SELECT table_name, table_type
-        FROM information_schema.tables
-        WHERE table_schema = 'public'
-        ORDER BY table_name
+        SELECT t.table_name, t.table_type, d.description AS table_comment
+        FROM information_schema.tables t
+        LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = t.table_schema
+        LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name
+        LEFT JOIN pg_catalog.pg_description d ON d.objoid = c.oid AND d.classoid = 1259 AND d.objsubid = 0
+        WHERE t.table_schema = 'public'
+        ORDER BY t.table_name
         """
 
     private static let redshiftKeys = """

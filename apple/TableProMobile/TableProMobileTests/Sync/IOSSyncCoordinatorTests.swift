@@ -1,6 +1,7 @@
 import CloudKit
 import Foundation
 @testable import TableProMobile
+import TableProConnectionLibrary
 import TableProModels
 import TableProSSHTransport
 import TableProSync
@@ -247,6 +248,41 @@ struct IOSSyncCoordinatorTests {
         #expect(box.connections.contains { $0.id == remote.id })
         let pushed = await transport.pushedRecords.compactMap(SyncRecordMapper.toConnection)
         #expect(pushed.first { $0.id == local.id }?.name == "New")
+    }
+
+    @Test("Sync turned off during the download, as a managed configuration does, uploads nothing")
+    func turnedOffDuringPullUploadsNothing() async throws {
+        let box = LibraryStateBox()
+        let local = DatabaseConnection(name: "Prod", type: .postgresql)
+        box.connections = [local]
+        let transport = FakeSyncTransport(remoteRecords: [], box: box)
+        let coordinator = makeCoordinator(box: box, transport: transport)
+        coordinator.markDirty(local.id)
+        box.duringPull = { box.syncEnabled = false }
+
+        await coordinator.sync()
+
+        #expect(await transport.pushedRecords.isEmpty)
+        #expect(coordinator.status == .disabled(.userDisabled))
+    }
+
+    @Test("A pulled DuckDB record that only respells its file path replaces the one held here")
+    func pulledRespellingIsTaken() async throws {
+        let box = LibraryStateBox()
+        let local = DatabaseConnection(
+            name: "Cube", type: .duckdb, port: 0, database: "/data/caf\u{E9}.duckdb",
+            additionalFields: ["duckdbAllowFileAccess": "true", "duckdbFileAccessPath": "/data/caf\u{E9}.duckdb"]
+        )
+        box.connections = [local]
+        var remote = local
+        remote.additionalFields["duckdbFileAccessPath"] = "/data/cafe\u{301}.duckdb"
+        let transport = FakeSyncTransport(remoteRecords: [SyncRecordMapper.toRecord(remote, zoneID: zoneID)], box: box)
+        let coordinator = makeCoordinator(box: box, transport: transport)
+
+        await coordinator.sync()
+
+        let stored = try #require(box.connections.first { $0.id == local.id })
+        #expect(StoredFilePath.sameText(stored.additionalFields["duckdbFileAccessPath"], "/data/cafe\u{301}.duckdb"))
     }
 
     @Test("A copy stored before this build read it takes the profile link from the cached record")

@@ -39,7 +39,7 @@ public sealed partial class ShellTests
     {
         const string Sql = "SELECT COUNT(*) FROM Genre;";
         using var app = AppSession.Launch(theme);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.FindByName("Album", app.Find("ObjectTree"));
         var id = SampleConnectionId(app.DataFolder);
 
@@ -66,7 +66,7 @@ public sealed partial class ShellTests
         using var app = AppSession.Launch(theme);
         var path = Path.Combine(app.DataFolder, "settings.json");
         app.Find("SettingsButton").AsButton().Invoke();
-        app.Find("SettingsPage");
+        app.ShowSettingsPage("Notifications");
 
         var after = app.Find("NotifyAfterBox").AsComboBox();
         after.Patterns.ScrollItem.PatternOrDefault?.ScrollIntoView();

@@ -22,6 +22,18 @@ pub trait McpHost: Send + Sync + 'static {
 
     async fn open_connections(&self) -> Vec<Uuid>;
 
+    // Read for each call, since the user switches it in the app; `None` is All Connections.
+    fn active_project(&self) -> Option<Uuid> {
+        None
+    }
+
+    /// Whether the caller may use a connection it named. The server's own
+    /// clients hold the user's token, so only a host that has to ask first
+    /// says otherwise.
+    async fn may_use(&self, _connection: &SavedConnection, _cancel: &CancellationToken) -> bool {
+        true
+    }
+
     /// Open the saved connection in a window, as the picker does, and
     /// wait a while for its session.
     async fn open(&self, connection: SavedConnection) -> OpenOutcome;

@@ -26,6 +26,9 @@ struct NavicatImporter: ForeignAppImporter {
 
     func isAvailable() -> Bool { true }
 
+    // Navicat's own store is never read; the user picks an export file.
+    func hasDataAtDefaultLocation() -> Bool { false }
+
     mutating func setSelectedFile(_ url: URL) {
         ncxFileURL = url
     }
@@ -34,8 +37,13 @@ struct NavicatImporter: ForeignAppImporter {
         .unavailable(reason: String(localized: "Navicat's export file has no saved queries."))
     }
 
-    func inventory() -> ForeignAppInventory {
-        ForeignAppInventory(connections: (try? loadConnectionElements())?.count ?? 0, savedQueries: 0)
+    func inventory() throws -> ForeignAppInventory {
+        guard let ncxFileURL else { return .empty }
+        do {
+            return ForeignAppInventory(connections: try loadConnectionElements().count, savedQueries: 0)
+        } catch {
+            throw ForeignAppImportError.unreadableFile(ncxFileURL)
+        }
     }
 
     func collect(_ request: ForeignImportRequest) throws -> CollectedImport {
@@ -74,12 +82,7 @@ private extension NavicatImporter {
             throw ForeignAppImportError.fileNotFound(displayName)
         }
 
-        let document: XMLDocument
-        do {
-            document = try XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever])
-        } catch {
-            throw ForeignAppImportError.parseError(error.localizedDescription)
-        }
+        let document = try ForeignAppXML.document(data)
 
         let nodes = (try? document.nodes(forXPath: "//Connection")) ?? []
         return nodes.compactMap { $0 as? XMLElement }
@@ -195,7 +198,8 @@ private extension NavicatImporter {
         case "VERIFY-CA": return SSLMode.verifyCa.rawValue
         case "VERIFY-FULL": return SSLMode.verifyIdentity.rawValue
         case "PREFER", "ALLOW": return SSLMode.preferred.rawValue
-        default: return SSLMode.required.rawValue
+        case "", "REQUIRE", "DISABLE": return SSLMode.required.rawValue
+        default: return raw
         }
     }
 }

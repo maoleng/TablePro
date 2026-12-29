@@ -107,7 +107,7 @@ struct ConnectionEditorStoreTests {
         store.lastTestedFingerprint = ConnectionEditorEngine.testFingerprint(
             store.draft, store.traits, originalTraits: store.originalTraits, store.context
         )
-        let success = ConnectionTestSuccess(typeName: "PostgreSQL", serverVersion: "16.4", elapsedMilliseconds: 42, warning: nil)
+        let success = ConnectionTestSuccess(serverName: "PostgreSQL 16.4", elapsedMilliseconds: 42, warning: nil)
         store.testState = .succeeded(success)
         store.update { $0.name = "Renamed" }
         #expect(store.testState == .succeeded(success))
@@ -339,7 +339,11 @@ struct ConnectionEditorStoreTests {
         fixture.storage.savePassword("first", for: connection.id)
         let store = fixture.makeStore(.edit(connectionId: connection.id))
 
-        store.update { $0.credentials.password = "second" }
+        // The record changes too: the core's store writes nothing for a save that leaves the record as it was.
+        store.update {
+            $0.name = "Orders (renamed)"
+            $0.credentials.password = "second"
+        }
         try fixture.makeLibraryReadOnly(true)
         #expect(store.save() == .failure(.recordWriteFailed))
         #expect(fixture.storage.loadPassword(for: connection.id) == "second")
@@ -395,6 +399,49 @@ struct ConnectionEditorStoreTests {
         #expect(saved.sortOrder > second.sortOrder)
     }
 
+    @Test("A new connection saved while a project is active lands in it, and one saved into a group stores none")
+    func newConnectionLandsInTheActiveProject() throws {
+        let fixture = try ConnectionEditorStoreFixture()
+        let acme = try fixture.projects.createProject(name: "Acme")
+        let group = ConnectionGroup(name: "Inside", projectId: acme.id)
+        try fixture.groups.addGroup(group)
+        fixture.scope.setActiveProject(acme.id)
+
+        let ungrouped = fixture.makeStore(.new(type: .postgresql, parsedURL: nil))
+        ungrouped.update { $0.host = "db.example.com" }
+        let saved = try ungrouped.save().get()
+        #expect(fixture.storage.loadConnection(id: saved.id)?.projectId == acme.id)
+
+        let grouped = fixture.makeStore(.new(type: .postgresql, parsedURL: nil))
+        grouped.update {
+            $0.host = "db.example.com"
+            $0.appearance.groupId = group.id
+        }
+        let inGroup = try grouped.save().get()
+        let stored = try #require(fixture.storage.loadConnection(id: inGroup.id))
+        #expect(stored.groupId == group.id)
+        #expect(stored.projectId == nil)
+    }
+
+    @Test("A connection the editor takes out of a project's group keeps that project")
+    func leavingAGroupKeepsItsProject() throws {
+        let fixture = try ConnectionEditorStoreFixture()
+        let acme = try fixture.projects.createProject(name: "Acme")
+        let group = ConnectionGroup(name: "Inside", projectId: acme.id)
+        try fixture.groups.addGroup(group)
+        var moving = postgres(name: "Moving")
+        moving.groupId = group.id
+        fixture.seed([moving])
+        let store = fixture.makeStore(.edit(connectionId: moving.id))
+
+        store.update { $0.appearance.groupId = nil }
+        _ = try store.save().get()
+
+        let saved = try #require(fixture.storage.loadConnection(id: moving.id))
+        #expect(saved.groupId == nil)
+        #expect(saved.projectId == acme.id)
+    }
+
     @Test("A connection deleted elsewhere turns the editor into the missing state")
     func deletionElsewhereShowsMissing() throws {
         let fixture = try ConnectionEditorStoreFixture()
@@ -404,6 +451,89 @@ struct ConnectionEditorStoreTests {
         fixture.storage.deleteConnection(connection)
         fixture.events.connectionUpdated.send(nil)
         #expect(store.isRecordMissing)
+    }
+
+    // MARK: - Files
+
+    private func duckDB(_ file: String) -> DatabaseConnection {
+        DatabaseConnection(name: "Sales", type: .duckdb, additionalFields: ["duckdbFilePath": file, "duckdbMode": "local"])
+    }
+
+    @Test("Turning file access on after another device moved the connection to another file saves nothing and says so")
+    func switchOnForAMovedFileIsRefused() throws {
+        let fixture = try ConnectionEditorStoreFixture()
+        let connection = duckDB("/data/a.duckdb")
+        fixture.seed([connection])
+        let store = fixture.makeStore(.edit(connectionId: connection.id))
+        store.update { $0.setFieldValue("true", for: "duckdbAllowFileAccess") }
+        #expect(store.draft.fieldValues["duckdbAllowFileAccess"] == "true")
+
+        var elsewhere = try #require(fixture.storage.loadConnection(id: connection.id))
+        elsewhere.additionalFields["duckdbFilePath"] = "/data/b.duckdb"
+        fixture.seed([elsewhere])
+        let moved = try #require(fixture.storage.loadConnection(id: connection.id))
+        let writes = fixture.storage.fileWriteCount
+
+        #expect(store.save() == .failure(.fileMoved))
+        #expect(fixture.storage.fileWriteCount == writes)
+        #expect(fixture.storage.loadConnection(id: connection.id) == moved)
+    }
+
+    @Test("Test Connection on a form left on a file another device moved the connection off is refused before it dials", arguments: [
+        "moved", "remote"
+    ])
+    func testOnAMovedFileIsRefused(change: String) throws {
+        let fixture = try ConnectionEditorStoreFixture()
+        let connection = duckDB("/data/a.duckdb")
+        fixture.seed([connection])
+        let store = fixture.makeStore(.edit(connectionId: connection.id))
+        var elsewhere = try #require(fixture.storage.loadConnection(id: connection.id))
+        if change == "moved" {
+            elsewhere.additionalFields["duckdbFilePath"] = "/data/b.duckdb"
+        } else {
+            elsewhere.additionalFields["duckdbMode"] = "remote"
+        }
+        fixture.seed([elsewhere])
+
+        #expect(store.testsAFileTheSaveDrops(), "\(change)")
+        store.test()
+
+        guard case .failed(let failure) = store.testState else {
+            Issue.record("Test ran for \(change)")
+            return
+        }
+        #expect(failure.message == ConnectionEditorSaveError.fileMoved.errorDescription)
+        #expect(!store.isTesting)
+    }
+
+    @Test("Test Connection on a form whose file is where the stored record has it dials as before")
+    func testOnTheStoredFileGoesOn() throws {
+        let fixture = try ConnectionEditorStoreFixture()
+        let connection = duckDB("/data/a.duckdb")
+        fixture.seed([connection])
+        let store = fixture.makeStore(.edit(connectionId: connection.id))
+        var renamed = try #require(fixture.storage.loadConnection(id: connection.id))
+        renamed.name = "Renamed elsewhere"
+        fixture.seed([renamed])
+
+        #expect(!store.testsAFileTheSaveDrops())
+    }
+
+    @Test("Picking the other spelling of the file changes the draft, and Save stores that spelling")
+    func otherSpellingOfTheFileIsSaved() throws {
+        let decomposed = "/data/cafe\u{301}.duckdb"
+        let fixture = try ConnectionEditorStoreFixture()
+        let connection = duckDB("/data/caf\u{E9}.duckdb")
+        fixture.seed([connection])
+        let store = fixture.makeStore(.edit(connectionId: connection.id))
+
+        store.update { $0.setFieldValue(decomposed, for: "duckdbFilePath") }
+
+        #expect(store.draft.fieldValues["duckdbFilePath"].map { Array($0.utf8) } == Array(decomposed.utf8))
+        #expect(store.hasUnsavedChanges)
+        _ = try store.save().get()
+        let saved = try #require(fixture.storage.loadConnection(id: connection.id))
+        #expect(saved.additionalFields["duckdbFilePath"].map { Array($0.utf8) } == Array(decomposed.utf8))
     }
 
     // MARK: - Profiles
@@ -496,7 +626,7 @@ struct ConnectionEditorStoreTests {
         fixture.seed([connection])
         let store = fixture.makeStore(.edit(connectionId: connection.id))
         var dismissed = false
-        store.dismissAction = { dismissed = true }
+        store.finishAction = { _ in dismissed = true }
         try fixture.makeLibraryReadOnly(true)
         guard case .failure(let error) = store.delete() else {
             Issue.record("The delete reported success")
@@ -516,13 +646,13 @@ struct ConnectionEditorStoreTests {
         fixture.recents.record(connection.id)
         fixture.listPreferences.setFavoritesOrder([connection.id])
         let store = fixture.makeStore(.edit(connectionId: connection.id))
-        var dismissed = false
-        store.dismissAction = { dismissed = true }
+        var outcome: ConnectionEditorOutcome?
+        store.finishAction = { outcome = $0 }
         guard case .success = store.delete() else {
             Issue.record("The delete failed")
             return
         }
-        #expect(dismissed)
+        #expect(outcome == .deleted)
         #expect(fixture.storage.loadConnection(id: connection.id) == nil)
         #expect(fixture.recents.lastConnected[connection.id] == nil)
         #expect(!fixture.listPreferences.favoritesOrder.contains(connection.id))
@@ -595,6 +725,14 @@ struct ConnectionEditorStoreTests {
         #expect(url.contains("db.example.com"))
         #expect(!url.contains("hunter2"))
         #expect(!url.contains("secret-"))
+    }
+
+    @Test("The editor offers Copy URL only for a database with a URL TablePro can import")
+    func copyURLNeedsAURLScheme() throws {
+        let fixture = try ConnectionEditorStoreFixture()
+        #expect(fixture.makeStore(.new(type: .postgresql, parsedURL: nil)).canCopyURL)
+        #expect(!fixture.makeStore(.new(type: .dynamodb, parsedURL: nil)).canCopyURL)
+        #expect(!fixture.makeStore(.new(type: .databend, parsedURL: nil)).canCopyURL)
     }
 
     @Test("A paste on a saved connection keeps Safe Mode and the name, and Undo restores the whole draft")
@@ -695,5 +833,20 @@ struct ConnectionEditorStoreTests {
             #expect(failure.suggestion == ConnectionTestFailureStep.network.suggestion)
             #expect(!failure.message.contains("\t"))
         }
+    }
+
+    @Test("A Supabase direct host that can't be reached is explained, with the session pooler as the way in")
+    func supabaseDirectHostFailure() throws {
+        let host = "db.abcdefghijklmnopqrst.supabase.co"
+        let unreachable = NSError(domain: "PostgreSQL", code: 0, userInfo: [
+            NSLocalizedDescriptionKey: "connection to server at \"\(host)\" (2a05:d014::1), port 5432 failed: No route to host",
+        ])
+        let error = try #require(SupabaseDirectHostError(explaining: unreachable, hosts: [host]))
+
+        let failure = ConnectionEditorStore.failure(for: error, connection: DatabaseConnection(name: "App", type: .postgresql))
+
+        #expect(failure.step == .network)
+        #expect(failure.message.contains(host))
+        #expect(failure.suggestion == error.recoverySuggestion)
     }
 }

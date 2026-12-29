@@ -15,7 +15,7 @@ public sealed partial class ShellTests
     public void ACellsValueFiltersTheTableAndTheTableOpensAgainWithIt(string theme)
     {
         using var app = AppSession.Launch(theme);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         var tree = app.Find("ObjectTree");
         app.Click(app.FindByName("Genre", tree), () => app.TryFind("TableStatus") is not null);
         Assert.True(ShowsRows(app.Find("TableStatus"), 25));
@@ -44,17 +44,19 @@ public sealed partial class ShellTests
 
     [Theory]
     [MemberData(nameof(Themes))]
-    public void ATableIsEmptiedAndDroppedAfterAQuestionShowingItsStatement(string theme)
+    public void TruncateAndDropWaitForSaveAndRunAsOneReviewedChange(string theme)
     {
         using var app = AppSession.Launch(theme);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         var tree = app.Find("ObjectTree");
 
         // Track's foreign key points at Genre, so emptying it is refused before anything is asked.
         app.RightClick(app.FindByName("Genre", tree), () => app.TryFindMenuItem("Truncate...") is not null);
         app.Click(
             app.FindMenuItem("Truncate..."),
-            () => app.Window.FindFirstDescendant(condition => condition.ByName("Cannot truncate table")) is not null);
+            () => app.Window.FindFirstDescendant(condition => condition.ByName("Can't truncate table")) is not null);
+        Assert.NotNull(app.Window.FindFirstDescendant(condition =>
+            condition.ByAutomationId("CloseButton").And(condition.ByName("Close"))));
         app.Screenshot("101-truncate-refused");
         app.CloseDialog();
 
@@ -63,22 +65,110 @@ public sealed partial class ShellTests
         Assert.Equal("DELETE FROM \"PlaylistTrack\";", app.Find("CatalogStatements").Name);
         app.Screenshot("102-truncate-question");
         app.PressDialogButton("Truncate");
-        Assert.True(Retry.WhileTrue(() => app.TryFind("CatalogStatements") is not null, AppSession.Wait, throwOnTimeout: false).Success);
-        app.Click(app.FindByName("PlaylistTrack", tree), () => app.TryFind("TableStatus") is not null);
-        Assert.True(ShowsRows(app.Find("TableStatus"), 0));
 
-        app.RightClick(app.FindByName("PlaylistTrack", tree), () => app.TryFindMenuItem("Drop...") is not null);
+        // Nothing ran yet: the row says it waits, and the bar offers Save.
+        app.FindByName("PlaylistTrack, truncated on save", tree);
+        app.Find("PendingSaveButton");
+        app.Screenshot("262-truncate-waits-for-save");
+
+        // A drop takes the place of the truncate waiting on the same table.
+        app.RightClick(app.FindByName("PlaylistTrack", tree), () => app.TryFindMenuItem("Cancel truncate") is not null);
         app.Click(app.FindMenuItem("Drop..."), () => app.TryFind("CatalogStatements") is not null);
         Assert.Equal("DROP TABLE \"PlaylistTrack\";", app.Find("CatalogStatements").Name);
         app.Screenshot("103-drop-question");
         app.PressDialogButton("Drop");
+        app.FindByName("PlaylistTrack, dropped on save", tree);
+
+        app.Click(app.Find("PendingSaveButton"), () => app.TryFind("SaveReviewStatements") is not null);
+        Assert.Equal("DROP TABLE \"PlaylistTrack\";", app.Find("SaveReviewStatements").Name);
+        app.Screenshot("263-pending-save-review");
+        app.PressDialogButton("Save");
 
         Assert.True(Retry.WhileFalse(
             () => tree.FindFirstDescendant(condition => condition.ByName("PlaylistTrack")) is null
-                && app.TryFind("TableStatus") is null,
+                && app.TryFind("PendingSaveButton") is not { IsOffscreen: false },
             AppSession.Wait,
             throwOnTimeout: false).Success);
         app.Screenshot("104-table-dropped");
+
+        // A dropped view waits the same way, and Discard takes every waiting change back.
+        app.TypeInto("Query 1", "CREATE VIEW RockTracks AS SELECT Name FROM Track WHERE GenreId = 1");
+        app.Chord(
+            () => AppSession.TextOf(app.Find("QueryStatus")).StartsWith("Done", StringComparison.Ordinal),
+            VirtualKeyShort.CONTROL,
+            VirtualKeyShort.ENTER);
+        app.Chord(
+            () => tree.FindFirstDescendant(condition => condition.ByName("Views, 1")) is not null,
+            VirtualKeyShort.F5);
+        app.FindByName("Views, 1", tree).Patterns.ExpandCollapse.Pattern.Expand();
+        app.RightClick(app.FindByName("RockTracks", tree), () => app.TryFindMenuItem("Drop...") is not null);
+        app.Click(app.FindMenuItem("Drop..."), () => app.TryFind("CatalogStatements") is not null);
+        Assert.Equal("DROP VIEW \"RockTracks\";", app.Find("CatalogStatements").Name);
+        app.Screenshot("264-drop-view-question");
+        app.PressDialogButton("Drop");
+        app.FindByName("RockTracks, dropped on save", tree);
+        app.Click(
+            app.Find("PendingDiscardButton"),
+            () => app.Window.FindFirstDescendant(condition => condition.ByAutomationId("PrimaryButton")) is not null);
+        app.PressDialogButton("Discard changes");
+        Assert.True(Retry.WhileFalse(
+            () => tree.FindFirstDescendant(condition => condition.ByName("RockTracks, dropped on save")) is null
+                && tree.FindFirstDescendant(condition => condition.ByName("RockTracks")) is not null,
+            AppSession.Wait,
+            throwOnTimeout: false).Success);
+    }
+
+    [Theory]
+    [MemberData(nameof(Themes))]
+    public void ATableRowOpensIntoItsColumnsIndexesAndForeignKeys(string theme)
+    {
+        using var app = AppSession.Launch(theme);
+        app.OpenSampleFromHelp();
+        var tree = app.Find("ObjectTree");
+
+        app.FindByName("Track", tree).Patterns.ExpandCollapse.Pattern.Expand();
+        var columns = app.FindByNamePrefix("Columns,", tree);
+        columns.Patterns.ExpandCollapse.Pattern.Expand();
+        app.FindByNamePrefix("TrackId, INTEGER", tree);
+        app.FindByNamePrefix("Indexes,", tree).Patterns.ExpandCollapse.Pattern.Expand();
+        app.FindByNamePrefix("Foreign keys,", tree).Patterns.ExpandCollapse.Pattern.Expand();
+        app.Screenshot("265-table-structure-in-tree");
+
+        // A column opens its table on Structure.
+        app.Click(app.FindByNamePrefix("TrackId, INTEGER", tree), () => app.TryFind("StructureSections") is { IsOffscreen: false });
+    }
+
+    [Theory]
+    [MemberData(nameof(Themes))]
+    public void AConnectTimeoutIsCheckedSavedAndShownAgain(string theme)
+    {
+        using var app = AppSession.Launch(theme);
+        app.Click(app.Find("NewConnectionCard"), () => app.HasWindow("New connection"));
+        var form = app.WaitForWindow("New connection");
+        app.Click(app.Find("Engine_postgres", form), () => app.TryFind("HostBox", form) is not null, form);
+        app.Find("NameBox", form).AsTextBox().Text = "Slow link";
+        app.Find("HostBox", form).AsTextBox().Text = "db.example.com";
+        var timeout = app.OpenOption(form, "ConnectTimeoutBox").AsTextBox();
+
+        timeout.Text = "0";
+        app.Find("SaveButton", form).AsButton().Invoke();
+        Assert.True(Retry.WhileFalse(
+            () => app.Find("ConnectTimeoutBox", form).Properties.FullDescription.ValueOrDefault == "Enter 1 to 600 seconds",
+            AppSession.Wait,
+            throwOnTimeout: false).Success);
+        app.Screenshot("266-connect-timeout-refused", form);
+
+        timeout.Text = "45";
+        app.Find("SaveButton", form).AsButton().Invoke();
+        app.WaitForClose("New connection");
+
+        app.RightClick(app.FindByNamePrefix("Slow link,", app.Find("ConnectionTree")));
+        app.FindMenuItem("Edit...").Patterns.Invoke.Pattern.Invoke();
+        var edit = app.WaitForWindow("Edit connection");
+        Assert.Equal("45", app.OpenOption(edit, "ConnectTimeoutBox").AsTextBox().Text);
+        app.Screenshot("267-connect-timeout", edit);
+        app.Find("CancelButton", edit).AsButton().Invoke();
+        app.WaitForClose("Edit connection");
     }
 
     [Theory]
@@ -86,11 +176,11 @@ public sealed partial class ShellTests
     public void AQueryResultExportsAsSqlInsert(string theme)
     {
         using var app = AppSession.Launch(theme);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.FindByName("Track", app.Find("ObjectTree"));
         app.TypeInto("Query 1", "SELECT GenreId, Name FROM Genre");
         app.Chord(
-            () => app.Find("QueryStatus").Name.StartsWith("Rows: ", StringComparison.Ordinal),
+            () => AppSession.TextOf(app.Find("QueryStatus")).StartsWith("Rows: ", StringComparison.Ordinal),
             VirtualKeyShort.CONTROL,
             VirtualKeyShort.ENTER);
         var grid = app.Find("ResultsGrid");
@@ -107,7 +197,7 @@ public sealed partial class ShellTests
 
     [Theory]
     [MemberData(nameof(Themes))]
-    public void ASchemaIsCreatedAndDroppedFromTheDatabaseMenuAndItsRow(string theme)
+    public void ASchemaIsCreatedFromTheDatabaseMenuAndItsDropWaitsForSave(string theme)
     {
         Assert.SkipUnless(SshTestEnvironment.Available, "Requires the Windows PostgreSQL fixture.");
         using var app = AppSession.Launch(theme);
@@ -140,12 +230,20 @@ public sealed partial class ShellTests
 
         app.Click(app.Find("DatabaseMenu"), () => app.TryFindMenuItem("New schema...") is not null);
         app.Click(app.FindMenuItem("New schema..."), () => app.TryFind("CatalogName") is not null);
+        // PostgreSQL keeps 63 bytes of a name, so nothing is planned and a bar says so in place of the statement.
+        app.Find("CatalogName").AsTextBox().Text = new string('x', 64);
+        app.Find("CatalogPlanError");
+        Assert.False(app.Find("PrimaryButton").IsEnabled);
+        Assert.True(app.TryFind("CatalogStatements") is not { } empty || AppSession.TextOf(empty).Length == 0);
         app.Find("CatalogName").AsTextBox().Text = "tablepro_sales";
         Assert.Equal(
             "CREATE SCHEMA \"tablepro_sales\";",
             AppSession.WaitForText(app.Find("CatalogStatements"), text => text.Length > 0));
+        Assert.True(app.TryFind("CatalogPlanError") is null or { IsOffscreen: true });
         app.Screenshot("107-new-schema");
-        app.PressDialogButton("Create");
+        // Enter creates, from the name it was typed in.
+        app.Find("CatalogName").Focus();
+        app.Chord(() => app.TryFind("CatalogName") is null, VirtualKeyShort.RETURN);
         var sales = Retry.WhileNull(
                 () => tree.FindFirstDescendant(condition => condition.ByName("tablepro_sales")),
                 AppSession.Wait,
@@ -157,8 +255,24 @@ public sealed partial class ShellTests
         Assert.Equal("DROP SCHEMA \"tablepro_sales\";", app.Find("CatalogStatements").Name);
         app.Screenshot("108-drop-schema");
         app.PressDialogButton("Drop");
+
+        // Nothing ran yet: the row says it waits, and its menu takes the drop back.
+        var waiting = app.FindByName("tablepro_sales, dropped on save", tree);
+        app.RightClick(waiting, () => app.TryFindMenuItem("Cancel drop of “tablepro_sales”") is not null);
+        app.Click(app.FindMenuItem("Cancel drop of “tablepro_sales”"));
+        app.RightClick(
+            app.FindByName("tablepro_sales", tree),
+            () => app.TryFindMenuItem("Drop schema “tablepro_sales”...") is not null);
+        app.Click(app.FindMenuItem("Drop schema “tablepro_sales”..."), () => app.TryFind("CatalogStatements") is not null);
+        app.PressDialogButton("Drop");
+        app.FindByName("tablepro_sales, dropped on save", tree);
+
+        app.Click(app.Find("PendingSaveButton"), () => app.TryFind("SaveReviewStatements") is not null);
+        Assert.Equal("DROP SCHEMA \"tablepro_sales\";", app.Find("SaveReviewStatements").Name);
+        app.PressDialogButton("Save");
         Assert.True(Retry.WhileFalse(
-            () => tree.FindFirstDescendant(condition => condition.ByName("tablepro_sales")) is null,
+            () => tree.FindFirstDescendant(condition => condition.ByName("tablepro_sales, dropped on save")) is null
+                && tree.FindFirstDescendant(condition => condition.ByName("tablepro_sales")) is null,
             AppSession.Wait,
             throwOnTimeout: false).Success);
     }

@@ -9,10 +9,12 @@ use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use tablepro_account::{AccountError, AccountStatus, Device, Profile, read_offline_file_blocking};
+use tablepro_account::support::{self, Purchase, Referrer};
+use tablepro_account::{AccountError, AccountStatus, Device, ManagedPolicy, Profile, read_offline_file_blocking};
 use tablepro_session::runtime::Tasks;
 use tokio_util::sync::CancellationToken;
 
+use super::account_server;
 use super::account_view::{
     self, Facts, FeatureRow, Fetch, Listing, Mode, Notice, NoticeAction, Plan, PlanRow, Removal,
 };
@@ -25,11 +27,6 @@ use crate::ui::icons;
 
 const CANCEL: &str = "cancel";
 const REMOVE: &str = "remove";
-// The source macOS's Settings > Account sends, so upgrade_clicked and the pricing page's referrer read the same
-// from both apps; the query goes before the fragment, where the site reads it.
-const UPGRADE_SOURCE: &str = "app-settings";
-const PRICING: &str = "https://tablepro.app/?ref=app-settings#pricing";
-const LICENSING_GUIDE: &str = "https://docs.tablepro.app/features/licensing";
 
 mod imp {
     use libadwaita::subclass::prelude::*;
@@ -69,6 +66,8 @@ mod imp {
         pub(super) signed_in_pending: Cell<bool>,
         pub(super) limit_dialog: RefCell<Option<Rc<DeviceLimitDialog>>>,
         pub(super) following: RefCell<Vec<glib::JoinHandle<()>>>,
+        // The organization's values change without a status change, as a refused file while signed out.
+        pub(super) follows_policy: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -215,7 +214,7 @@ impl AccountPage {
         imp.sign_in_attempt.set(attempt);
         imp.failure.replace(None);
         self.render();
-        // Cancel ends the wait for the browser only, so tokens already on their way are still stored.
+        // Stop ends the wait for the browser only, so tokens already on their way are still stored.
         let signing_in = deps
             .tasks
             .spawn_task(async move { account.sign_in(cancel.cancelled_owned()).await });
@@ -413,6 +412,22 @@ impl AccountPage {
 
     fn status_changed(&self) {
         let imp = self.imp();
+        if !imp.follows_policy.get()
+            && let Some((_, account)) = self.ready()
+        {
+            imp.follows_policy.set(true);
+            let mut policy = account.watch_policy();
+            let page = self.downgrade();
+            let following = glib::spawn_future_local(async move {
+                while policy.changed().await.is_ok() {
+                    let Some(page) = page.upgrade() else {
+                        return;
+                    };
+                    page.render();
+                }
+            });
+            imp.following.borrow_mut().push(following);
+        }
         let mode = account_view::mode(&self.status());
         if imp.shown_mode.replace(Some(mode)) != Some(mode) {
             imp.profile.replace(Fetch::Idle);
@@ -503,16 +518,22 @@ impl AccountPage {
         }
         self.render_features(&account_view::features(&facts));
         if mode == Mode::SignedOut {
-            let buy = self.web_row(&gettext("Buy a License"), PRICING);
+            let buy = plain_row(&gettext("Buy a License"), None);
+            buy.set_activatable(true);
+            buy.add_suffix(&decoration(icons::WEB_BROWSER));
+            buy.set_tooltip_text(Some(&account_view::purchase_hint(self.purchase().page)));
             let page = self.downgrade();
             buy.connect_activated(move |_| {
                 if let Some(page) = page.upgrade() {
-                    page.upgrade_clicked();
+                    page.buy_license();
                 }
             });
             self.add(&imp.license_group, &buy);
         }
-        let guide = self.web_row(&gettext("Learn More About Licensing"), LICENSING_GUIDE);
+        let guide = self.web_row(
+            &gettext("Learn More About Licensing"),
+            support::LICENSING_GUIDE.to_owned(),
+        );
         self.add(&imp.license_group, &guide);
         imp.devices_group.set_visible(mode == Mode::SignedIn);
         imp.teams_group.set_visible(mode == Mode::SignedIn);
@@ -540,6 +561,15 @@ impl AccountPage {
         let unavailable = start.as_ref().and_then(account_unavailable_message);
         if let Some(reason) = unavailable {
             self.add(&group, &warning_row(&gettext("Accounts Unavailable"), &reason));
+            return;
+        }
+        let account = self.ready().map(|(_, account)| account);
+        // A refused source is not absence: the core withholds every sign-in and account call (core ADR 0055).
+        if account
+            .as_ref()
+            .is_some_and(|account| account.policy() == ManagedPolicy::Refused)
+        {
+            self.add(&group, &account_server::policy_refused_row());
             return;
         }
         let ready = matches!(start, Some(AccountStart::Ready(_)));
@@ -575,7 +605,7 @@ impl AccountPage {
                 let name = identity.map_or_else(|| gettext("Offline File"), |identity| identity.name);
                 let signing_in = imp.signing_in.borrow().is_some();
                 let subtitle = match signing_in {
-                    true => gettext("Finish signing in in the web browser that opened."),
+                    true => gettext("Finish in the web browser that opened"),
                     false => gettext("Using an offline file"),
                 };
                 let row = identity_row(&name, Some(&subtitle));
@@ -587,18 +617,27 @@ impl AccountPage {
             }
             (Mode::SignedOut, _) => self.render_sign_in(&group, ready),
         }
+        if let Some(account) = account {
+            self.render_server(&group, &account, mode);
+        }
         if let Some(failure) = imp.failure.borrow().as_ref() {
-            self.add(&group, &warning_row(&gettext("Sign-In Failed"), failure));
+            self.add(&group, &warning_row(&gettext("Could Not Sign In"), failure));
         }
     }
 
     fn render_sign_in(&self, group: &adw::PreferencesGroup, ready: bool) {
         let signing_in = self.imp().signing_in.borrow().is_some();
+        let server = self.ready().map(|(_, account)| account.server());
         let row = adw::ActionRow::builder()
-            .title(gettext("Sign In to TablePro"))
-            .subtitle(match signing_in {
-                true => gettext("Finish signing in in the web browser that opened."),
-                false => gettext("Use your plan on this computer. Everything else works without an account."),
+            .title(
+                server
+                    .as_ref()
+                    .map_or_else(|| gettext("Sign In to TablePro"), account_server::sign_in_title),
+            )
+            .subtitle(match (signing_in, &server) {
+                (true, _) => gettext("Finish in the web browser that opened"),
+                (false, Some(server)) => account_server::sign_in_subtitle(server),
+                (false, None) => gettext("Use your plan on this computer. Everything else works without an account."),
             })
             .build();
         if signing_in {
@@ -609,10 +648,53 @@ impl AccountPage {
         self.add(group, &row);
     }
 
+    fn render_server(&self, group: &adw::PreferencesGroup, account: &tablepro_account::Account, mode: Mode) {
+        let server = account.server();
+        let choice = account_server::server_choice(&server, mode == Mode::SignedOut);
+        let page = self.downgrade();
+        let chosen: Rc<dyn Fn(Option<String>)> = Rc::new(move |origin| {
+            if let Some(page) = page.upgrade() {
+                page.choose_server(origin);
+            }
+        });
+        let free = !self.imp().busy.get() && self.imp().signing_in.borrow().is_none();
+        if let Some(row) = account_server::choice_row(&choice, free, chosen) {
+            self.add(group, &row);
+        }
+        if !server.is_company || mode == Mode::SignedOut {
+            return;
+        }
+        let subtitle = account.license().map_or_else(
+            || gettext("Not verified yet"),
+            |license| account_server::license_subtitle(&license, Utc::now()),
+        );
+        let row = adw::ActionRow::builder()
+            .title(gettext("Server License"))
+            .subtitle(subtitle)
+            .build();
+        self.add(group, &row);
+    }
+
+    // A server other than the one signed in to signs out of that one first, which the status then shows.
+    fn choose_server(&self, origin: Option<String>) {
+        let Some((_, account)) = self.ready() else {
+            return;
+        };
+        self.imp().failure.replace(None);
+        self.run(
+            async move { account.choose_server(origin.as_deref()).await },
+            |page, result| {
+                if let Err(error) = result {
+                    page.imp().failure.replace(Some(account_error_message(&error)));
+                }
+            },
+        );
+    }
+
     fn add_sign_in_progress(&self, row: &adw::ActionRow) {
         row.add_suffix(&adw::Spinner::new());
         let cancel = gtk4::Button::builder()
-            .label(gettext("Cancel"))
+            .label(gettext("Stop"))
             .valign(gtk4::Align::Center)
             .build();
         let page = self.downgrade();
@@ -687,18 +769,18 @@ impl AccountPage {
                         "Pro or a seat in a team gives you a license for 3 devices at a time.",
                     ))
                     .build();
-                let upgrade = gtk4::Button::builder()
-                    .label(gettext("Upgrade…"))
+                let buy = gtk4::Button::builder()
+                    .label(gettext("Buy a License"))
+                    .tooltip_text(account_view::purchase_hint(self.purchase().page))
                     .valign(gtk4::Align::Center)
                     .build();
                 let page = self.downgrade();
-                upgrade.connect_clicked(move |_| {
+                buy.connect_clicked(move |_| {
                     if let Some(page) = page.upgrade() {
-                        page.upgrade_clicked();
-                        page.open_portal("/billing");
+                        page.buy_license();
                     }
                 });
-                row.add_suffix(&upgrade);
+                row.add_suffix(&buy);
                 self.add(&group, &row);
             }
             Ok(Plan::Licenses(rows)) => {
@@ -719,7 +801,7 @@ impl AccountPage {
         let billing = gtk4::Button::builder()
             .label(gettext("Billing…"))
             .valign(gtk4::Align::Center)
-            .tooltip_text(gettext("Opens in your web browser"))
+            .tooltip_text(gettext("Opens in Your Web Browser"))
             .build();
         let page = self.downgrade();
         billing.connect_clicked(move |_| {
@@ -881,15 +963,15 @@ impl AccountPage {
         row
     }
 
-    fn web_row(&self, title: &str, address: &'static str) -> adw::ActionRow {
+    fn web_row(&self, title: &str, address: String) -> adw::ActionRow {
         let row = plain_row(title, None);
         row.set_activatable(true);
         row.add_suffix(&decoration(icons::WEB_BROWSER));
-        row.set_tooltip_text(Some(&gettext("Opens in your web browser")));
+        row.set_tooltip_text(Some(&gettext("Opens in Your Web Browser")));
         let page = self.downgrade();
         row.connect_activated(move |_| {
             if let Some(page) = page.upgrade() {
-                page.open_uri(address.to_owned());
+                page.open_uri(address.clone());
             }
         });
         row
@@ -899,7 +981,7 @@ impl AccountPage {
         let row = plain_row(title, subtitle);
         row.set_activatable(true);
         row.add_suffix(&decoration(icons::WEB_BROWSER));
-        row.set_tooltip_text(Some(&gettext("Opens in your web browser")));
+        row.set_tooltip_text(Some(&gettext("Opens in Your Web Browser")));
         let page = self.downgrade();
         let path = path.to_owned();
         row.connect_activated(move |_| {
@@ -1001,7 +1083,12 @@ impl AccountPage {
         let Some(deps) = self.imp().deps.get() else {
             return;
         };
-        self.open_uri(format!("{}{path}", deps.handle.portal));
+        match deps.handle.account_portal() {
+            Some(portal) => self.open_uri(format!("{portal}{path}")),
+            None => self.toast(&gettext(
+                "Your organization’s account page opens once TablePro reaches your organization’s server.",
+            )),
+        }
     }
 
     fn open_uri(&self, address: String) {
@@ -1015,10 +1102,19 @@ impl AccountPage {
         });
     }
 
-    fn upgrade_clicked(&self) {
+    fn purchase(&self) -> Purchase {
+        self.imp().deps.get().map_or_else(
+            || Purchase::signed_out(&Referrer::Settings),
+            |deps| deps.handle.purchase(&Referrer::Settings),
+        )
+    }
+
+    // Read at the click, since a sign-in or a refresh can change the page it opens while this page shows.
+    fn buy_license(&self) {
         if let Some(deps) = self.imp().deps.get() {
-            deps.telemetry.upgrade_clicked(UPGRADE_SOURCE);
+            deps.telemetry.upgrade_clicked(&Referrer::Settings.code());
         }
+        self.open_uri(self.purchase().url);
     }
 
     fn toast(&self, message: &str) {
@@ -1090,8 +1186,8 @@ fn included(included: bool) -> gtk4::Widget {
         false => {
             let icon = gtk4::Image::from_icon_name(icons::CHANGES_PREVENT);
             icon.add_css_class("dim-label");
-            icon.set_tooltip_text(Some(&gettext("Not included")));
-            icon.update_property(&[gtk4::accessible::Property::Label(&gettext("Not included"))]);
+            icon.set_tooltip_text(Some(&gettext("Not Included")));
+            icon.update_property(&[gtk4::accessible::Property::Label(&gettext("Not Included"))]);
             icon.upcast()
         }
     }
@@ -1105,6 +1201,11 @@ fn dim_label(text: &str) -> gtk4::Label {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "a test runs the account stack's browser step with node"
+    )]
+
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1112,9 +1213,19 @@ mod tests {
     use async_trait::async_trait;
     use chrono::TimeDelta;
     use tablepro_account::{
-        Account, AccountSettings, AppClient, BrowserLauncher, CallbackPage, DeviceDescription, Endpoints,
-        EntitlementClaims, EntitlementProblem, LicenseClaim, MachineId, Membership, SignedIn, TeamClaim, Url, fakes,
+        Account, AccountHosts, AccountSettings, AppClient, BrowserLauncher, CallbackPage, DeviceDescription, Endpoints,
+        EntitlementClaims, EntitlementProblem, FixedServer, InstallId, LicenseClaim, LicenseKeys, MachineId,
+        Membership, PolicyValues, ServerPolicy, ServerSettings, SignedIn, SingleVault, TeamClaim, Url, fakes,
     };
+
+    // A stand-in for tablepro.app that signs with the test key, as `fakes::claims` names it.
+    fn stub_server(endpoints: Endpoints) -> FixedServer {
+        FixedServer {
+            endpoints,
+            keys: fakes::keys().expect("the test key"),
+            issuer: fakes::ISSUER.to_owned(),
+        }
+    }
     use tokio::sync::watch;
 
     use super::*;
@@ -1169,6 +1280,7 @@ mod tests {
                 AccountHandle {
                     status: status_receiver,
                     start: start_receiver,
+                    restored: watch::channel(false).1,
                     portal: PORTAL.to_owned(),
                 },
                 runtime.tasks(),
@@ -1191,36 +1303,26 @@ mod tests {
             let base = "http://127.0.0.1:1".to_owned();
             let endpoints = Endpoints::new(&base, &format!("{base}/v2")).expect("the endpoints");
             let machine = MachineId::derive("4c4f5e2a0b6d4f3c9e8a7b6c5d4e3f20\n").expect("a machine ID");
-            self.ready_with(
-                endpoints,
-                fakes::keys().expect("the test key"),
-                machine,
-                self.browser.clone(),
-            );
+            self.ready_with(stub_server(endpoints), machine, self.browser.clone());
         }
 
-        fn ready_with(
-            &self,
-            endpoints: Endpoints,
-            keys: tablepro_account::EntitlementKeys,
-            machine_id: MachineId,
-            browser: Arc<dyn BrowserLauncher>,
-        ) {
+        fn ready_with(&self, server: FixedServer, machine_id: MachineId, browser: Arc<dyn BrowserLauncher>) {
             let settings = AccountSettings {
                 client: AppClient::LINUX,
-                endpoints,
+                server: ServerSettings::Fixed(server),
                 device: DeviceDescription {
                     name: "Ada's laptop".to_owned(),
                     app_version: "0.1.0".to_owned(),
                     os_version: "Ubuntu 26.04".to_owned(),
                 },
+                install_id: InstallId::derive(&machine_id, b"1000"),
                 machine_id,
-                keys,
                 account_file: self.dir.path().join("account.json"),
                 callback_page: CallbackPage {
                     finished: String::new(),
                     unknown: String::new(),
                 },
+                legacy_entitlement_file: None,
             };
             let account = Account::new(
                 settings,
@@ -1229,6 +1331,40 @@ mod tests {
                 self.status.clone(),
             )
             .expect("an account");
+            self.start.send_replace(AccountStart::Ready(account));
+            self.settle();
+        }
+
+        // tablepro.app or a company server, as a release build picks under the organization's values. Nothing is
+        // called before a sign-in, so no server answers.
+        fn ready_resolved(&self, managed: ManagedPolicy) {
+            let machine = MachineId::derive("4c4f5e2a0b6d4f3c9e8a7b6c5d4e3f20\n").expect("a machine ID");
+            let settings = AccountSettings {
+                client: AppClient::LINUX,
+                server: ServerSettings::Resolved(ServerPolicy {
+                    managed,
+                    license_keys: LicenseKeys::release(),
+                }),
+                device: DeviceDescription {
+                    name: "Ada's laptop".to_owned(),
+                    app_version: "0.1.0".to_owned(),
+                    os_version: "Ubuntu 26.04".to_owned(),
+                },
+                install_id: InstallId::derive(&machine, b"1000"),
+                machine_id: machine,
+                account_file: self.dir.path().join("account.json"),
+                callback_page: CallbackPage {
+                    finished: String::new(),
+                    unknown: String::new(),
+                },
+                legacy_entitlement_file: None,
+            };
+            let hosts = AccountHosts {
+                vaults: Arc::new(SingleVault(Arc::new(MemoryKeyring::default()))),
+                browser: self.browser.clone(),
+                web_authenticator: None,
+            };
+            let account = Account::open(settings, hosts, self.status.clone()).expect("an account");
             self.start.send_replace(AccountStart::Ready(account));
             self.settle();
         }
@@ -1321,6 +1457,8 @@ mod tests {
             entitlement: Some(fakes::entitlement(&claims).expect("an entitlement")),
             problem: None,
             remembered: true,
+            session_id: None,
+            method: None,
         }))
     }
 
@@ -1345,7 +1483,75 @@ mod tests {
             last_seen_at: Utc::now() - TimeDelta::hours(5),
             licensed_at: Some(Utc::now()),
             offline_until: None,
+            key_device: None,
         }
+    }
+
+    #[gtk4::test]
+    fn signed_out_on_tablepro_app_the_page_offers_a_company_server() {
+        let harness = Harness::new(None);
+        harness.ready_resolved(ManagedPolicy::default());
+
+        let imp = harness.page.imp();
+        assert_eq!(
+            harness.titles(&imp.account_group),
+            ["Sign In to TablePro", "Company Server"]
+        );
+        assert!(harness.button(&harness.page, "Use a Company Server…").is_sensitive());
+        harness.audit();
+    }
+
+    #[gtk4::test]
+    fn a_company_server_the_organization_holds_the_app_to_is_named_and_offers_no_other() {
+        let harness = Harness::new(None);
+        harness.ready_resolved(ManagedPolicy::Values(PolicyValues {
+            account_server_url: Some("https://tablepro.example.com".to_owned()),
+            allow_other_account_servers: Some(false),
+            ..PolicyValues::default()
+        }));
+
+        let imp = harness.page.imp();
+        assert_eq!(
+            harness.titles(&imp.account_group),
+            ["Sign In to tablepro.example.com", "Account Server"]
+        );
+        assert_eq!(
+            harness.row("Account Server").subtitle().as_deref(),
+            Some("tablepro.example.com, set by your organization")
+        );
+        assert_eq!(
+            harness.row("Sign In to tablepro.example.com").subtitle().as_deref(),
+            Some("Your organization’s TablePro server.")
+        );
+        harness.audit();
+    }
+
+    #[gtk4::test]
+    fn a_policy_refused_while_the_page_is_open_takes_the_sign_in_away() {
+        let harness = Harness::new(None);
+        harness.ready_resolved(ManagedPolicy::default());
+        let account = harness.page.ready().map(|(_, account)| account).expect("an account");
+
+        account.apply_policy(ManagedPolicy::Refused);
+        harness.settle();
+
+        let imp = harness.page.imp();
+        assert_eq!(harness.titles(&imp.account_group), ["Organization Policy Unreadable"]);
+    }
+
+    #[gtk4::test]
+    fn a_policy_that_could_not_be_read_leaves_no_way_to_sign_in() {
+        let harness = Harness::new(None);
+        harness.ready_resolved(ManagedPolicy::Refused);
+
+        let imp = harness.page.imp();
+        assert_eq!(harness.titles(&imp.account_group), ["Organization Policy Unreadable"]);
+        assert!(
+            descendants(&harness.page)
+                .iter()
+                .filter_map(|widget| widget.downcast_ref::<gtk4::Button>())
+                .all(|button| button.label().as_deref() != Some("Sign In…"))
+        );
     }
 
     #[gtk4::test]
@@ -1372,6 +1578,14 @@ mod tests {
         assert_eq!(
             harness.titles(&imp.license_group),
             ["Buy a License", "Learn More About Licensing"]
+        );
+        assert_eq!(
+            harness.row("Buy a License").tooltip_text().as_deref(),
+            Some("Opens the pricing page in your browser.")
+        );
+        assert_eq!(
+            harness.page.purchase().url,
+            "https://tablepro.app/?ref=app-settings#pricing"
         );
         assert!(
             descendants(&harness.page)
@@ -1451,7 +1665,7 @@ mod tests {
         assert!(!harness.row("Pro").is_activatable());
         assert_eq!(
             imp.devices_group.description().as_deref(),
-            Some("A license covers 3 devices at a time, Mac or Linux.")
+            Some("A license covers 3 devices at a time.")
         );
         assert_eq!(harness.titles(&imp.devices_group), ["Ada's laptop", "Ada's Mac"]);
         assert!(
@@ -1477,7 +1691,7 @@ mod tests {
     }
 
     #[gtk4::test]
-    fn a_free_account_says_what_pro_or_a_team_seat_gives_and_offers_upgrade() {
+    fn a_free_account_says_what_pro_or_a_team_seat_gives_and_offers_its_checkout() {
         let harness = Harness::new(None);
         harness.ready();
         let imp = harness.page.imp();
@@ -1493,7 +1707,16 @@ mod tests {
             harness.row("Free").subtitle().as_deref(),
             Some("Pro or a seat in a team gives you a license for 3 devices at a time.")
         );
-        harness.button(&harness.row("Free"), "Upgrade…");
+        let buy = harness.button(&harness.row("Free"), "Buy a License");
+        assert_eq!(
+            buy.tooltip_text().as_deref(),
+            Some("Opens checkout for your account in your browser.")
+        );
+        // The harness's development stack sells through its own portal, as tablepro.app does.
+        assert_eq!(
+            harness.page.purchase().url,
+            "http://127.0.0.1:1/buy?utm_source=app-settings&account=acct_01k8d6wk00f8xsr79e7x052rkk"
+        );
         assert_eq!(harness.titles(&imp.license_group), ["Learn More About Licensing"]);
         harness.audit();
     }
@@ -1513,7 +1736,7 @@ mod tests {
             let locked = descendants(&row).iter().any(|widget| {
                 widget
                     .downcast_ref::<gtk4::Image>()
-                    .is_some_and(|icon| icon.tooltip_text().as_deref() == Some("Not included"))
+                    .is_some_and(|icon| icon.tooltip_text().as_deref() == Some("Not Included"))
             });
             (included, locked)
         };
@@ -1629,6 +1852,8 @@ mod tests {
             entitlement: None,
             problem: Some(EntitlementProblem::DeviceLimitReached(holders.clone())),
             remembered: true,
+            session_id: None,
+            method: None,
         })));
         let window = OwnedWindow::presented(adw::Window::builder().default_width(900).default_height(700).build());
         window.set_content(Some(&harness.page));
@@ -1687,6 +1912,8 @@ mod tests {
                 entitlement: None,
                 problem: Some(problem),
                 remembered: true,
+                session_id: None,
+                method: None,
             })));
             harness
                 .page
@@ -1718,12 +1945,7 @@ mod tests {
         let machine = MachineId::derive("4c4f5e2a0b6d4f3c9e8a7b6c5d4e3f20\n").expect("a machine ID");
         let stub = limit_stub(&machine);
         let endpoints = Endpoints::new(&stub.url, &format!("{}/v2", stub.url)).expect("the endpoints");
-        harness.ready_with(
-            endpoints,
-            fakes::keys().expect("the test key"),
-            machine,
-            Arc::new(Approving),
-        );
+        harness.ready_with(stub_server(endpoints), machine, Arc::new(Approving));
         let window = OwnedWindow::presented(adw::Window::builder().default_width(900).default_height(700).build());
         window.set_content(Some(&harness.page));
         let toasts = Rc::new(RefCell::new(Vec::new()));
@@ -1795,12 +2017,7 @@ mod tests {
         let machine = MachineId::derive("4c4f5e2a0b6d4f3c9e8a7b6c5d4e3f20\n").expect("a machine ID");
         let stub = limit_stub_then(&machine, false);
         let endpoints = Endpoints::new(&stub.url, &format!("{}/v2", stub.url)).expect("the endpoints");
-        harness.ready_with(
-            endpoints,
-            fakes::keys().expect("the test key"),
-            machine,
-            Arc::new(Approving),
-        );
+        harness.ready_with(stub_server(endpoints), machine, Arc::new(Approving));
         let window = OwnedWindow::presented(adw::Window::builder().default_width(900).default_height(700).build());
         window.set_content(Some(&harness.page));
         let toasts = Rc::new(RefCell::new(Vec::new()));
@@ -1838,12 +2055,7 @@ mod tests {
         let machine = MachineId::derive("4c4f5e2a0b6d4f3c9e8a7b6c5d4e3f20\n").expect("a machine ID");
         let stub = limit_stub(&machine);
         let endpoints = Endpoints::new(&stub.url, &format!("{}/v2", stub.url)).expect("the endpoints");
-        harness.ready_with(
-            endpoints,
-            fakes::keys().expect("the test key"),
-            machine,
-            Arc::new(Approving),
-        );
+        harness.ready_with(stub_server(endpoints), machine, Arc::new(Approving));
         let window = OwnedWindow::presented(adw::Window::builder().default_width(900).default_height(700).build());
         window.set_content(Some(&harness.page));
         let refresh = "POST /v2/devices/dev_here/entitlement";
@@ -1898,7 +2110,7 @@ mod tests {
                 .subtitle()
                 .is_some_and(|text| text.contains("web browser"))
         );
-        harness.button(&harness.page, "Cancel").emit_clicked();
+        harness.button(&harness.page, "Stop").emit_clicked();
         harness.settle();
         wait_until(WAIT, || {
             harness.settle();
@@ -1918,7 +2130,7 @@ mod tests {
 
         harness.button(&harness.page, "Sign In…").emit_clicked();
         wait_until(WAIT, || opened() == 1).expect("the browser opened");
-        harness.button(&harness.page, "Cancel").emit_clicked();
+        harness.button(&harness.page, "Stop").emit_clicked();
         harness.button(&harness.page, "Sign In…").emit_clicked();
         wait_until(WAIT, || opened() == 2).expect("the browser opened again");
         let _ = wait_until(Duration::from_millis(500), || {
@@ -1932,7 +2144,7 @@ mod tests {
                 .subtitle()
                 .is_some_and(|text| text.contains("web browser"))
         );
-        harness.button(&harness.page, "Cancel").emit_clicked();
+        harness.button(&harness.page, "Stop").emit_clicked();
     }
 
     #[gtk4::test]
@@ -1946,12 +2158,12 @@ mod tests {
             descendants(&harness.page)
                 .into_iter()
                 .filter_map(|widget| widget.downcast::<adw::ActionRow>().ok())
-                .any(|row| row.title() == "Sign-In Failed")
+                .any(|row| row.title() == "Could Not Sign In")
         })
         .expect("the failure shown");
 
         assert_eq!(
-            harness.row("Sign-In Failed").subtitle().as_deref(),
+            harness.row("Could Not Sign In").subtitle().as_deref(),
             Some("TablePro could not open the sign-in page in a web browser.")
         );
     }
@@ -2009,7 +2221,7 @@ mod tests {
                 .filter_map(|widget| widget.downcast::<gtk4::Button>().ok())
                 .all(|button| button.label().is_none_or(|label| label != "Sign In…"))
         );
-        harness.button(&row, "Cancel").emit_clicked();
+        harness.button(&row, "Stop").emit_clicked();
         wait_until(WAIT, || {
             harness.settle();
             harness
@@ -2156,12 +2368,7 @@ mod tests {
         let revoking = Arc::new(AtomicBool::new(true));
         let stub = sign_out_stub(&machine, revoking.clone());
         let endpoints = Endpoints::new(&stub.url, &format!("{}/v2", stub.url)).expect("the endpoints");
-        harness.ready_with(
-            endpoints,
-            fakes::keys().expect("the test key"),
-            machine,
-            Arc::new(Approving),
-        );
+        harness.ready_with(stub_server(endpoints), machine, Arc::new(Approving));
         let window = OwnedWindow::presented(adw::Window::builder().default_width(900).default_height(700).build());
         window.set_content(Some(&harness.page));
         let shows = |title: &str| {
@@ -2204,12 +2411,7 @@ mod tests {
         let revoking = Arc::new(AtomicBool::new(true));
         let stub = sign_out_stub(&machine, revoking.clone());
         let endpoints = Endpoints::new(&stub.url, &format!("{}/v2", stub.url)).expect("the endpoints");
-        harness.ready_with(
-            endpoints,
-            fakes::keys().expect("the test key"),
-            machine,
-            Arc::new(Approving),
-        );
+        harness.ready_with(stub_server(endpoints), machine, Arc::new(Approving));
         let window = OwnedWindow::presented(adw::Window::builder().default_width(900).default_height(700).build());
         window.set_content(Some(&harness.page));
         let shows = |title: &str| {
@@ -2249,12 +2451,7 @@ mod tests {
         let machine = MachineId::derive("4c4f5e2a0b6d4f3c9e8a7b6c5d4e3f20\n").expect("a machine ID");
         let stub = sign_out_stub(&machine, Arc::new(AtomicBool::new(false)));
         let endpoints = Endpoints::new(&stub.url, &format!("{}/v2", stub.url)).expect("the endpoints");
-        harness.ready_with(
-            endpoints,
-            fakes::keys().expect("the test key"),
-            machine,
-            Arc::new(Approving),
-        );
+        harness.ready_with(stub_server(endpoints), machine, Arc::new(Approving));
         let window = OwnedWindow::presented(adw::Window::builder().default_width(900).default_height(700).build());
         window.set_content(Some(&harness.page));
         let asked_me = || stub.requests().iter().filter(|it| *it == "GET /v2/me").count();
@@ -2282,7 +2479,7 @@ mod tests {
         #[ignore = "requires a tablepro-cloud stack"]
         fn the_page_signs_in_through_the_browser_shows_the_account_and_signs_out() {
             let read = |name: &str| {
-                std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set; see linux/docs/testing.md"))
+                std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set; see core/docs/testing.md"))
             };
             let email = format!(
                 "linux-page-{}@{}",
@@ -2300,7 +2497,12 @@ mod tests {
                 email: email.clone(),
                 profile: tempfile::tempdir().expect("a browser profile"),
             });
-            harness.ready_with(endpoints, keys, machine, browser);
+            let server = FixedServer {
+                issuer: endpoints.api_origin(),
+                endpoints,
+                keys,
+            };
+            harness.ready_with(server, machine, browser);
             let collector = crate::test_support::PostHogCollector::start();
             harness.share_usage_data(&collector);
             let window = OwnedWindow::presented(adw::Window::builder().default_width(900).default_height(900).build());

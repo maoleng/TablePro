@@ -9,12 +9,15 @@ use gtk4::subclass::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use tablepro_storage::saved_queries::{NewSavedQuery, SavedQuery};
-use tablepro_storage::{QueryHistory, StoragePaths};
+use tablepro_storage::{SavedQueryDatabase, StoragePaths};
 use uuid::Uuid;
 
 use super::*;
 use crate::runtime::AppRuntime;
-use crate::test_support::{OwnedWindow, assert_access_keys, descendants, drain_main_context, test_runtime, wait_until};
+use crate::services::saved_connection_list::SavedConnectionList;
+use crate::test_support::{
+    OwnedWindow, descendants, detached_list, drain_main_context, project_named, show_projects, test_runtime, wait_until,
+};
 
 // Long enough that a loaded machine cannot decide the outcome; a passing
 // test returns as soon as its condition holds.
@@ -24,6 +27,10 @@ struct Harness {
     runtime: AppRuntime,
     hold: Rc<tablepro_session::runtime::CountingHold>,
     store: SavedQueries,
+    folders: SavedQueryFolders,
+    shared: Rc<RefCell<Vec<ShareSubject>>>,
+    // The list whose scope the dialog follows; All Connections until a test shows a project.
+    saved: Rc<SavedConnectionList>,
     root: tempfile::TempDir,
 }
 
@@ -33,39 +40,53 @@ impl Harness {
         init();
         let root = tempfile::tempdir().expect("tempdir");
         let paths = StoragePaths::under(root.path(), "tablepro", "app.tablepro.TablePro");
-        let store = tokio::runtime::Builder::new_current_thread()
+        let (store, folders) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
             .block_on(async {
-                let store = QueryHistory::open(&paths).await.expect("open").saved_queries();
+                let database = SavedQueryDatabase::open(&paths).await.expect("open");
+                let store = database.saved_queries();
                 for &(name, sql, connection_id, connection_name) in queries {
                     store
                         .save(NewSavedQuery {
                             name: name.to_owned(),
                             query: sql.to_owned(),
-                            connection_id,
+                            connection_id: Some(connection_id),
                             connection_name: connection_name.to_owned(),
                         })
                         .await
                         .expect("save");
                 }
-                store
+                (store, database.saved_query_folders())
             });
         Self {
             runtime: test_runtime(),
             hold: Rc::new(tablepro_session::runtime::CountingHold::new()),
             store,
+            folders,
+            shared: Rc::default(),
+            saved: detached_list(root.path()),
             root,
         }
     }
 
+    fn in_project(&self, name: &str, connections: &[Uuid]) {
+        let project = project_named(name);
+        show_projects(&self.saved, &[(&project, connections)]);
+        self.saved.set_active_project(Some(project.id));
+    }
+
     fn dialog(&self, active_connection: Option<Uuid>) -> SavedQueriesDialog {
+        let shared = self.shared.clone();
         SavedQueriesDialog::new(SavedQueriesDialogInit {
             store: Some(self.store.clone()),
+            folders: Some(self.folders.clone()),
             active_connection,
+            saved: self.saved.clone(),
             tasks: self.runtime.tasks(),
             hold: self.hold.clone(),
+            share: Rc::new(move |subject| shared.borrow_mut().push(subject)),
         })
     }
 }
@@ -295,14 +316,80 @@ fn a_rows_menu_acts_on_the_query_that_row_shows() {
 }
 
 #[gtk4::test]
+fn a_rows_menu_files_its_query_in_a_folder_of_its_own_connection() {
+    let (harness, local, staging) = seeded();
+    let folders = harness.folders.clone();
+    let making = harness.runtime.tasks().spawn_task(async move {
+        folders.create(Some(local), "Local", None).await?;
+        folders.create(Some(staging), "Carts", None).await
+    });
+    let carts = crate::test_support::finish_on_main(WAIT, making)
+        .expect("the folders finished")
+        .expect("the task")
+        .expect("the folders");
+    let window = window();
+    let dialog = harness.dialog(Some(local));
+    dialog.present(Some(&*window));
+    wait_until(WAIT, || row_named(&dialog, "stale carts").is_some()).expect("the rows");
+
+    row_named(&dialog, "stale carts")
+        .expect("the row")
+        .activate_action("saved.move", None)
+        .expect("the action");
+
+    wait_until(WAIT, || crate::workspace::visible_alert(&*window).is_some()).expect("the folders to choose from");
+    let prompt = crate::workspace::visible_alert(&*window).expect("the prompt");
+    let choice = prompt
+        .extra_child()
+        .and_downcast::<gtk::DropDown>()
+        .expect("the folder list");
+    let offered = choice.model().and_downcast::<gtk::StringList>().expect("the folders");
+    assert_eq!(offered.n_items(), 2, "a folder of another connection was offered");
+    assert_eq!(offered.string(1).as_deref(), Some("/Carts"));
+    choice.set_selected(1);
+    crate::test_support::respond(&prompt, "move");
+    wait_until(WAIT, || {
+        named(&dialog, "stale carts").saved().and_then(|saved| saved.folder_id) == Some(carts)
+    })
+    .expect("the query filed");
+}
+
+#[gtk4::test]
+fn a_shared_query_names_the_engine_it_was_saved_for() {
+    let (harness, local, staging) = seeded();
+    let dialog = harness.dialog(Some(local));
+    wait_until(WAIT, || row_titles(&dialog).len() == 2).expect("the saved queries never listed");
+    let share = |name: &str| {
+        dialog.share_query(named(&dialog, name).id().expect("an id"));
+        let subject = harness.shared.borrow_mut().pop().expect("a share");
+        assert_eq!(subject.title, name);
+        subject.dialect
+    };
+
+    assert_eq!(
+        share("daily orders"),
+        None,
+        "the engine in front is the window's to name"
+    );
+    assert_eq!(
+        share("stale carts").as_deref(),
+        Some(""),
+        "a query of a connection that is gone took the engine in front"
+    );
+
+    show_projects(&harness.saved, &[(&project_named("Acme"), &[local, staging])]);
+    assert_eq!(share("stale carts").as_deref(), Some("postgres"));
+}
+
+#[gtk4::test]
 fn a_row_shows_its_name_and_summary_as_written() {
     init();
     let row = SavedQueryRow::default();
     let saved = SavedQuery {
-        id: 7,
+        id: Uuid::from_u128(7),
         name: "R&D <prod>".to_owned(),
         query: "\n  SELECT 1 & 2\nFROM t".to_owned(),
-        connection_id: Uuid::nil(),
+        connection_id: Some(Uuid::nil()),
         connection_name: "local".to_owned(),
         keyword: None,
         folder_id: None,
@@ -313,12 +400,143 @@ fn a_row_shows_its_name_and_summary_as_written() {
 
     row.bind(&SavedQueryObject::new(saved, 0));
 
-    let (name, summary) = row.labels();
+    let (name, summary, keyword) = row.labels();
     assert_eq!(name.label(), "R&D <prod>");
     assert!(!name.uses_markup(), "the name was read as markup");
     assert_eq!(summary.label(), "SELECT 1 & 2");
     assert!(!summary.uses_markup(), "the summary was read as markup");
-    assert_eq!(row.id(), Some(7));
+    assert!(!keyword.is_visible(), "a query with no keyword shows one");
+    assert_eq!(row.id(), Some(Uuid::from_u128(7)));
+}
+
+fn with_keyword(keyword: Option<&str>, connection_id: Option<Uuid>) -> SavedQuery {
+    SavedQuery {
+        id: Uuid::from_u128(8),
+        name: "count".to_owned(),
+        query: "SELECT COUNT(*) FROM t".to_owned(),
+        connection_id,
+        connection_name: String::new(),
+        keyword: keyword.map(str::to_owned),
+        folder_id: None,
+        order: 0,
+        created_at: SystemTime::UNIX_EPOCH,
+        updated_at: SystemTime::UNIX_EPOCH,
+    }
+}
+
+#[gtk4::test]
+fn a_row_shows_its_keyword() {
+    init();
+    let row = SavedQueryRow::default();
+
+    row.bind(&SavedQueryObject::new(with_keyword(Some("cnt"), None), 0));
+
+    let (_, _, keyword) = row.labels();
+    assert!(keyword.is_visible());
+    assert_eq!(keyword.label(), "cnt");
+}
+
+#[gtk4::test]
+fn the_queries_with_no_connection_are_the_all_connections_section() {
+    let global = SavedQueryObject::new(with_keyword(None, None), 0);
+    let mut own = with_keyword(None, Some(Uuid::new_v4()));
+    own.connection_name = "local".to_owned();
+    let own = SavedQueryObject::new(own, 1);
+
+    assert_eq!(section_title(Some(&global)), "All Connections");
+    assert_eq!(section_title(Some(&own)), "local");
+    assert_eq!(section_title(None), "");
+}
+
+#[gtk4::test]
+fn a_keyword_set_from_the_dialog_is_listed_with_its_query() {
+    let (harness, local, _staging) = seeded();
+    let dialog = harness.dialog(Some(local));
+    wait_until(WAIT, || row_titles(&dialog).len() == 2).expect("the saved queries never listed");
+    let id = named(&dialog, "daily orders").id().expect("an id");
+
+    dialog.set_keyword(id, "daily".to_owned());
+    assert_eq!(harness.hold.live(), 1, "the keyword holds the process");
+
+    wait_until(WAIT, || named(&dialog, "daily orders").keyword() == Some("daily")).expect("the keyword listed");
+    dialog.set_keyword(id, String::new());
+    wait_until(WAIT, || named(&dialog, "daily orders").keyword().is_none()).expect("the keyword cleared");
+}
+
+fn message(prompt: &KeywordPrompt) -> Option<String> {
+    prompt.form.caption()
+}
+
+#[gtk4::test]
+fn the_keyword_prompt_checks_the_keyword_as_it_is_typed() {
+    let (harness, local, _staging) = seeded();
+    let window = window();
+    let dialog = harness.dialog(Some(local));
+    dialog.present(Some(&*window));
+    wait_until(WAIT, || row_titles(&dialog).len() == 2).expect("the saved queries never listed");
+    let orders = named(&dialog, "daily orders").id().expect("an id");
+    let prompt = dialog.keyword_prompt(orders).expect("the prompt");
+    prompt.dialog.present(Some(&dialog));
+    let allowed = || prompt.form.submit.is_sensitive();
+
+    prompt.entry.set_text("two words");
+    assert_eq!(message(&prompt).as_deref(), Some("Keyword cannot contain spaces"));
+    assert!(!allowed());
+    assert!(prompt.entry.has_css_class("error"));
+
+    prompt.entry.set_text("select");
+    wait_until(WAIT, || {
+        message(&prompt).as_deref() == Some("Shadows the SQL keyword “SELECT”")
+    })
+    .expect("the SQL word warning");
+    assert!(allowed(), "a warning blocks the keyword");
+
+    prompt.entry.set_text("daily");
+    wait_until(WAIT, || message(&prompt).is_none()).expect("a free keyword");
+    assert!(allowed());
+
+    prompt.entry.set_text("");
+    assert_eq!(message(&prompt), None);
+    assert!(allowed(), "a blank keyword cannot be cleared");
+
+    prompt.entry.set_text("daily");
+    wait_until(WAIT, || message(&prompt).is_none()).expect("a free keyword");
+    prompt.form.submit.emit_clicked();
+    wait_until(WAIT, || named(&dialog, "daily orders").keyword() == Some("daily")).expect("the keyword set");
+}
+
+#[gtk4::test]
+fn a_keyword_another_query_shows_with_is_in_use() {
+    let (harness, local, _staging) = seeded();
+    let dialog = harness.dialog(Some(local));
+    wait_until(WAIT, || row_titles(&dialog).len() == 2).expect("the saved queries never listed");
+    let store = harness.store.clone();
+    let saving = harness.runtime.tasks().spawn_task(async move {
+        let id = store
+            .save(NewSavedQuery {
+                name: "everywhere".to_owned(),
+                query: "SELECT 0".to_owned(),
+                connection_id: None,
+                connection_name: String::new(),
+            })
+            .await?
+            .id;
+        store.set_keyword(id, Some("Cnt")).await
+    });
+    crate::test_support::finish_on_main(WAIT, saving)
+        .expect("the save finished")
+        .expect("the save ran")
+        .expect("the save");
+    let orders = named(&dialog, "daily orders").id().expect("an id");
+    let prompt = dialog.keyword_prompt(orders).expect("the prompt");
+
+    prompt.entry.set_text("cnt");
+
+    wait_until(WAIT, || {
+        message(&prompt).as_deref() == Some("This keyword is already in use")
+    })
+    .expect("the keyword in use");
+    assert!(!prompt.form.submit.is_sensitive());
 }
 
 // No scenario opens the dialog, so its one field is checked here.
@@ -370,7 +588,7 @@ fn drop_the_table(root: &tempfile::TempDir) {
     use tokio_util::sync::CancellationToken;
 
     let paths = StoragePaths::under(root.path(), "tablepro", "app.tablepro.TablePro");
-    let endpoint = FileEndpoint::open_existing(paths.history_database()).expect("the history file");
+    let endpoint = FileEndpoint::open_existing(paths.saved_query_database()).expect("the saved queries file");
     let options = ConnectOptions {
         target: ConnectTarget::File(endpoint),
         workspace_settings: WorkspaceSettings::workspace(false),
@@ -413,14 +631,14 @@ fn a_list_that_cannot_be_read_says_so_and_offers_try_again() {
     assert_eq!(imp.error_page.title(), "Could Not Read Saved Queries");
     assert_eq!(
         imp.error_page.description().as_deref(),
-        Some("The query history file could not be read. It may be damaged.")
+        Some("The saved queries file could not be read. It may be damaged.")
     );
     let retry = imp
         .error_page
         .child()
         .and_downcast::<gtk::Button>()
         .expect("a Try Again button");
-    assert_eq!(retry.label().as_deref(), Some("Try Again"));
+    assert_eq!(retry.label().as_deref(), Some("_Try Again"));
 
     imp.search_entry.set_text("orders");
     dialog.apply_matches(Some(HashSet::new()));
@@ -460,41 +678,139 @@ fn copying_a_query_says_so_inside_the_dialog() {
 }
 
 #[gtk4::test]
+fn a_project_lists_only_the_queries_of_its_connections() {
+    let (harness, local, _staging) = seeded();
+    harness.in_project("Acme", &[local]);
+
+    let dialog = harness.dialog(None);
+
+    wait_until(WAIT, || visible_page(&dialog).as_deref() == Some("list")).expect("the list");
+    assert_eq!(row_titles(&dialog), ["daily orders"]);
+}
+
+#[gtk4::test]
+fn a_window_on_a_connection_of_another_project_still_lists_its_own_queries() {
+    let (harness, local, staging) = seeded();
+    harness.in_project("Acme", &[local]);
+
+    let dialog = harness.dialog(Some(staging));
+
+    wait_until(WAIT, || stored(&dialog).len() == 2).expect("both connections' queries");
+    assert_eq!(row_titles(&dialog), ["stale carts", "daily orders"]);
+}
+
+#[gtk4::test]
+fn a_project_with_no_saved_query_shows_the_empty_page_and_all_connections_lists_every_one() {
+    let (harness, _local, _staging) = seeded();
+    harness.in_project("Empty", &[]);
+
+    let empty = harness.dialog(None);
+    wait_until(WAIT, || visible_page(&empty).as_deref() == Some("empty")).expect("the empty page");
+    assert!(stored(&empty).is_empty(), "an empty project listed another's queries");
+
+    harness.saved.set_active_project(None);
+    let all = harness.dialog(None);
+    wait_until(WAIT, || stored(&all).len() == 2).expect("every query");
+}
+
+#[gtk4::test]
+fn a_switch_made_elsewhere_lists_the_new_projects_queries_and_searches_them() {
+    let (harness, local, staging) = seeded();
+    let (acme, side) = (project_named("Acme"), project_named("Side"));
+    show_projects(&harness.saved, &[(&acme, &[local]), (&side, &[staging])]);
+    harness.saved.set_active_project(Some(acme.id));
+    let dialog = harness.dialog(None);
+    wait_until(WAIT, || row_titles(&dialog) == ["daily orders"]).expect("Acme's queries");
+    dialog.imp().search_entry.set_text("carts");
+    wait_until(WAIT, || visible_page(&dialog).as_deref() == Some("empty")).expect("no match in Acme");
+
+    harness.saved.set_active_project(Some(side.id));
+
+    wait_until(WAIT, || row_titles(&dialog) == ["stale carts"]).expect("the search over Side's queries");
+    assert_eq!(stored(&dialog).len(), 1, "the old project's queries stayed");
+    harness.saved.set_active_project(None);
+    dialog.imp().search_entry.set_text("");
+    wait_until(WAIT, || stored(&dialog).len() == 2).expect("every query");
+}
+
+#[gtk4::test]
+fn a_connection_moved_between_projects_takes_its_queries_along() {
+    let (harness, local, staging) = seeded();
+    let (acme, side) = (project_named("Acme"), project_named("Side"));
+    show_projects(&harness.saved, &[(&acme, &[local]), (&side, &[staging])]);
+    harness.saved.set_active_project(Some(acme.id));
+    let dialog = harness.dialog(None);
+    wait_until(WAIT, || row_titles(&dialog) == ["daily orders"]).expect("Acme's queries");
+
+    show_projects(&harness.saved, &[(&acme, &[local, staging]), (&side, &[])]);
+    wait_until(WAIT, || stored(&dialog).len() == 2).expect("the moved connection's queries");
+
+    show_projects(&harness.saved, &[(&acme, &[]), (&side, &[local, staging])]);
+    wait_until(WAIT, || visible_page(&dialog).as_deref() == Some("empty")).expect("a project left with nothing");
+    assert!(stored(&dialog).is_empty());
+}
+
+#[gtk4::test]
+fn a_list_read_before_a_switch_cannot_replace_the_new_projects() {
+    let (harness, local, staging) = seeded();
+    let (acme, side) = (project_named("Acme"), project_named("Side"));
+    show_projects(&harness.saved, &[(&acme, &[local]), (&side, &[staging])]);
+    harness.saved.set_active_project(Some(acme.id));
+    let dialog = harness.dialog(None);
+    wait_until(WAIT, || row_titles(&dialog) == ["daily orders"]).expect("Acme's queries");
+    let old = dialog.imp().load_generation.get();
+
+    harness.saved.set_active_project(Some(side.id));
+    assert_ne!(dialog.imp().load_generation.get(), old, "the switch started no read");
+    dialog.list_arrived(old, Ok(Ok(Listing::new(Vec::new(), None))));
+
+    assert_eq!(row_titles(&dialog), ["daily orders"], "a late read was applied");
+    wait_until(WAIT, || row_titles(&dialog) == ["stale carts"]).expect("Side's queries");
+}
+
+#[gtk4::test]
+fn a_closed_dialog_stops_following_the_scope() {
+    let (harness, local, staging) = seeded();
+    let (acme, side) = (project_named("Acme"), project_named("Side"));
+    show_projects(&harness.saved, &[(&acme, &[local]), (&side, &[staging])]);
+    let dialog = harness.dialog(None);
+    wait_until(WAIT, || stored(&dialog).len() == 2).expect("every query");
+    let window = window();
+    dialog.present(Some(&*window));
+    dialog.force_close();
+    let imp = dialog.imp();
+    wait_until(WAIT, || {
+        let observer = imp.scope_observer.take();
+        imp.scope_observer.set(observer);
+        observer.is_none()
+    })
+    .expect("the dialog to close");
+    let before = imp.load_generation.get();
+
+    harness.saved.set_active_project(Some(acme.id));
+
+    assert_eq!(dialog.imp().load_generation.get(), before, "a closed dialog read again");
+}
+
+#[gtk4::test]
 fn a_dialog_with_no_database_shows_an_error() {
     init();
     let runtime = test_runtime();
+    let root = tempfile::tempdir().expect("tempdir");
     let dialog = SavedQueriesDialog::new(SavedQueriesDialogInit {
         store: None,
+        folders: None,
         active_connection: None,
+        saved: detached_list(root.path()),
         tasks: runtime.tasks(),
         hold: Rc::new(tablepro_session::runtime::CountingHold::new()),
+        share: Rc::new(|_| {}),
     });
 
     drain_main_context();
 
     assert_eq!(visible_page(&dialog).as_deref(), Some("error"));
     assert!(row_titles(&dialog).is_empty());
-}
-
-#[test]
-fn a_rename_failure_says_what_went_wrong() {
-    assert_eq!(
-        rename_failure_text(&StorageError::NameTaken),
-        "That name is already used by another saved query."
-    );
-    assert_eq!(
-        rename_failure_text(&StorageError::NotFound),
-        "That saved query was deleted elsewhere."
-    );
-    assert_eq!(
-        rename_failure_text(&StorageError::NotInitialised),
-        "The saved query could not be renamed."
-    );
-}
-
-#[test]
-fn every_row_menu_item_has_an_access_key_of_its_own() {
-    assert_access_keys(&row_menu());
 }
 
 #[gtk4::test]
@@ -504,7 +820,7 @@ fn a_change_keeps_the_process_until_it_lands_after_the_dialog_is_gone() {
     wait_until(WAIT, || row_titles(&dialog).len() == 2).expect("queries listed");
     let id = named(&dialog, "daily orders").id().expect("id");
     let (finish, finished) = tokio::sync::oneshot::channel();
-    dialog.change(StoreChange::Rename, move |store| async move {
+    dialog.change(QueryChange::Rename, move |store| async move {
         let _ = finished.await;
         store.rename(id, "weekly orders").await
     });

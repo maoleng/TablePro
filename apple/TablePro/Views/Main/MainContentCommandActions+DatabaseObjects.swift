@@ -13,10 +13,8 @@ extension MainContentCommandActions {
     }
 
     func showTableStructure() {
-        guard let object = selectedObject else { return }
-        coordinator?.openTableTab(
-            object, showStructure: true, forceNonPreview: true, activateGridFocus: true
-        )
+        guard let ref = selectedObjectRef else { return }
+        coordinator?.showStructure(of: ref)
     }
 
     var canEditViewDefinition: Bool {
@@ -77,6 +75,16 @@ extension MainContentCommandActions {
         coordinator?.editComment(of: ref)
     }
 
+    var canRunRoutine: Bool {
+        guard let coordinator, let ref = coordinator.windowSidebarState.pickedRoutine else { return false }
+        return coordinator.canRunRoutine(ref.routine)
+    }
+
+    func runRoutine() {
+        guard let coordinator, let ref = coordinator.windowSidebarState.pickedRoutine else { return }
+        coordinator.showRunRoutineSheet(ref.routine, database: ref.database, schema: ref.schema)
+    }
+
     var canSetSequenceNextValue: Bool {
         DatabaseObjectToolEligibility.canSetSequenceValue(
             selectedObject?.type,
@@ -118,11 +126,14 @@ extension MainContentCommandActions {
         )
     }
 
-    // Names only the schema: `TableInfo` carries no database, so the command falls back to the one being browsed.
     func runMaintenanceOperation(_ operation: PluginMaintenanceOperation) {
-        guard coordinator?.admitsSheetCommand() == true, let object = selectedObject else { return }
+        guard coordinator?.admitsSheetCommand() == true, let ref = selectedObjectRef else { return }
         coordinator?.showMaintenanceSheet(
-            operation: operation, tableName: object.name, schema: object.schema
+            operation: operation,
+            tableName: ref.table.name,
+            database: ref.database,
+            schema: ref.qualifyingSchema,
+            isTemporary: ref.table.isTemporary
         )
     }
 
@@ -159,12 +170,11 @@ extension MainContentCommandActions {
         coordinator?.createDatabase()
     }
 
-    // Without a clicked row, these commands use the browsed scope.
+    // The sidebar offers no copy out of a database attached beside the opened file.
     var canCopyObjects: Bool {
-        guard let coordinator else { return false }
-        return isConnected && ObjectCopyEligibility.supportsCopying(
-            editorLanguage: PluginManager.shared.editorLanguage(for: coordinator.connection.type)
-        )
+        guard let coordinator, isConnected else { return false }
+        let selection = coordinator.windowSidebarState.selectedTables
+        return !selection.contains { $0.isInAttachedDatabase(of: coordinator.connection.type) }
     }
 
     var canDuplicateDatabase: Bool {
@@ -178,9 +188,23 @@ extension MainContentCommandActions {
         )
     }
 
+    // The objects selected in the sidebar, as its own Copy To takes them, or everything browsed when none is.
     func copyObjectsToAnotherDatabase() {
-        guard coordinator?.admitsSheetCommand() == true else { return }
-        coordinator?.openCopyObjects(mode: .copyTo, database: nil, schema: nil, preselection: .wholeScope)
+        guard let coordinator, canCopyObjects, coordinator.admitsSheetCommand() else { return }
+        guard let selection = ObjectCopySidebarSelection(
+            coordinator.windowSidebarState.selectedTables,
+            browsedDatabase: coordinator.browseDatabaseName,
+            browsedSchema: coordinator.browseSchemaName
+        ) else {
+            coordinator.openCopyObjects(mode: .copyTo, database: nil, schema: nil, preselection: .wholeScope)
+            return
+        }
+        coordinator.openCopyObjects(
+            mode: .copyTo,
+            database: selection.database,
+            schema: selection.schema,
+            preselection: .objects(selection.objects)
+        )
     }
 
     func duplicateCurrentDatabase() {
@@ -192,8 +216,8 @@ extension MainContentCommandActions {
         isConnected && coordinator?.canSearchDatabase == true
     }
 
+    // The Search navigator, not a sheet, so an open sheet does not hold it back.
     func searchDatabase() {
-        guard coordinator?.admitsSheetCommand() == true else { return }
         coordinator?.openDatabaseSearch(database: nil, schema: nil)
     }
 }

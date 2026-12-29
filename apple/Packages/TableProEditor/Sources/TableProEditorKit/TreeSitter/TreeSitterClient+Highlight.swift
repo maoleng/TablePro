@@ -11,7 +11,9 @@ import TableProGrammars
 
 extension TreeSitterClient {
     func queryHighlightsForRange(range: NSRange) -> [HighlightRange] {
-        guard let state = self.state else { return [] }
+        let (state, text) = pipeline.withValue { ($0.state, $0.stateText) }
+        guard let state, let text else { return [] }
+        let readCallback = text.readCallback
 
         var highlights: [HighlightRange] = []
         var injectedSet = IndexSet(integersIn: range)
@@ -22,7 +24,8 @@ extension TreeSitterClient {
                 if let rangeIntersection = range.intersection(layerRange) {
                     let queryResult = queryLayerHighlights(
                         layer: layer,
-                        range: rangeIntersection
+                        range: rangeIntersection,
+                        readCallback: readCallback
                     )
 
                     highlights.append(contentsOf: queryResult)
@@ -35,7 +38,8 @@ extension TreeSitterClient {
         for range in injectedSet.rangeView {
             let queryResult = queryLayerHighlights(
                 layer: state.layers[0],
-                range: NSRange(range)
+                range: NSRange(range),
+                readCallback: readCallback
             )
             highlights.append(contentsOf: queryResult)
         }
@@ -50,63 +54,63 @@ extension TreeSitterClient {
     /// - Returns: Any ranges to highlight.
     internal func queryLayerHighlights(
         layer: LanguageLayer,
-        range: NSRange
+        range: NSRange,
+        readCallback: @escaping SwiftTreeSitter.Predicate.TextProvider
     ) -> [HighlightRange] {
         guard let tree = layer.tree,
               let rootNode = tree.rootNode else {
             return []
         }
 
-        // This needs to be on the main thread since we're going to use the `textProvider` in
-        // the `highlightsFromCursor` method, which uses the textView's text storage.
         guard let queryCursor = layer.languageQuery?.execute(node: rootNode, in: tree) else {
             return []
         }
         queryCursor.setRange(range)
         queryCursor.matchLimit = Constants.matchLimit
 
-        return highlightsFromCursor(cursor: queryCursor, includedRange: range)
+        return highlightsFromCursor(cursor: queryCursor, includedRange: range, readCallback: readCallback)
     }
 
     /// Resolves a query cursor to the highlight ranges it contains.
-    /// **Must be called on the main thread**
     /// - Parameters:
     ///     - cursor: The cursor to resolve.
     ///     - includedRange: The range to include highlights from.
+    ///     - readCallback: Reads the text the cursor's tree was parsed from, for the query's predicates.
     /// - Returns: Any highlight ranges contained in the cursor.
     internal func highlightsFromCursor(
         cursor: QueryCursor,
-        includedRange: NSRange
+        includedRange: NSRange,
+        readCallback: @escaping SwiftTreeSitter.Predicate.TextProvider
     ) -> [HighlightRange] {
-        guard let readCallback else { return [] }
-        var ranges: [NSRange: Int] = [:]
-        return cursor
+        cursor
             .resolve(with: .init(textProvider: readCallback)) // Resolve our cursor against the query
-            .flatMap { $0.captures }
-            .reversed() // SwiftTreeSitter returns captures in the reverse order of what we need to filter with.
-            .compactMap { capture in
-                let range = capture.range
-                let index = capture.index
+            .highlightRanges(within: includedRange)
+    }
+}
 
-                // Lower indexed captures are favored over higher, this is why we reverse it above
-                if let existingLevel = ranges[range], existingLevel <= index {
-                    return nil
-                }
+extension Sequence<QueryMatch> {
+    /// One highlight for each range, by its lowest indexed capture. The editor keeps the first of
+    /// two highlights on a range and a view that only shows code draws the last, so a number, which the SQL grammar also
+    /// captures as a string, had one color in the editor and another beside it.
+    func highlightRanges(within includedRange: NSRange? = nil) -> [HighlightRange] {
+        var highlights: [HighlightRange] = []
+        var found: [NSRange: (index: Int, position: Int)] = [:]
+        // SwiftTreeSitter returns captures in the reverse order of what we need to filter with.
+        for capture in flatMap(\.captures).reversed() {
+            let existing = found[capture.range]
+            if let existing, existing.index <= capture.index { continue }
+            guard let name = CaptureName.fromString(capture.name) else { continue }
+            let range = includedRange.map { capture.range.intersection($0) ?? .zero } ?? capture.range
+            guard range.length > 0 else { continue }
 
-                guard let captureName = CaptureName.fromString(capture.name) else {
-                    return nil
-                }
-
-                // Update the filter level to the current index since it's lower and a 'valid' capture
-                ranges[range] = index
-
-                // Validate range and capture name
-                let intersectionRange = range.intersection(includedRange) ?? .zero
-                guard intersectionRange.length > 0 else {
-                    return nil
-                }
-
-                return HighlightRange(range: intersectionRange, capture: captureName)
+            let highlight = HighlightRange(range: range, capture: name)
+            if let existing {
+                highlights[existing.position] = highlight
+            } else {
+                highlights.append(highlight)
             }
+            found[capture.range] = (capture.index, existing?.position ?? highlights.count - 1)
+        }
+        return highlights
     }
 }

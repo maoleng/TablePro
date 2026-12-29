@@ -8,6 +8,7 @@
 import Foundation
 @testable import TablePro
 import TableProPluginKit
+import TableProSQLQuoting
 import Testing
 
 struct TableQueryBuilderViewQueryTests {
@@ -246,6 +247,18 @@ struct TableQueryBuilderCappedCountTests {
         let builder = Self.builder(.offsetFetch, orderBy: "", plugin: PageWritingPlugin())
         let query = try #require(builder.buildCappedCountQuery(tableName: "orders", filters: [], limit: 11))
         #expect(query.contains("OFFSET 0 ROWS FETCH NEXT 11 ROWS ONLY"))
+    }
+
+    // The filler ORDER BY belongs to the dialect's own spelling, so it never reaches the driver's window.
+    @Test("A plugin that spells its own window bounds the capped count, whatever its dialect states", arguments: [
+        SQLDialectDescriptor.PaginationStyle.limit, .offsetFetch,
+    ])
+    func windowingPluginBoundsTheCount(style: SQLDialectDescriptor.PaginationStyle) {
+        let builder = Self.builder(style, plugin: WindowingDriverStub())
+        #expect(builder.buildCappedCountQuery(tableName: "orders", filters: [filter("status", "open")], limit: 11)
+            == "SELECT COUNT(*) FROM ("
+            + WindowingDriverStub.window("SELECT 1 AS row_marker FROM \"orders\" WHERE \"status\" = 'open'", limit: 11)
+            + ") capped_rows")
     }
 
     private func filter(_ column: String, _ value: String) -> TableFilter {
@@ -586,6 +599,62 @@ struct TableQueryBuilderRefusedConditionTests {
         #expect(!driver.wasCounted)
     }
 
+    // A SQL Server driver from before this rule answers a regex with `LIKE '%…%'`, other rows than the pattern names.
+    @Test("A regex on an engine without one is refused before the driver could write it as contains", arguments: [
+        DatabaseType.mssql, .sqlite,
+    ])
+    func unsupportedRegexNeverReachesDriver(databaseType: DatabaseType) async throws {
+        let driver = SQLWritingDriver()
+        let dialect = try #require(PluginMetadataRegistry.shared.snapshot(for: databaseType)?.editor.sqlDialect)
+        let builder = TableQueryBuilder(
+            databaseType: databaseType, pluginDriver: driver, dialect: dialect,
+            pagination: .offset, dialectQuote: SQLEscaping.quoteIdentifier
+        )
+        let regex = TableFilter(columnName: "name", filterOperator: .regex, value: "^a.c$")
+
+        #expect(builder.buildFilteredQuery(tableName: "users", filters: [Self.column, regex]) == nil)
+        #expect(!driver.wasAsked)
+        #expect(builder.buildFilteredCountQuery(tableName: "users", filters: [regex]) == nil)
+        let message = try #require(FilterSQLGenerator.refusalMessage(for: [regex], databaseType: databaseType))
+        #expect(message.contains(databaseType.displayName))
+
+        let adapter = PluginDriverAdapter(connection: TestFixtures.makeConnection(type: databaseType), pluginDriver: driver)
+        #expect(try await adapter.fetchFilteredRowCount(table: "users", filters: [regex], logicMode: .and) == nil)
+        #expect(!driver.wasCounted)
+
+        var off = regex
+        off.isEnabled = false
+        #expect(builder.buildFilteredQuery(tableName: "users", filters: [Self.column, off]) == "plugin")
+    }
+
+    @Test("A regex still reaches a driver that writes one", arguments: ["PostgreSQL", "BigQuery", "Spanner", "SurrealDB"])
+    func supportedRegexReachesDriver(typeId: String) {
+        let regex = TableFilter(columnName: "name", filterOperator: .regex, value: "^a.c$")
+        let builder = TableQueryBuilder(
+            databaseType: DatabaseType(rawValue: typeId), pluginDriver: SQLWritingDriver(), dialect: Self.mysqlDialect,
+            pagination: .offset, dialectQuote: SQLEscaping.quoteIdentifier
+        )
+
+        #expect(builder.buildFilteredQuery(tableName: "users", filters: [regex]) == "plugin")
+        #expect(FilterSQLGenerator.refusalMessage(for: [regex], databaseType: DatabaseType(rawValue: typeId)) == nil)
+    }
+
+    @Test("BigQuery's regex reads the column as text and folds case with a flag")
+    func bigQueryRegexSpelling() throws {
+        let type = DatabaseType(rawValue: "BigQuery")
+        let generator = FilterSQLGenerator(
+            dialect: try #require(PluginMetadataRegistry.shared.snapshot(for: type)?.editor.sqlDialect), databaseType: type, stringEscapes: .googleSQL
+        )
+        func condition(_ isCaseSensitive: Bool) -> String? {
+            generator.generateCondition(from: TableFilter(
+                columnName: "code", filterOperator: .regex, value: #"^\d'"#, isCaseSensitive: isCaseSensitive
+            ))
+        }
+
+        #expect(condition(true) == #"REGEXP_CONTAINS(CAST(`code` AS STRING), '^\\d\'')"#)
+        #expect(condition(false) == #"REGEXP_CONTAINS(CAST(`code` AS STRING), '(?i)^\\d\'')"#)
+    }
+
     @Test("A count never hands a SQL driver a raw condition the page would refuse")
     func countNeverSeesEscapingCondition() async throws {
         let driver = SQLWritingDriver()
@@ -595,5 +664,129 @@ struct TableQueryBuilderRefusedConditionTests {
         #expect(try await adapter.fetchFilteredRowCount(table: "users", filters: [raw], logicMode: .and) == nil)
         #expect(try await adapter.fetchExactRowCount(table: "users", schema: nil, filters: [raw], logicMode: .and) == nil)
         #expect(!driver.wasCounted)
+    }
+}
+
+// Writes its own pages and spells its own window, as Oracle's driver does.
+private final class PageAndWindowWritingDriver: PluginDriverStub, @unchecked Sendable {
+    func quoteIdentifier(_ name: String) -> String { "\"\(name)\"" }
+
+    func buildFilteredQuery(
+        table: String,
+        filters: [(column: String, op: String, value: String)],
+        logicMode: String,
+        sortColumns: [(columnIndex: Int, ascending: Bool)],
+        columns: [String],
+        limit: Int,
+        offset: Int
+    ) -> String? {
+        "plugin"
+    }
+
+    func windowedStatement(_ statement: String, columns: [String], limit: Int, offset: Int) -> String? {
+        WindowingDriverStub.window(statement, columns: columns, limit: limit, offset: offset)
+    }
+}
+
+struct TableQueryBuilderDriverWindowTests {
+    private static let dialect = SQLDialectDescriptor(
+        identifierQuote: "\"", keywords: [], functions: [], dataTypes: [],
+        regexSyntax: .regexp, booleanLiteralStyle: .numeric,
+        likeEscapeStyle: .implicit, paginationStyle: .limit
+    )
+
+    private static let byIdDescending = SortState(
+        columns: [SortColumn(columnIndex: 0, direction: .descending, columnName: "ID")], source: .user
+    )
+
+    private static let columns = ["ID", TableFilter.rawSQLColumn]
+    private static let rawNamedColumn = TableFilter(columnName: TableFilter.rawSQLColumn, value: "(SELECT 1)")
+
+    private static func builder(
+        plugin: (any PluginDatabaseDriver)? = nil,
+        session: (any DatabaseDriver)? = nil,
+        pagination: PaginationCapability = .offset
+    ) -> TableQueryBuilder {
+        TableQueryBuilder(
+            databaseType: .postgresql, pluginDriver: plugin, dialect: dialect, pagination: pagination,
+            dialectQuote: SQLEscaping.quoteIdentifier, sessionDriver: session
+        )
+    }
+
+    private static func rawColumnPage(_ builder: TableQueryBuilder, window: Bool = true) -> String? {
+        builder.buildFilteredQuery(
+            tableName: "NOTES", filters: [rawNamedColumn], sortState: byIdDescending, columns: columns,
+            limit: 200, offset: 2_000, window: window
+        )
+    }
+
+    @Test("A page the host writes past a driver that writes its own takes the driver's window at its offset")
+    func hostWrittenPageTakesTheWindow() throws {
+        let builder = Self.builder(plugin: PageAndWindowWritingDriver())
+        #expect(builder.buildFilteredQuery(tableName: "NOTES", filters: [TableFilter(columnName: "ID", value: "1")]) == "plugin")
+
+        let ordered = try #require(Self.rawColumnPage(builder, window: false))
+        #expect(ordered.contains("\"__RAW__\" = '(SELECT 1)'"))
+        #expect(ordered.hasSuffix(" ORDER BY \"ID\" DESC"))
+        #expect(Self.rawColumnPage(builder) == WindowingDriverStub.window(
+            ordered, columns: Self.columns, limit: 200, offset: 2_000
+        ))
+    }
+
+    @Test("A driver that leaves the window to the app keeps the dialect's page")
+    func driverWithoutAWindowKeepsTheDialectsPage() throws {
+        let builder = Self.builder(plugin: WindowingDriverStub(windows: false))
+        let ordered = try #require(Self.rawColumnPage(builder, window: false))
+        #expect(Self.rawColumnPage(builder) == ordered + " LIMIT 200 OFFSET 2000")
+    }
+
+    @Test("A driver that builds no queries still windows the page through the session")
+    func sessionDriverWindowsThePage() {
+        let session = PluginDriverAdapter(
+            connection: TestFixtures.makeConnection(type: .postgresql), pluginDriver: WindowingDriverStub()
+        )
+        #expect(Self.builder(session: session).buildBaseQuery(
+            tableName: "users", columns: ["id", "name"], limit: 50, offset: 100
+        ) == WindowingDriverStub.window("SELECT * FROM \"users\"", columns: ["id", "name"], limit: 50, offset: 100))
+    }
+
+    @Test("A session driver that leaves the window to the app keeps LIMIT")
+    func sessionDriverWithoutAWindowKeepsLimit() {
+        let session = PluginDriverAdapter(
+            connection: TestFixtures.makeConnection(type: .postgresql), pluginDriver: WindowingDriverStub(windows: false)
+        )
+        #expect(Self.builder(session: session).buildBaseQuery(
+            tableName: "users", columns: ["id", "name"], limit: 50, offset: 100
+        ) == "SELECT * FROM \"users\" LIMIT 50 OFFSET 100")
+    }
+
+    @Test("An engine that cannot seek asks for its leading rows only")
+    func leadingRowsOnlyAsksForNoOffset() {
+        let builder = Self.builder(plugin: WindowingDriverStub(), pagination: .leadingRowsOnly(maximumRows: 1_000))
+        #expect(builder.buildBaseQuery(tableName: "users", limit: 5_000, offset: 200)
+            == WindowingDriverStub.window("SELECT * FROM \"users\"", limit: 1_000))
+    }
+
+    @Test("A deferred value's length and head are named among the page's columns")
+    func unloadedValuesNameTheirTrailingColumns() throws {
+        let types: [String: ColumnType] = ["id": .integer(rawType: "integer"), "body": .text(rawType: "text")]
+        let plan = try #require(UnloadedValuePlan.resolve(
+            selectedColumns: ["id", "body"], columnTypes: types, primaryKeys: ["id"],
+            functions: .postgreSQL, inlineByteLimit: 1_024
+        ))
+        let builder = Self.builder(plugin: WindowingDriverStub())
+        func page(window: Bool) -> String {
+            builder.buildBaseQuery(
+                tableName: "posts", columns: ["id", "body"], selectColumns: ["id", "body"],
+                unloadedValues: plan, limit: 200, offset: 400, window: window
+            )
+        }
+
+        #expect(page(window: true) == WindowingDriverStub.window(
+            page(window: false),
+            columns: ["id", "body", "__tablepro_byte_length_1", "__tablepro_head_1"],
+            limit: 200,
+            offset: 400
+        ))
     }
 }

@@ -9,9 +9,11 @@ use tablepro_core::browse::{ExportFields, ExportRequest, PageRead, PageRequest, 
 use tablepro_core::export::{CsvEncoder, CsvOptions, CsvQuote, RowEncoder};
 use tablepro_core::meta::{PagePosition, RowIdentity, TableRef};
 use tablepro_core::{
-    ColumnInfo, Connection, FilterSet, ReadStatement, ResultEvent, ResultSink, SinkFlow, UserSql, Value, WriteKind,
+    ColumnInfo, Connection, FilterSet, ReadStatement, ResultBatch, ResultEvent, ResultSink, SinkFlow, UserSql, Value,
+    WriteKind,
 };
 
+use crate::conformance::pool_stall::{Excused, StallWatch};
 use crate::conformance::support::{
     CALL_DEADLINE, apply_within, connect, count, create_scratch_table, expect, no_deadline, unexpected, within,
     writable,
@@ -44,7 +46,9 @@ pub const LARGE_TABLE_CASE_LIMIT: Duration = Duration::from_secs(240);
 /// time bounds sit several times over what the slowest engine takes.
 const WALK_LIMIT: Duration = Duration::from_secs(90);
 
-/// A page that takes longer than this is a frozen grid.
+/// A page that takes longer than this is a frozen grid. One page of the
+/// case may leave out a wait the driver's pool reports for a server that
+/// answered nothing, which is the container's doing and not the page's.
 const PAGE_LIMIT: Duration = Duration::from_secs(2);
 
 const EXPORT_LIMIT: Duration = Duration::from_secs(90);
@@ -110,10 +114,12 @@ pub async fn a_million_row_table_pages_to_its_end_and_exports<E: LargeTableEngin
 
     let mut seen = Seen::new();
     let peak = ResidentPeak::start()?;
-    let walk = walk_to_the_end(&browsed, connection.as_ref(), order, &mut seen).await?;
-    let last_read = Instant::now();
-    let last_page = browsed.last_page(connection.as_ref(), first.mode).await?;
-    let last = last_read.elapsed();
+    let mut stalls = StallWatch::new(engine.pool_stall_target());
+    let walk = walk_to_the_end(&browsed, connection.as_ref(), order, &mut seen, &mut stalls).await?;
+    let (last_page, last) = stalls
+        .time(PAGE_LIMIT, browsed.last_page(connection.as_ref(), first.mode))
+        .await;
+    let last_page = last_page?;
     let paging_growth = peak.growth()?;
     check_rows(&last_page, ROWS - PAGE, order, &mut Seen::new())?;
     expect(CASE, last_page.result.rows.len() as u64 == PAGE, || {
@@ -139,6 +145,7 @@ pub async fn a_million_row_table_pages_to_its_end_and_exports<E: LargeTableEngin
         count,
         walk,
         last,
+        stall: stalls.excused(),
         paging_growth,
         exported,
     };
@@ -347,6 +354,7 @@ async fn walk_to_the_end(
     connection: &dyn Connection,
     order: Order,
     seen: &mut Seen,
+    stalls: &mut StallWatch,
 ) -> Result<Walk, ConformanceFailure> {
     let started = Instant::now();
     let mut full_pages: Vec<Duration> = Vec::new();
@@ -355,9 +363,8 @@ async fn walk_to_the_end(
     let mut position = PagePosition::First;
     let mut last_ids = Vec::new();
     loop {
-        let read_at = Instant::now();
-        let read = browsed.page(connection, &position, PAGE).await?;
-        let took = read_at.elapsed();
+        let (read, took) = stalls.time(PAGE_LIMIT, browsed.page(connection, &position, PAGE)).await;
+        let read = read?;
         pages += 1;
         check_rows(&read, start, order, seen)?;
         let rows = read.result.rows.len() as u64;
@@ -515,18 +522,18 @@ impl CsvFileSink {
         SinkFlow::Continue
     }
 
-    fn rows(&mut self, rows: &[Vec<Value>]) -> SinkFlow {
+    fn rows(&mut self, batch: &ResultBatch) -> SinkFlow {
         let Some(encoder) = self.encoder.as_mut() else {
             lock(&self.tally).failure = Some("rows arrived before their result set started".to_owned());
             return SinkFlow::ConsumerGone;
         };
-        for row in rows {
+        for row in batch.rows() {
             if let Err(error) = encoder.row(&mut self.buffer, &mut row.iter()) {
                 lock(&self.tally).failure = Some(error.to_string());
                 return SinkFlow::ConsumerGone;
             }
         }
-        lock(&self.tally).rows += rows.len() as u64;
+        lock(&self.tally).rows += batch.len() as u64;
         if self.buffer.len() >= CHUNK_BYTES {
             return self.flush();
         }
@@ -550,7 +557,7 @@ impl ResultSink for CsvFileSink {
                 self.encoder = Some(encoder);
                 SinkFlow::Continue
             }
-            ResultEvent::Rows(rows) => self.rows(&rows),
+            ResultEvent::Rows(batch) => self.rows(&batch),
             ResultEvent::ResultSetFinished { .. } => {
                 if let Some(encoder) = self.encoder.as_mut() {
                     encoder.finish(&mut self.buffer);
@@ -568,6 +575,7 @@ struct Measured {
     count: Duration,
     walk: Walk,
     last: Duration,
+    stall: Option<Excused>,
     paging_growth: u64,
     exported: Exported,
 }
@@ -595,6 +603,12 @@ fn report(measured: &Measured) {
         measured.exported.elapsed,
         mebibytes(measured.exported.growth),
     );
+    if let Some(stall) = measured.stall {
+        eprintln!(
+            "{CASE}: one page took {:.1?}, of which the pool waited {:.1?} on a server that did not answer",
+            stall.took, stall.stalled
+        );
+    }
 }
 
 fn mebibytes(bytes: u64) -> String {

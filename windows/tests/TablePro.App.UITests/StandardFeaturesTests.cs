@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Text.RegularExpressions;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
 using FlaUI.Core.Input;
@@ -32,7 +31,7 @@ public sealed partial class ShellTests
         app.WaitForClose("New connection");
 
         // Copied from the page's own search box, so the test needs no clipboard of its own.
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.Find("HomeItem").AsListBoxItem().Select();
         var search = app.Find("LibrarySearch").FindFirstDescendant(condition => condition.ByControlType(ControlType.Edit));
         Assert.NotNull(search);
@@ -105,22 +104,23 @@ public sealed partial class ShellTests
     public void AGroupTakesAColourFromItsMenu(string theme)
     {
         using var app = AppSession.Launch(theme);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.Find("HomeItem").AsListBoxItem().Select();
         var tree = app.Find("ConnectionTree");
         app.Find("NewGroupButton").AsButton().Invoke();
         app.Find("NameDialogBox").AsTextBox().Text = "Production";
         app.PressDialogButton();
 
-        app.RightClick(app.FindByName("Production", tree));
-        app.Click(app.OpenSubmenu("Color", "Red"));
+        app.RightClick(() => app.FindByName("Production", tree), () => app.TryFindMenuItem("Color") is not null);
+        var saved = app.LibrarySaves("\"color\"\\s*:\\s*\"red\"");
+        // The whole menu, not only its submenu: one still closing would pass for the one opened next.
+        app.Click(app.OpenSubmenu("Color", "Red"), () => app.TryFindMenuItem("Color") is null);
 
-        Assert.True(Retry.WhileFalse(
-            () => Regex.IsMatch(File.ReadAllText(AppSession.LibraryFile(app.DataFolder)), "\"color\"\\s*:\\s*\"red\""),
-            AppSession.Wait,
-            throwOnTimeout: false).Success);
+        Assert.True(
+            Retry.WhileFalse(saved, AppSession.Wait, throwOnTimeout: false).Success,
+            "No save gave the group its color.");
         // The menu opened again shows the colour checked, and the folder takes it.
-        app.RightClick(app.FindByName("Production", tree));
+        app.RightClick(() => app.FindByName("Production", tree), () => app.TryFindMenuItem("Color") is not null);
         app.OpenSubmenu("Color", "Red");
         app.Screenshot("124-group-color");
         Keyboard.Type(VirtualKeyShort.ESCAPE, VirtualKeyShort.ESCAPE);
@@ -132,7 +132,7 @@ public sealed partial class ShellTests
     {
         const string Renamed = "AC/DC (details)";
         using var app = AppSession.Launch(theme);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.Click(app.FindByName("Artist", app.Find("ObjectTree")), () => app.TryFind("TableStatus") is not null);
         var grid = app.Find("ResultsGrid");
         app.WaitForCell(grid, 0, 1, value => value == "AC/DC");
@@ -162,6 +162,9 @@ public sealed partial class ShellTests
         var data = AppSession.WaitForText(app.Find("DetailsDataSizeValue"), text => text.Length > 0);
         Assert.DoesNotContain("Not reported", data, StringComparison.Ordinal);
         Assert.Contains("Not reported", AppSession.TextOf(app.Find("DetailsCommentValue")), StringComparison.Ordinal);
+        // The sample is a SQLite file, which runs in the app, so its version is the library's.
+        var library = AppSession.TextOf(app.Find("DetailsServerValue"));
+        Assert.StartsWith("Library: SQLite 3.", library, StringComparison.Ordinal);
         app.Screenshot("127-table-details");
     }
 
@@ -170,7 +173,7 @@ public sealed partial class ShellTests
     public void ColumnsHideMoveAndFreezeAndTheTableOpensAgainWithThem(string theme)
     {
         using var app = AppSession.Launch(theme);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         var tree = app.Find("ObjectTree");
         app.Click(app.FindByName("Track", tree), () => app.TryFind("TableStatus") is not null);
         var grid = app.Find("ResultsGrid");
@@ -213,7 +216,7 @@ public sealed partial class ShellTests
     {
         const int Milliseconds = 6;
         using var app = AppSession.Launch(theme);
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.Click(app.FindByName("Track", app.Find("ObjectTree")), () => app.TryFind("TableStatus") is not null);
         var grid = app.Find("ResultsGrid");
         var values = Enumerable.Range(0, 5)

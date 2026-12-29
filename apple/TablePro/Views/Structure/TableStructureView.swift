@@ -5,8 +5,9 @@
 
 import SwiftUI
 
-// The Structure view of a table tab: Definition, Triggers, DDL and, on ClickHouse, Parts. It draws the session and
-// hands it the window's state; loading, staging and saving live in the session.
+// The Structure view of a table tab: one item per kind of definition, then Triggers, Privileges, DDL and, on ClickHouse, Parts,
+// with the staged changes in the pending changes bar. It draws the session and hands it the window's state; loading,
+// staging and saving live in the session.
 struct TableStructureView: View {
     @ObservedObject var session: StructureEditingSession
     @ObservedObject var toolbarState: ConnectionToolbarState
@@ -18,6 +19,16 @@ struct TableStructureView: View {
             Divider()
             paneContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if session.hasChanges {
+                Divider()
+                PendingChangesBar(
+                    summary: session.changeManager.changeSummary,
+                    isCommitting: session.changeManager.isHeldForSave,
+                    onReview: { session.previewChanges() },
+                    onDiscard: { session.discardChangesAfterConfirming() },
+                    onCommit: { session.save() }
+                )
+            }
         }
         .task { await session.load() }
         .onChange(of: session.pane) { pane in
@@ -71,25 +82,38 @@ struct TableStructureView: View {
     @ViewBuilder
     private var paneContent: some View {
         switch session.pane {
-        case .definition:
-            StructureDefinitionPage(
-                editor: session.editor,
-                loadState: session.loadState,
-                isLoading: session.isLoadingFirstTime,
-                notes: [.indexes: indexNotes],
-                onRetry: { session.retry(StructureLoadState.Item($0)) }
-            )
+        case .columns, .indexes, .foreignKeys, .checkConstraints:
+            if let section = session.pane.section {
+                StructureDefinitionPage(
+                    section: section,
+                    editor: session.editor,
+                    loadState: session.loadState,
+                    isLoading: session.isLoadingFirstTime,
+                    notes: section == .indexes ? indexNotes : [],
+                    onRetry: { session.retry(StructureLoadState.Item(section)) }
+                )
+            }
         case .triggers:
             TriggerDetailView(
                 triggers: session.triggers,
+                changeManager: session.changeManager,
                 scope: session.scope,
                 connection: session.connection,
                 tableName: session.tableName,
                 isLoading: !session.loadState.hasData(.triggers),
                 failure: session.loadState.failure(.triggers),
                 onRetry: { session.retry(.triggers) },
-                canEdit: session.editor.context.editGate.allowsTriggerEditing,
-                onOpenInEditor: openTriggerInEditor
+                canEdit: session.editor.context.editGate.allowsTriggerEditing
+            )
+        case .privileges:
+            StructurePrivilegesPane(
+                access: session.tableAccess,
+                databaseType: session.connection.type,
+                isLoading: !session.loadState.hasData(.privileges),
+                failure: session.loadState.failure(.privileges),
+                onRetry: { session.retry(.privileges) },
+                showInUsersAndRoles: session.offersUsersAndRoles ? { session.showInUsersAndRoles($0) } : nil,
+                selection: session.privilegeSelection
             )
         case .ddl:
             StructureDDLPane(
@@ -98,7 +122,6 @@ struct TableStructureView: View {
                 databaseType: session.connection.type,
                 failure: session.loadState.failure(.ddl),
                 isLoading: !session.loadState.hasData(.ddl),
-                coordinator: coordinator,
                 onRetry: { session.retry(.ddl) }
             )
         case .parts:
@@ -106,7 +129,8 @@ struct TableStructureView: View {
                 tableName: session.tableName,
                 scope: session.scope,
                 connection: session.connection,
-                reloadToken: session.partsReloadToken
+                reloadToken: session.partsReloadToken,
+                pane: $session.storageParts
             )
         }
     }
@@ -115,20 +139,15 @@ struct TableStructureView: View {
         var notes: [StructureSectionNote] = []
         if let note = InvalidIndexNote(indexes: session.indexes) {
             notes.append(StructureSectionNote(
-                systemImage: note.systemImage, text: note.text, identifier: "structure-invalid-index-note"
+                severity: .warning, title: note.title, detail: note.detail, identifier: "structure-invalid-index-note"
             ))
         }
         if session.objectKind == .materializedView,
            let note = MaterializedViewConcurrentRefreshNote(state: session.concurrentRefresh) {
             notes.append(StructureSectionNote(
-                systemImage: note.systemImage, text: note.text, identifier: "structure-concurrent-refresh-note"
+                severity: note.severity, title: note.title, detail: note.detail, identifier: "structure-concurrent-refresh-note"
             ))
         }
         return notes
-    }
-
-    private func openTriggerInEditor(_ trigger: TriggerInfo) {
-        guard !trigger.statement.isEmpty else { return }
-        coordinator?.tabManager.addTab(initialQuery: trigger.statement, title: trigger.name)
     }
 }

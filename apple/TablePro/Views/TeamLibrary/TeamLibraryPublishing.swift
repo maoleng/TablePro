@@ -4,11 +4,18 @@
 //
 
 import AppKit
+import Combine
+import TableProUIModels
 
 internal enum TeamLibraryPublishOutcome: Equatable {
     case declined
     case finished(TeamLibraryPublishResult)
     case failed(TeamLibraryPublishError)
+
+    // Closing the browser's confirmation is a no, not a failure.
+    static func ended(by error: TeamLibraryPublishError) -> Self {
+        error == .canceled ? .declined : .failed(error)
+    }
 }
 
 // What the welcome window and the Favorites sidebar say once a publish to the team library ends.
@@ -19,14 +26,34 @@ internal enum TeamLibraryPublishing {
         let isError: Bool
     }
 
+    // The first publish to an encrypted team also makes the key its members open the library with.
+    static func confirmation(_ message: String, createsKeys: Bool) -> String {
+        guard createsKeys else { return message }
+        return message + "\n\n" + String(
+            localized: "This also creates the team's keys. Teammates see the library once you or an admin confirms them."
+        )
+    }
+
     // A publish that went through says nothing: the section shows the items once the pull after the push lands.
     static func message(for result: TeamLibraryPublishResult) -> Message? {
         switch result {
         case .published, .unchanged, .conflicts:
             return nil
+        case .publishedWithoutPasswords(_, let leftOut):
+            return Message(
+                title: String(localized: "Published Without Passwords"),
+                text: passwordsText(leftOut),
+                isError: false
+            )
+        case .queued(let failure) where failure.waitsOnTeam:
+            return Message(
+                title: String(localized: "Not Published Yet"),
+                text: String(format: String(localized: "%@ Your changes stay on this Mac until then."), failureText(failure)),
+                isError: false
+            )
         case .queued(let failure):
             return Message(
-                title: String(localized: "Not published yet"),
+                title: String(localized: "Not Published Yet"),
                 text: String(format: String(localized: "%@ TablePro publishes your changes once the team library answers again."), failureText(failure)),
                 isError: false
             )
@@ -37,16 +64,37 @@ internal enum TeamLibraryPublishing {
         switch error {
         case .notWritable:
             return Message(
-                title: String(localized: "Couldn't publish to the team library"),
-                text: String(localized: "Only the team's owner and admins publish to its library."),
+                title: String(localized: "Couldn't Publish to the Team Library"),
+                text: String(localized: "Only the team's owner, admins and editors publish to its library."),
                 isError: true
+            )
+        case .canceled:
+            return Message(
+                title: String(localized: "Not Published Yet"),
+                text: String(localized: "TablePro creates this team's keys first, and you didn't confirm it's you."),
+                isError: false
             )
         case .failed(let failure):
             return Message(
-                title: String(localized: "Couldn't publish to the team library"),
+                title: String(localized: "Couldn't Publish to the Team Library"),
                 text: failureText(failure),
                 isError: true
             )
+        }
+    }
+
+    static func passwordsText(_ leftOut: TeamPasswordsLeftOut) -> String {
+        switch leftOut {
+        case .off:
+            return String(localized: "Your team doesn't sync passwords, so teammates enter their own.")
+        case .notConfirmed:
+            return String(localized: "Passwords go to the team once an owner or admin confirms your keys. Publish again after that.")
+        case .rotationDue:
+            return String(localized: "The team's key is being replaced, so passwords wait. Publish again in a moment.")
+        case .role:
+            return String(localized: "Your role in this team doesn't share passwords.")
+        case .licenseKeySignIn:
+            return String(localized: "This Mac signed in with a license key, so passwords stay here. Sign in to your TablePro account in Settings > Account, then publish again.")
         }
     }
 
@@ -60,44 +108,92 @@ internal enum TeamLibraryPublishing {
             return String(localized: "The team library had a problem on its side.")
         case .signedOut:
             return String(localized: "Sign in again to sync the team library.")
+        case .licenseKeySignIn:
+            return String(localized: "This Mac signed in with a license key. Sign in to your TablePro account in Settings > Account, then try again.")
         case .unreadable:
             return String(localized: "Your account no longer has a seat in this team's library.")
         case .writeForbidden:
-            return String(localized: "Only the team's owner and admins publish to its library.")
-        case .cursorRefused:
-            return String(localized: "The team library asked TablePro to download it again.")
-        case .refused(let item?):
-            return String(
-                format: String(localized: "The team library refused “%@”. It may be too large or hold a field the library never stores."),
-                item
-            )
-        case .refused(nil):
+            return String(localized: "Only the team's owner, admins and editors publish to its library.")
+        case .licenseExpired:
+            return String(localized: "The server's TablePro license has expired, so it takes no changes. They stay on this Mac until your administrator renews the license.")
+        case .refused:
             return String(localized: "The team library refused the change. It may be too large or hold a field the library never stores.")
+        case .deletePending:
+            return String(localized: "TablePro is still deleting the Team Library data of the last account on this Mac. Team Library stays off until it is gone.")
+        case .stateUnreadable:
+            return String(localized: "TablePro couldn't read this Mac's sync data for the account.")
+        case .encryptionOff:
+            return String(localized: "Turn on encryption for this team before sharing. Its owner does that in Settings > Account > Teams.")
+        case .noTeamKey:
+            return String(localized: "Ask the owner of this team to create its keys.")
+        case .keysNotCreated:
+            return String(localized: "TablePro couldn't create this team's keys. Create them in Settings > Account > Teams, then publish again.")
+        case .notConfirmed:
+            return String(localized: "Waiting for an owner or admin to confirm you.")
+        case .approvalNeeded:
+            return String(localized: "Approve this Mac from another of your devices first.")
+        case .rotationDue:
+            return String(localized: "Changes go up once the key change is finished. A computer that holds the key finishes it the next time it syncs.")
+        case .keyStopped:
+            return String(localized: "Changes go up once this Mac can use the team key again. Settings > Account > Teams says what it needs.")
+        case .keyEnded:
+            return String(localized: "The team key ended on this Mac, so your changes stay on this Mac. The owner needs to create a new team and share the items there.")
+        case .updateNeeded:
+            return String(
+                localized: """
+                    Keys this team uses may have been changed by a newer version of TablePro, so changes stay on this Mac for now. Update \
+                    TablePro. If it's already up to date, use Check Again in Settings > Account > Teams.
+                    """
+            )
+        case .sealingUndone:
+            return String(localized: "The server says this team is no longer encrypted. TablePro sends nothing.")
+        case .serverTooOld:
+            return String(localized: "This server is too old for this encrypted team.")
+        case .unavailable:
+            return String(localized: "Team Library isn't available on this Mac right now.")
         }
     }
 
+    // Returns once the message is read, so a quit that waits on a publish never goes before it.
     @MainActor
-    static func present(_ message: Message, in window: NSWindow? = nil) {
-        if message.isError {
-            AlertHelper.showErrorSheet(title: message.title, message: message.text, window: window)
-        } else {
-            AlertHelper.showInfoSheet(title: message.title, message: message.text, window: window)
-        }
+    static func present(_ message: Message, in window: NSWindow? = nil) async {
+        let alert = message.isError
+            ? ErrorAlert(ErrorPresentation(title: message.title, message: message.text)).alert
+            : AlertHelper.infoAlert(title: message.title, message: message.text)
+        _ = await AlertHelper.response(to: alert, in: window)
     }
 
+    // A publish that went through with a reservation is news, not a decision, so it is a notice (HIG Alerts: no alert
+    // merely to inform); a failure is still an alert.
     @MainActor
-    static func present(_ outcome: TeamLibraryPublishOutcome, showConflicts: () -> Void) {
+    static func present(_ outcome: TeamLibraryPublishOutcome, showConflicts: () -> Void) async {
         switch outcome {
         case .declined:
             return
         case .finished(.conflicts):
             showConflicts()
         case .finished(let result):
-            if let message = message(for: result) {
-                present(message)
+            TeamLibraryPublishNotice.shared.message = message(for: result)
+        case .failed(.failed(.encryptionOff)):
+            let message = Self.message(for: TeamLibraryPublishError.failed(.encryptionOff))
+            if await AlertHelper.confirm(
+                title: message.title,
+                message: message.text,
+                confirmButton: String(localized: "Open Team Settings")
+            ) {
+                WindowOpener.shared.openSettings(SettingsLocation(page: .accountTeams))
             }
         case .failed(let error):
-            present(message(for: error))
+            await present(message(for: error))
         }
     }
+}
+
+// The last publish's reservation, shown in the welcome window's notice and over the saved queries in the sidebar until
+// it is dismissed or the next publish replaces it.
+@MainActor
+internal final class TeamLibraryPublishNotice: ObservableObject {
+    static let shared = TeamLibraryPublishNotice()
+
+    @Published var message: TeamLibraryPublishing.Message?
 }

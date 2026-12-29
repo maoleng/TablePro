@@ -21,6 +21,8 @@ nonisolated final class ImportRowWriter: @unchecked Sendable {
         let execute: (_ statement: SQLImportStatement, _ purpose: Purpose) async throws -> [[String?]]
         let columnsUpdateCannotSet: () async throws -> Set<String>
         let isCancelled: () -> Bool
+        // Called before each INSERT with the columns it names, none for a row of defaults.
+        var prepareInsert: (_ columns: [String]) async throws -> Void = { _ in }
     }
 
     let rowWriting: ImportRowWriting
@@ -77,12 +79,26 @@ nonisolated final class ImportRowWriter: @unchecked Sendable {
                 String(format: String(localized: "Could not build an INSERT for %@"), target.tableName)
             )
         }
-        _ = try await host.execute(statement, .write(rows: 1))
-        recordTally { $0.inserted += 1 }
+        try await insert(statement, columns: row.columns, rows: 1, host: host)
     }
 
-    func insertRows(_ rows: [[String: PluginCellValue]], into target: Target, host: Host) async throws {
-        let writable = try writableRows(rows, target: target)
+    private func insert(_ statement: SQLImportStatement, columns: [String], rows: Int, host: Host) async throws {
+        guard !host.isCancelled() else { throw PluginImportCancellationError() }
+        try await host.prepareInsert(columns)
+        // Again, since the preparation can wait on the server.
+        guard !host.isCancelled() else { throw PluginImportCancellationError() }
+        _ = try await host.execute(statement, .write(rows: rows))
+        recordTally { $0.inserted += rows }
+    }
+
+    // `valueTypes` gives, by row and field, the types of values that have one of their own (`PluginQueryResult.valueTypes`).
+    func insertRows(
+        _ rows: [[String: PluginCellValue]],
+        valueTypes: [[String: String]] = [],
+        into target: Target,
+        host: Host
+    ) async throws {
+        let writable = try writableRows(rows, valueTypes: valueTypes, target: target)
         if rowWriting.mode.matchesExistingRows {
             try await writeMatching(writable, target: target, host: host)
         } else {
@@ -98,7 +114,9 @@ nonisolated final class ImportRowWriter: @unchecked Sendable {
         host: Host,
         onWrite: (Int) -> Void = { _ in }
     ) async throws {
-        try await insertGroup(rows, columns: columns, target: target, host: host, onWrite: onWrite)
+        try await insertGroup(
+            rows.map { MappedRow(columns: columns, values: $0) }, columns: columns, target: target, host: host, onWrite: onWrite
+        )
     }
 
     // Clearing first would leave no row to match.
@@ -112,17 +130,28 @@ nonisolated final class ImportRowWriter: @unchecked Sendable {
     nonisolated private struct MappedRow {
         let columns: [String]
         let values: [PluginCellValue]
+        var valueTypes: [Int: String] = [:]
     }
 
     // A row with no field, such as JSON's `{}` for an all-NULL row, is a row of defaults; a row whose fields all missed
     // the mapping is an error.
-    private func writableRows(_ rows: [[String: PluginCellValue]], target: Target) throws -> [MappedRow] {
-        try rows.map { values in
-            let (columns, mappedValues) = mappedColumnsAndValues(values)
+    private func writableRows(
+        _ rows: [[String: PluginCellValue]],
+        valueTypes: [[String: String]] = [],
+        target: Target
+    ) throws -> [MappedRow] {
+        try rows.enumerated().map { row, values in
+            let plan = mappingPlan(for: values)
+            let columns = plan.columns
+            let mappedValues = plan.fields.map { values[$0] ?? .null }
             if columns.isEmpty, !values.isEmpty {
                 throw PluginImportError.importFailed(Self.unmappedRowMessage)
             }
-            return MappedRow(columns: columns, values: try target.values.values(mappedValues, columns: columns))
+            var mapped = MappedRow(columns: columns, values: try target.values.values(mappedValues, columns: columns))
+            if valueTypes.indices.contains(row), !valueTypes[row].isEmpty {
+                for (index, field) in plan.fields.enumerated() { mapped.valueTypes[index] = valueTypes[row][field] }
+            }
+            return mapped
         }
     }
 
@@ -130,18 +159,18 @@ nonisolated final class ImportRowWriter: @unchecked Sendable {
         var index = 0
         while index < rows.count {
             let columns = rows[index].columns
-            var groupValues: [[PluginCellValue]] = [rows[index].values]
+            var group = [rows[index]]
             var next = index + 1
             while next < rows.count, rows[next].columns == columns {
-                groupValues.append(rows[next].values)
+                group.append(rows[next])
                 next += 1
             }
             index = next
 
             if columns.isEmpty {
-                try await insertDefaultRows(groupValues.count, target: target, host: host)
+                try await insertDefaultRows(group.count, target: target, host: host)
             } else {
-                try await insertGroup(groupValues, columns: columns, target: target, host: host)
+                try await insertGroup(group, columns: columns, target: target, host: host)
             }
         }
     }
@@ -156,23 +185,21 @@ nonisolated final class ImportRowWriter: @unchecked Sendable {
             ))
         }
         for _ in 0..<rowCount {
-            guard !host.isCancelled() else { throw PluginImportCancellationError() }
-            _ = try await host.execute(statement, .write(rows: 1))
-            recordTally { $0.inserted += 1 }
+            try await insert(statement, columns: [], rows: 1, host: host)
         }
     }
 
     private func insertGroup(
-        _ groupValues: [[PluginCellValue]],
+        _ group: [MappedRow],
         columns: [String],
         target: Target,
         host: Host,
         onWrite: (Int) -> Void = { _ in }
     ) async throws {
         let budget = SQLWriteBatchBudget(columnCount: columns.count, statements: target.statements)
-        var filler = SQLWriteBatchFiller<[PluginCellValue]>(budget: budget)
-        for row in groupValues {
-            guard let batch = filler.append(row, bytes: budget.byteCount(of: row)) else {
+        var filler = SQLWriteBatchFiller<MappedRow>(budget: budget)
+        for row in group {
+            guard let batch = filler.append(row, bytes: budget.byteCount(of: row.values)) else {
                 continue
             }
             try await write(batch, columns: columns, target: target, host: host)
@@ -183,15 +210,15 @@ nonisolated final class ImportRowWriter: @unchecked Sendable {
         onWrite(batch.count)
     }
 
-    private func write(_ batch: [[PluginCellValue]], columns: [String], target: Target, host: Host) async throws {
-        guard !host.isCancelled() else { throw PluginImportCancellationError() }
-        guard let statement = target.statements.insertStatement(columns: columns, rows: batch) else {
+    private func write(_ batch: [MappedRow], columns: [String], target: Target, host: Host) async throws {
+        guard let statement = target.statements.insertStatement(
+            columns: columns, rows: batch.map(\.values), valueTypes: batch.map(\.valueTypes)
+        ) else {
             throw PluginImportError.importFailed(
                 String(localized: "Could not build an INSERT for the mapped columns")
             )
         }
-        _ = try await host.execute(statement, .write(rows: batch.count))
-        recordTally { $0.inserted += batch.count }
+        try await insert(statement, columns: columns, rows: batch.count, host: host)
     }
 
     // MARK: - Matching existing rows
@@ -203,6 +230,12 @@ nonisolated final class ImportRowWriter: @unchecked Sendable {
 
     // Not the engines' upsert forms: they refuse a NOT NULL column the file leaves out even when the row exists.
     private func writeMatching(_ rows: [MappedRow], target: Target, host: Host) async throws {
+        if let key = target.statements.keyWithTypedValues(in: rowWriting.keyColumns) {
+            throw PluginImportError.importFailed(String(
+                format: String(localized: "The key %@ is a sql_variant, whose text does not say which value it holds, so the row cannot be found."),
+                key
+            ))
+        }
         var run: [KeyedRow] = []
         var keysInRun = Set<[String]>()
         for row in rows {
@@ -356,22 +389,53 @@ nonisolated final class ImportRowWriter: @unchecked Sendable {
     // MARK: - Mapping
 
     func mappedColumnsAndValues(_ values: [String: PluginCellValue]) -> ([String], [PluginCellValue]) {
-        var pairs: [(column: String, value: PluginCellValue)] = []
+        let plan = mappingPlan(for: values)
+        return (plan.columns, plan.fields.map { values[$0] ?? .null })
+    }
+
+    // Which field fills which column, sorted by column. It depends only on the row's field names, which every row of
+    // a file shares, so it is resolved once per layout instead of folding and sorting every row's names again.
+    nonisolated private struct MappingPlan {
+        let fieldNames: Set<String>
+        let fields: [String]
+        let columns: [String]
+    }
+
+    private let planLock = NSLock()
+    private var lastPlan: MappingPlan?
+
+    private func mappingPlan(for values: [String: PluginCellValue]) -> MappingPlan {
+        planLock.lock()
+        let cached = lastPlan
+        planLock.unlock()
+        if let cached, cached.fieldNames.count == values.count,
+           values.keys.allSatisfy({ cached.fieldNames.contains($0) }) {
+            return cached
+        }
+        let plan = resolvePlan(fieldNames: Set(values.keys))
+        planLock.lock()
+        lastPlan = plan
+        planLock.unlock()
+        return plan
+    }
+
+    private func resolvePlan(fieldNames: Set<String>) -> MappingPlan {
+        var pairs: [(column: String, field: String)] = []
         var matchedNames = Set<String>()
-        for (field, value) in values {
+        for field in fieldNames {
             guard let column = exactMapping[field] else { continue }
-            pairs.append((column, value))
+            pairs.append((column, field))
             matchedNames.insert(field.lowercased())
         }
-        let unmatched = values.filter { exactMapping[$0.key] == nil && !sourceFields.contains($0.key) }
-        for (folded, group) in Dictionary(grouping: unmatched, by: { $0.key.lowercased() }) {
-            guard group.count == 1, let entry = group.first, !matchedNames.contains(folded),
+        let unmatched = fieldNames.filter { exactMapping[$0] == nil && !sourceFields.contains($0) }
+        for (folded, group) in Dictionary(grouping: unmatched, by: { $0.lowercased() }) {
+            guard group.count == 1, let field = group.first, !matchedNames.contains(folded),
                   sourceFieldsPerFoldedName[folded, default: 0] <= 1,
                   let column = foldedMapping[folded] else { continue }
-            pairs.append((column, entry.value))
+            pairs.append((column, field))
         }
         pairs.sort { $0.column < $1.column }
-        return (pairs.map(\.column), pairs.map(\.value))
+        return MappingPlan(fieldNames: fieldNames, fields: pairs.map(\.field), columns: pairs.map(\.column))
     }
 
     private static var matchingRefusesClearingMessage: String {

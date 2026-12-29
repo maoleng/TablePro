@@ -9,11 +9,9 @@ struct ConnectionSSLSection: View {
     var body: some View {
         Section {
             Picker(String(localized: "SSL Mode"), selection: $viewModel.sslMode) {
-                Text(String(localized: "Disabled")).tag(SSLModeChoice.disable)
-                Text(String(localized: "Preferred")).tag(SSLModeChoice.preferred)
-                Text(String(localized: "Required")).tag(SSLModeChoice.require)
-                Text(String(localized: "Verify CA")).tag(SSLModeChoice.verifyCa)
-                Text(String(localized: "Verify Identity")).tag(SSLModeChoice.verifyFull)
+                ForEach(SSLModeChoice.allChoices, id: \.self) {
+                    Text($0.title).tag($0)
+                }
             }
 
             if viewModel.showsCertificateRows {
@@ -37,6 +35,10 @@ struct ConnectionSSLSection: View {
             Text("SSL")
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
+                if viewModel.showsCertificateRows, let failure = viewModel.certificateError {
+                    Text(verbatim: failure)
+                        .foregroundStyle(.red)
+                }
                 if let note = viewModel.sslModeNote {
                     Text(note)
                 }
@@ -68,17 +70,17 @@ struct ConnectionSSLSection: View {
             }
         } else {
             Menu {
-                Button(String(localized: "Choose File")) { onChooseFile(role) }
-                Button(String(localized: "Paste")) { onPaste(role) }
+                Button(String(localized: "Choose File…")) { onChooseFile(role) }
+                Button(String(localized: "Paste…")) { onPaste(role) }
                 if offersPKCS12 {
-                    Button(String(localized: "Import PKCS#12")) { onChoosePKCS12() }
+                    Button(String(localized: "Import PKCS#12…")) { onChoosePKCS12() }
                 }
             } label: {
                 HStack {
                     Text(title)
                     Spacer()
                     Text("Not set")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.secondary)
                 }
             }
         }

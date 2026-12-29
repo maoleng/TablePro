@@ -97,51 +97,6 @@ extension MainContentView {
         )
     }
 
-    func handleTableSelectionChange(
-        from oldTables: Set<DatabaseTreeTableRef>, to newTables: Set<DatabaseTreeTableRef>
-    ) {
-        let action = TableSelectionAction.resolve(
-            oldTables: oldTables,
-            newTables: newTables,
-            selectedRowCount: coordinator.windowSidebarState.selectedRowCount
-        )
-
-        guard case .navigate(let ref) = action else {
-            return
-        }
-        let table = ref.table
-
-        guard coordinator.isKeyWindow else {
-            return
-        }
-
-        let result = SidebarNavigationResult.resolve(
-            clickedTableName: table.name,
-            currentTabTableName: tabManager.selectedTab?.tableContext.tableName,
-            hasExistingTabs: !tabManager.tabs.isEmpty,
-            isActiveTabReusable: coordinator.isActiveTabReusable
-        )
-
-        MainContentView.lifecycleLogger.debug(
-            """
-            [tableload] sidebarSelection table=\(table.name, privacy: .private(mask: .hash)) \
-            decision=\(String(describing: result), privacy: .public) \
-            currentTab=\(tabManager.selectedTab?.tableContext.tableName ?? "none", privacy: .private(mask: .hash)) \
-            isExecuting=\(coordinator.tabExecution.isAnyExecuting)
-            """
-        )
-
-        switch result {
-        case .skip:
-            return
-        case .reuseActiveTab:
-            coordinator.selectedTabGridModel?.clearSelection()
-            coordinator.openTableTab(table, schema: ref.qualifyingSchema)
-        case .openNewTab:
-            coordinator.openTableTab(table, schema: ref.qualifyingSchema)
-        }
-    }
-
     // MARK: - Sidebar Edit Handling
 
     func updateSidebarEditState() {
@@ -234,7 +189,6 @@ extension MainContentView {
         }
 
         let pkColumns = Set(tab.tableContext.primaryKeyColumns)
-        let fkColumns = Set(tableRows.columnForeignKeys.keys)
 
         let stringRows: [[String?]] = allRows.map { row in
             row.map { cell -> String? in
@@ -256,7 +210,7 @@ extension MainContentView {
             columnTypes: columnTypes,
             externallyModifiedColumns: modifiedColumns,
             primaryKeyColumns: pkColumns,
-            foreignKeyColumns: fkColumns,
+            foreignKeys: tableRows.columnForeignKeys,
             serverOwnedColumns: tableRows.generatedColumns.union(changeManager.unwritableColumns(among: tableRows.columns)),
             nonNullableColumns: Set(tableRows.columnNullable.compactMap { $0.value ? nil : $0.key }),
             serverAssignedColumns: Set(tableRows.columns.filter { tableRows.serverAssignsValue(forColumn: $0) }),
@@ -292,7 +246,7 @@ extension MainContentView {
                 columnType: index < types.count ? types[index] : nil,
                 databaseType: coordinator.connection.type
             )
-            // FieldEditorResolver also reads .raw as skip JSON, PHP and image detection, so no override stays nil.
+            // EditorKindResolver also reads .raw as skip JSON, PHP and image detection, so no override stays nil.
             return resolved == .raw ? nil : resolved
         }
     }

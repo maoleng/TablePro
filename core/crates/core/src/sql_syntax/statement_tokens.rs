@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use crate::sql_syntax::SqlGrammar;
+use crate::sql_syntax::script::lexer::unquoted_name;
 use crate::sql_syntax::script::{LexicalSettings, ScriptPlan, ScriptTokenKind};
 
 /// One token of a statement, with comments, whitespace and client
@@ -16,10 +17,11 @@ pub(crate) enum StatementToken<'a> {
     /// A string as written, quotes and any `E` prefix included.
     StringLiteral(&'a str),
     OpenParen,
+    CloseParen,
     /// Punctuation, and `;` wherever a statement keeps one, as a T-SQL
     /// batch does.
     Punct(char),
-    /// A number or a closing parenthesis.
+    /// A number, or text that never ends.
     Other,
 }
 
@@ -62,11 +64,16 @@ pub(crate) fn statements_of<'a>(sql: &'a str, plan: &ScriptPlan) -> LexedScript<
     let mut statements = Vec::new();
     let mut current = Vec::new();
     for token in plan.tokens(0..sql.len()) {
+        let statement = plan.statement_at(token.range.start).map(|statement| &statement.range);
+        // The last `;` of a PL/SQL unit is part of it and ends it.
+        if token.kind == ScriptTokenKind::Semicolon && statement.is_some_and(|range| range.end == token.range.end) {
+            push_significant(sql, token.kind, token.range, &mut current);
+            statements.push(std::mem::take(&mut current));
+            continue;
+        }
         let ends_statement = match token.kind {
             ScriptTokenKind::Directive => true,
-            ScriptTokenKind::Semicolon => !plan
-                .statement_at(token.range.start)
-                .is_some_and(|statement| statement.range.contains(&token.range.start)),
+            ScriptTokenKind::Semicolon => !statement.is_some_and(|range| range.contains(&token.range.start)),
             _ => false,
         };
         if ends_statement {
@@ -100,21 +107,18 @@ fn push_significant<'a>(
         | ScriptTokenKind::Directive
         | ScriptTokenKind::ExecutableMarker => return,
         ScriptTokenKind::Word => StatementToken::Word(text),
-        ScriptTokenKind::QuotedIdentifier => StatementToken::QuotedName(unquoted(text)),
+        ScriptTokenKind::QuotedIdentifier => StatementToken::QuotedName(unquoted_name(text)),
+        // Java or wrapped source that Oracle's lexer keeps whole has no dollar quotes.
+        ScriptTokenKind::DollarQuoted if !text.starts_with('$') => StatementToken::DollarBody(text),
         ScriptTokenKind::DollarQuoted => StatementToken::DollarBody(dollar_body(text)),
         ScriptTokenKind::StringLiteral => StatementToken::StringLiteral(text),
         ScriptTokenKind::OpenParen => StatementToken::OpenParen,
+        ScriptTokenKind::CloseParen => StatementToken::CloseParen,
         ScriptTokenKind::Semicolon => StatementToken::Punct(';'),
         ScriptTokenKind::Punct => text.chars().next().map_or(StatementToken::Other, StatementToken::Punct),
-        ScriptTokenKind::Number | ScriptTokenKind::CloseParen | ScriptTokenKind::Unterminated => StatementToken::Other,
+        ScriptTokenKind::Number | ScriptTokenKind::Unterminated => StatementToken::Other,
     };
     tokens.push(token);
-}
-
-/// Every quote the lexer accepts for a name (`"`, `` ` ``, `[` and `]`)
-/// is one byte, so dropping the first and last byte leaves the name.
-fn unquoted(text: &str) -> &str {
-    text.get(1..text.len().saturating_sub(1)).unwrap_or_default()
 }
 
 /// `$tag$body$tag$` gives `body`.
@@ -184,6 +188,22 @@ mod tests {
                     StatementToken::Word("utf8"),
                 ],
             ]
+        );
+    }
+
+    #[test]
+    fn a_clickhouse_name_in_curly_quotes_is_the_name() {
+        assert_eq!(
+            lex_statements("SELECT * FROM \u{201c}url\u{201d}('http://h/')", SqlGrammar::ClickHouse).statements,
+            vec![vec![
+                StatementToken::Word("SELECT"),
+                StatementToken::Punct('*'),
+                StatementToken::Word("FROM"),
+                StatementToken::QuotedName("url"),
+                StatementToken::OpenParen,
+                StatementToken::StringLiteral("'http://h/'"),
+                StatementToken::CloseParen,
+            ]]
         );
     }
 

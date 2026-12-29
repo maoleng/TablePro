@@ -11,15 +11,11 @@ struct SSHAndProxiesFacetView: View {
     @ObservedObject var store: ConnectionEditorStore
 
     var body: some View {
-        Form {
-            if let facet = store.layout.facet(.sshAndProxies) {
-                ForEach(facet.sections) { section in
-                    SSHAndProxiesSectionView(section: section, store: store)
-                }
+        if let facet = store.layout.facet(.sshAndProxies) {
+            ForEach(facet.sections) { section in
+                SSHAndProxiesSectionView(section: section, store: store)
             }
         }
-        .formStyle(.grouped)
-        .scrollsToEditorFocus(.sshAndProxies, store: store)
     }
 }
 
@@ -46,7 +42,7 @@ private struct SSHAndProxiesSectionView: View {
 
     var body: some View {
         if section.id == "sshJumpHosts" {
-            SSHAndProxiesJumpHostSections(rows: section.rows, store: store)
+            SSHAndProxiesJumpHostSections(store: store)
         } else if !isHidden {
             Section {
                 ForEach(inlineRows, id: \.self) { row in
@@ -58,8 +54,10 @@ private struct SSHAndProxiesSectionView: View {
                     Text(headerTitle)
                 }
             } footer: {
-                if let footer {
-                    Text(footer)
+                FormFooter {
+                    if let footer {
+                        Text(footer)
+                    }
                 }
             }
             if let standaloneRow {
@@ -69,7 +67,9 @@ private struct SSHAndProxiesSectionView: View {
                 } header: {
                     Text(String(localized: "Service Account Key"))
                 } footer: {
-                    Text(String(localized: "Stored in the macOS Keychain and written to a temporary file only while the proxy runs."))
+                    FormFooter {
+                        Text(String(localized: "Stored in the macOS Keychain and written to a temporary file only while the proxy runs."))
+                    }
                 }
             }
         }
@@ -132,9 +132,15 @@ private struct SSHAndProxiesSectionView: View {
         case "tunnelKubernetes":
             return String(localized: "The port comes from this connection's own port, forwarded from the resource you name here.")
         case "tunnelAWS":
-            return String(
+            var paragraphs = [String(
                 localized: "The session forwards to this connection's host and port from the target instance, so the target is the bastion rather than the database."
-            )
+            )]
+            if draft.tunnelCommand.config.awsTargetKind == .tag {
+                paragraphs.append(String(
+                    localized: "Each connect uses an instance with this tag that Systems Manager reports online. Your AWS identity needs ssm:DescribeInstanceInformation."
+                ))
+            }
+            return paragraphs.joined(separator: "\n\n")
         case "tunnelCustom":
             return String(
                 format: String(localized: """
@@ -246,8 +252,9 @@ private struct SSHAndProxiesRowView: View {
                 TransportCloudSQLRow(row: builtIn, store: store)
             case .socksHost, .socksPort, .socksUsername, .socksPassword:
                 TransportSOCKSRow(row: builtIn, store: store)
-            case .tunnelCommandMethod, .kubernetesResource, .kubernetesNamespace, .kubernetesContext, .awsTarget,
-                 .awsProfile, .awsRegion, .tunnelCommand, .tunnelCommandExecutable, .tunnelCommandPreview:
+            case .tunnelCommandMethod, .kubernetesResource, .kubernetesNamespace, .kubernetesContext, .awsTargetKind,
+                 .awsTarget, .awsTagKey, .awsTagValue, .awsProfile, .awsRegion, .tunnelCommand, .tunnelCommandExecutable,
+                 .tunnelCommandPreview:
                 TransportCommandRow(row: builtIn, store: store)
             default:
                 EmptyView()

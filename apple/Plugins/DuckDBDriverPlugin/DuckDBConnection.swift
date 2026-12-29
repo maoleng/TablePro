@@ -19,6 +19,12 @@ nonisolated struct DuckDBOpenSpec: Sendable, Equatable {
     /// the user stored in `~/.duckdb` for the server stood in for an empty Token, and its pin replaced the
     /// CA and name check of the SSL Mode the form chose (measured).
     var allowsPersistentSecrets = true
+    // A database the user opens from a path holds views, macros, defaults and triggers its author wrote: the
+    // configuration is locked against them, and a file whose macros take a built-in's name is refused.
+    var guardsStoredSQL = false
+    // SQL reaches no file but the database and `reachableFiles`, the databases the connection attaches itself.
+    var confinesFiles = false
+    var reachableFiles: [String] = []
 }
 
 /// Why a release did not happen, for the log line that tells a user whose lock never comes back
@@ -31,6 +37,7 @@ nonisolated enum DuckDBReleaseOutcome: Equatable {
     case holdsSessionObjects
     case holdsAttachedCatalogs
     case holdsChangedSettings
+    case holdsUnreplayableSearchPath
     case holdsOpenTransaction
     case stateUnreadable
 }
@@ -148,6 +155,8 @@ actor DuckDBConnectionActor {
     /// driver's own setup goes in here: what the user did to the session is deliberately not
     /// replayed, it is what stops a release happening at all.
     private var sessionSetup: [String] = []
+    // A path of several entries, set back after `sessionSetup`, whose `USE` restores only the first.
+    private var releasedSearchPath: String?
 
     /// The databases the connection attaches itself, which a reopen attaches again, so holding them
     /// is no reason to keep the file.
@@ -161,6 +170,10 @@ actor DuckDBConnectionActor {
     private var hasOpenTransaction = false
     private var lastActivity = ContinuousClock.now
     private var isReleased = false
+    // Off for a confined file, or for any instance an imported statement ran on: DuckDB cannot turn it back on.
+    private var externalAccessClosed = false
+    // What a backup or restore picked, reachable until the next user statement reopens the file without them.
+    private var hostChosenPaths: [String] = []
 
     private var pulledRead: PulledRead?
     private var lastPulledRead: UInt64 = 0
@@ -188,6 +201,7 @@ actor DuckDBConnectionActor {
         openSpec = spec
         isReleased = false
         sessionSetup = []
+        releasedSearchPath = nil
         hasOpenTransaction = false
         lastActivity = ContinuousClock.now
     }
@@ -239,9 +253,11 @@ actor DuckDBConnectionActor {
         closeHandle()
         openSpec = nil
         sessionSetup = []
+        releasedSearchPath = nil
         configuredAttachments = []
         attachmentsReadOnly = false
         baselineSettings = [:]
+        hostChosenPaths = []
         hasOpenTransaction = false
         isReleased = false
     }
@@ -262,8 +278,14 @@ actor DuckDBConnectionActor {
         guard openDatabase.transferConnections.isEmpty else { return .notIdleYet }
 
         if let blocked = heldSessionState() { return blocked }
+        let searchPath: String?
+        switch searchPathReplay() {
+        case .replays(let statement): searchPath = statement
+        case .keepsFile(let blocked): return blocked
+        }
 
         closeHandle()
+        releasedSearchPath = searchPath
         isReleased = true
         Self.logger.info("Released the DuckDB file lock on \(spec.path, privacy: .private)")
         return .released
@@ -294,6 +316,13 @@ actor DuckDBConnectionActor {
             for statement in sessionSetup {
                 _ = try runSetup(statement)
             }
+            if let releasedSearchPath {
+                _ = try runSetup(releasedSearchPath)
+            }
+            // The replay attaches the configured databases again, which may have changed while the file was released.
+            if spec.guardsStoredSQL, let conn = connection {
+                try Self.refuseShadowedBuiltIns(on: conn)
+            }
         } catch {
             /// The session could not be put back where it was, so the handle is closed again
             /// rather than handed over half restored. A `USE` that fails because the schema was
@@ -304,6 +333,8 @@ actor DuckDBConnectionActor {
             isReleased = true
             throw error
         }
+        // A reopen leaves nothing the user changed, and may open with other allowed files than the last instance.
+        baselineSettings = (try? readSettings()) ?? baselineSettings
         lastActivity = ContinuousClock.now
     }
 
@@ -322,26 +353,35 @@ actor DuckDBConnectionActor {
         throw DuckDBPluginError.queryFailed(Self.errorMessage(from: &result))
     }
 
+    // Host cleanup after a Stop comes here, and runs in the cancelled task.
     func executeQuery(_ query: String) throws -> DuckDBRawResult {
-        try executePrepared(query, parameters: [])
+        try executePrepared(query, parameters: [], isUserStatement: false)
     }
 
-    func executePrepared(_ query: String, parameters: [PluginCellValue]) throws -> DuckDBRawResult {
-        try run(query, parameters: parameters, limit: PluginRowLimits.emergencyMax, unread: .drain)
+    func executePrepared(
+        _ query: String, parameters: [PluginCellValue], isUserStatement: Bool
+    ) throws -> DuckDBRawResult {
+        try run(
+            query, parameters: parameters, limit: PluginRowLimits.emergencyMax, unread: .drain,
+            isUserStatement: isUserStatement
+        )
     }
 
     func executeBounded(_ query: String, parameters: [PluginCellValue], rowCap: Int) throws -> DuckDBRawResult {
-        try run(query, parameters: parameters, limit: rowCap, unread: .abandonWhenIdle)
+        try run(query, parameters: parameters, limit: rowCap, unread: .abandonWhenIdle, isUserStatement: true)
     }
 
     private func run(
-        _ query: String, parameters: [PluginCellValue], limit: Int, unread: DuckDBUnreadRows
+        _ query: String, parameters: [PluginCellValue], limit: Int, unread: DuckDBUnreadRows, isUserStatement: Bool
     ) throws -> DuckDBRawResult {
+        if isUserStatement { reopenWithExternalAccess() }
         try ensureOpen()
         guard let conn = connection else {
             throw DuckDBPluginError.notConnected
         }
         closePulledRead()
+        // A Stop that came while this waited for the executor interrupted nothing, and DuckDB clears it at the start.
+        if isUserStatement { try Task.checkCancellation() }
 
         let startTime = Date()
         noteActivity(query)
@@ -352,10 +392,50 @@ actor DuckDBConnectionActor {
         return result
     }
 
+    // Sink twin of `executeBounded`/`executePrepared`: the user read written straight into the sink, no
+    // `[[PluginCellValue]]`. The cap picks the same limit and unread handling the frozen path uses.
+    func executeUserQuery(
+        _ query: String, parameters: [PluginCellValue], rowCap: Int?, into sink: PluginColumnBatchSink
+    ) throws -> DuckDBSinkedResult {
+        guard let cap = rowCap, cap > 0 else {
+            return try runSinked(
+                query, parameters: parameters, limit: PluginRowLimits.emergencyMax, unread: .drain,
+                isUserStatement: true, into: sink
+            )
+        }
+        return try runSinked(
+            query, parameters: parameters, limit: cap, unread: .abandonWhenIdle, isUserStatement: true, into: sink
+        )
+    }
+
+    // Sink twin of `run`.
+    private func runSinked(
+        _ query: String, parameters: [PluginCellValue], limit: Int, unread: DuckDBUnreadRows, isUserStatement: Bool,
+        into sink: PluginColumnBatchSink
+    ) throws -> DuckDBSinkedResult {
+        if isUserStatement { reopenWithExternalAccess() }
+        try ensureOpen()
+        guard let conn = connection else {
+            throw DuckDBPluginError.notConnected
+        }
+        closePulledRead()
+        if isUserStatement { try Task.checkCancellation() }
+
+        let startTime = Date()
+        noteActivity(query)
+        var opened = try openResult(query: query, parameters: parameters, connection: conn, unread: unread)
+        defer { close(&opened, on: conn) }
+        let result = try writeSinkedResult(from: opened, limit: limit, startTime: startTime, into: sink)
+        try finish(&opened, on: conn)
+        return result
+    }
+
+    // Returns whether the consumer stopped the read. The caller ends the stream, after any work the rows' consumer
+    // must not overtake.
     func streamQuery(
         _ query: String,
         continuation: AsyncThrowingStream<PluginStreamElement, Error>.Continuation
-    ) throws {
+    ) throws -> Bool {
         try ensureOpen()
         guard let conn = connection else {
             throw DuckDBPluginError.notConnected
@@ -367,7 +447,7 @@ actor DuckDBConnectionActor {
         defer { close(&opened, on: conn) }
         let cancelled = try streamResultRows(opened, continuation: continuation)
         try finish(&opened, on: conn)
-        Self.end(continuation, cancelled: cancelled)
+        return cancelled
     }
 
     // The state check, the BEGIN, the statement and the ROLLBACK share one actor turn, so nothing lands in between.
@@ -378,11 +458,14 @@ actor DuckDBConnectionActor {
         parameters: [PluginCellValue],
         rowCap: Int? = nil,
         byteLimit: Int? = nil,
-        reason: DuckDBReadOnlyStatement.Reason
+        reason: DuckDBReadOnlyStatement.Reason,
+        isUserStatement: Bool
     ) throws -> DuckDBRawResult {
+        if isUserStatement { reopenWithExternalAccess() }
         let conn = try readOnlyConnection()
         let startTime = Date()
         return try DuckDBReadOnlyStatement.run(on: conn, session: sessionTransactionState(), reason: reason) {
+            if isUserStatement { try Task.checkCancellation() }
             var opened = try openResult(
                 query: query, parameters: parameters, connection: conn, unread: .abandon, session: .inTransaction
             )
@@ -395,20 +478,49 @@ actor DuckDBConnectionActor {
         }
     }
 
+    // Sink twin of `executeReadOnly`: the read runs in the same read-only transaction, each cell written into the sink.
+    func executeReadOnly(
+        _ query: String,
+        parameters: [PluginCellValue],
+        rowCap: Int? = nil,
+        byteLimit: Int? = nil,
+        reason: DuckDBReadOnlyStatement.Reason,
+        isUserStatement: Bool,
+        into sink: PluginColumnBatchSink
+    ) throws -> DuckDBSinkedResult {
+        if isUserStatement { reopenWithExternalAccess() }
+        let conn = try readOnlyConnection()
+        let startTime = Date()
+        return try DuckDBReadOnlyStatement.run(on: conn, session: sessionTransactionState(), reason: reason) {
+            if isUserStatement { try Task.checkCancellation() }
+            var opened = try openResult(
+                query: query, parameters: parameters, connection: conn, unread: .abandon, session: .inTransaction
+            )
+            defer { close(&opened, on: conn) }
+            let result = try writeSinkedResult(
+                from: opened, limit: rowCap ?? PluginRowLimits.emergencyMax, byteLimit: byteLimit,
+                startTime: startTime, into: sink
+            )
+            try finish(&opened, on: conn)
+            return result
+        }
+    }
+
+    // Returns whether the consumer stopped the read; the caller ends the stream, as `streamQuery`'s does.
     func streamReadOnly(
         _ query: String,
         reason: DuckDBReadOnlyStatement.Reason,
         continuation: AsyncThrowingStream<PluginStreamElement, Error>.Continuation
-    ) throws {
+    ) throws -> Bool {
         let conn = try readOnlyConnection()
-        try DuckDBReadOnlyStatement.run(on: conn, session: sessionTransactionState(), reason: reason) {
+        return try DuckDBReadOnlyStatement.run(on: conn, session: sessionTransactionState(), reason: reason) {
             var opened = try openResult(
                 query: query, parameters: [], connection: conn, unread: .abandon, session: .inTransaction
             )
             defer { close(&opened, on: conn) }
             let cancelled = try streamResultRows(opened, continuation: continuation)
             try finish(&opened, on: conn)
-            Self.end(continuation, cancelled: cancelled)
+            return cancelled
         }
     }
 
@@ -612,8 +724,31 @@ actor DuckDBConnectionActor {
             duckdb_close(&db)
             throw error
         }
+        if let conn = handles.connection {
+            do {
+                if spec.confinesFiles {
+                    let chosen = DuckDBFileAccess.allowances(for: hostChosenPaths) { path in
+                        var isFolder: ObjCBool = false
+                        return FileManager.default.fileExists(atPath: path, isDirectory: &isFolder) && isFolder.boolValue
+                    }
+                    let files = spec.reachableFiles.flatMap(DuckDBFileAccess.databaseFiles) + chosen.files
+                    for statement in DuckDBFileAccess.statements(files: files, folders: chosen.folders) {
+                        _ = try Self.textRows(statement, on: conn)
+                    }
+                }
+                if spec.guardsStoredSQL {
+                    try Self.lockConfiguration(on: conn)
+                    try Self.refuseShadowedBuiltIns(on: conn)
+                }
+            } catch {
+                handles.close()
+                duckdb_close(&db)
+                throw error
+            }
+        }
         database = db
         taskThreads = DuckDBTaskThreads(database: openedDB)
+        externalAccessClosed = spec.confinesFiles
     }
 
     // Both connections of `handles`, or neither.
@@ -638,6 +773,95 @@ actor DuckDBConnectionActor {
         handles.renderConnection = renderConn
         handles.renderSettings = [:]
         handles.live.set(conn)
+    }
+
+    // MARK: - SQL stored in the file
+
+    // A second instance on an open file would write past the first, so a file's imported statements run on this one
+    // with external access off. The database's own file and those already attached stay readable and writable. Turning
+    // it off also adds those files to the allowed lists, which the baseline takes in so a release still happens.
+    func closeExternalAccess() throws {
+        try ensureOpen()
+        guard !externalAccessClosed else { return }
+        guard let conn = connection else { throw DuckDBPluginError.notConnected }
+        _ = try Self.textRows("SET enable_external_access = false", on: conn)
+        externalAccessClosed = true
+        baselineSettings = (try? readSettings()) ?? baselineSettings
+    }
+
+    // A confined file reopens with the backup's or restore's files added: DuckDB fixes the allowed lists once access
+    // is off. A session holding something a close would destroy keeps the file and says what.
+    func reachHostChosenPaths(_ paths: [String]) throws {
+        try ensureOpen()
+        guard externalAccessClosed, !Set(paths).isSubset(of: Set(hostChosenPaths)) else { return }
+        guard let spec = openSpec, DuckDBAccessMode.carriesAccessMode(path: spec.path) else {
+            throw DuckDBPluginError.hostPathsUnreachable(nil)
+        }
+        let outcome = releaseFile(idleFor: nil)
+        guard outcome == .released else { throw DuckDBPluginError.hostPathsUnreachable(outcome) }
+        hostChosenPaths = Array(Set(hostChosenPaths).union(paths)).sorted()
+        try ensureOpen()
+    }
+
+    // The user's next statement on a file that holds nothing a close would destroy reopens it as the connection opens
+    // it: access back on after an import where the connection allows it, and a backup's files no longer reachable. An
+    // in-memory database keeps an import's restriction until the connection reconnects.
+    private func reopenWithExternalAccess() {
+        guard !isReleased, let spec = openSpec, DuckDBAccessMode.carriesAccessMode(path: spec.path),
+              externalAccessClosed != spec.confinesFiles || !hostChosenPaths.isEmpty,
+              releaseFile(idleFor: nil) == .released
+        else { return }
+        hostChosenPaths = []
+    }
+
+    // Before anything else runs on the instance: its settings stay open to the user, but not to the logging and
+    // profiling table functions a view or a macro can call.
+    private static func lockConfiguration(on connection: duckdb_connection) throws {
+        let names = try textRows(DuckDBConfigurationLock.settingNamesQuery, on: connection).compactMap { $0.first ?? nil }
+        for statement in DuckDBConfigurationLock.statements(settingNames: names) {
+            _ = try textRows(statement, on: connection)
+        }
+    }
+
+    // `catalog` limits the check to one database, for a switch onto a database the user attached by hand.
+    private static func refuseShadowedBuiltIns(on connection: duckdb_connection, catalog: String? = nil) throws {
+        let found = DuckDBBuiltInShadowing.names(
+            fromRows: try textRows(DuckDBBuiltInShadowing.query(catalog: catalog), on: connection)
+        )
+        guard found.isEmpty else { throw DuckDBPluginError.shadowsBuiltIns(found) }
+    }
+
+    // A database attached by hand, or a backup a restore attaches before copying from it, becomes the current one with
+    // a `USE` or hands its macros to the user's database, so it goes before anything reads through it.
+    private static func detachShadowingCatalogs(on connection: duckdb_connection) throws {
+        let rows = try textRows(DuckDBBuiltInShadowing.query(), on: connection)
+        guard !rows.isEmpty else { return }
+        for catalog in Set(rows.compactMap { $0.first ?? nil }) {
+            _ = try? textRows("DETACH \(DuckDBSchemaQueries.quoteIdentifier(catalog))", on: connection)
+        }
+        throw DuckDBPluginError.shadowsBuiltIns(DuckDBBuiltInShadowing.names(fromRows: rows))
+    }
+
+    func refuseShadowedBuiltIns(catalog: String? = nil) throws {
+        try ensureOpen()
+        guard let conn = connection else { throw DuckDBPluginError.notConnected }
+        try Self.refuseShadowedBuiltIns(on: conn, catalog: catalog)
+    }
+
+    private static func textRows(_ sql: String, on connection: duckdb_connection) throws -> [[String?]] {
+        var result = duckdb_result()
+        defer { duckdb_destroy_result(&result) }
+        guard duckdb_query(connection, sql, &result) != DuckDBError else {
+            throw DuckDBPluginError.connectionFailed(errorMessage(from: &result))
+        }
+        let columns = duckdb_column_count(&result)
+        return (0..<duckdb_row_count(&result)).map { row in
+            (0..<columns).map { column in
+                guard let cell = duckdb_value_varchar(&result, column, row) else { return nil }
+                defer { duckdb_free(cell) }
+                return String(cString: cell)
+            }
+        }
     }
 
     // A transfer connection left open would keep the file after the close.
@@ -725,20 +949,41 @@ actor DuckDBConnectionActor {
         return settings == baselineSettings ? nil : .holdsChangedSettings
     }
 
+    private enum SearchPathReplay {
+        case replays(String?)
+        case keepsFile(DuckDBReleaseOutcome)
+    }
+
+    /// The statement that sets the session's `search_path` back after a reopen, read now rather than from what the
+    /// driver followed: a path set any way at all is lost with the handle. It runs once here, on the file as it is, so
+    /// a path holding an entry dropped since keeps the file instead of failing every reopen. Setting the value DuckDB
+    /// reports changes nothing when it succeeds.
+    private func searchPathReplay() -> SearchPathReplay {
+        guard let result = try? runInternalQuery(DuckDBSchemaQueries.currentPosition) else {
+            return .keepsFile(.stateUnreadable)
+        }
+        let path = result.rows.first { $0[safe: 0]?.asText == "search_path" }?[safe: 1]?.asText
+        guard let statement = DuckDBSearchPath.restoreStatement(path) else { return .replays(nil) }
+        guard (try? runSetup(statement)) != nil else { return .keepsFile(.holdsUnreplayableSearchPath) }
+        return .replays(statement)
+    }
+
     private func readHeldStateCounts() throws -> (catalogs: Int, sessionObjects: Int) {
         // Unprepared: a prepare would count its own temporary prepared statement.
         let result = try runInternalQuery(DuckDBSchemaQueries.sessionHeldState(
             excluding: configuredAttachments,
             readOnly: attachmentsReadOnly
         ))
-        guard let row = result.rows.first, row.count >= 2 else {
+        guard let row = result.rows.first else {
             throw DuckDBPluginError.queryFailed("DuckDB reported no session state")
         }
         let values = row.compactMap { $0.asText.flatMap(Int.init) }
-        guard values.count >= 2 else {
+        guard values.count == row.count,
+              let counts = DuckDBSchemaQueries.heldStateCounts(values, configuredAttachments: configuredAttachments.count)
+        else {
             throw DuckDBPluginError.queryFailed("DuckDB reported unreadable session state")
         }
-        return (catalogs: values[0], sessionObjects: values[1])
+        return counts
     }
 
     /// The settings the driver moves itself, which a reopen replays from `sessionSetup` and which
@@ -885,6 +1130,14 @@ actor DuckDBConnectionActor {
             let message = Self.errorMessage(from: &result)
             duckdb_destroy_result(&result)
             throw DuckDBPluginError.queryFailed(message)
+        }
+        if statementType == DUCKDB_STATEMENT_TYPE_ATTACH, openSpec?.guardsStoredSQL == true {
+            do {
+                try Self.detachShadowingCatalogs(on: connection)
+            } catch {
+                duckdb_destroy_result(&result)
+                throw error
+            }
         }
         alignRenderSession(for: (0..<duckdb_column_count(&result)).map { duckdb_column_type(&result, $0) }, on: connection)
         return Self.materialized(result, statementType: statementType)
@@ -1088,6 +1341,80 @@ actor DuckDBConnectionActor {
         )
     }
 
+    // Sink twin of `extractResult`: the same chunk loop, projection decision, row cap, byte bound and Stop, each cell
+    // written into the sink from the chunk instead of a `PluginCellValue`. Truncation is the driver's own.
+    private func writeSinkedResult(
+        from opened: OpenedResult,
+        limit: Int,
+        byteLimit: Int? = nil,
+        startTime: Date,
+        into sink: PluginColumnBatchSink
+    ) throws -> DuckDBSinkedResult {
+        sink.begin(columns: opened.schema.names, columnTypeNames: opened.schema.typeNames, columnKinds: nil)
+
+        var budget = DuckDBFetchBudget(limit: limit)
+        var bytes = 0
+        var stoppedAtByteLimit = false
+        let columnCount = opened.schema.names.count
+        let needsProjection = DuckDBLogicalType.requiresTextProjection(anyOf: opened.schema.logicalTypes)
+
+        var source = opened.result
+        let sourceTypes: [duckdb_type] = needsProjection ? [] : Self.storageTypes(of: &source)
+        var projection: duckdb_prepared_statement?
+        defer { duckdb_destroy_prepare(&projection) }
+
+        var reachedEnd = true
+        while true {
+            if opened.isStreaming { try Task.checkCancellation() }
+            var chunk = duckdb_fetch_chunk(source)
+            guard let fetched = chunk else {
+                if let message = duckdb_result_error(&source) {
+                    throw DuckDBPluginError.queryFailed(String(cString: message))
+                }
+                break
+            }
+            defer { duckdb_destroy_data_chunk(&chunk) }
+            guard duckdb_data_chunk_get_size(fetched) > 0 else { continue }
+
+            let keepGoing: Bool
+            if needsProjection {
+                guard let resultReader else { throw DuckDBPluginError.notConnected }
+                if projection == nil {
+                    projection = try resultReader.prepareProjection(of: source, columns: opened.schema.projectionColumns)
+                }
+                guard let projection else { throw DuckDBPluginError.notConnected }
+                var rendered = try resultReader.render(fetched, of: source, with: projection)
+                defer { duckdb_destroy_result(&rendered) }
+                keepGoing = try Self.writeRenderedChunks(
+                    of: &rendered, columnCount: columnCount, budget: &budget, byteLimit: byteLimit, bytes: &bytes,
+                    stoppedAtByteLimit: &stoppedAtByteLimit, into: sink
+                )
+            } else {
+                keepGoing = Self.writeChunk(
+                    fetched, types: sourceTypes, columnCount: columnCount, budget: &budget, byteLimit: byteLimit,
+                    bytes: &bytes, stoppedAtByteLimit: &stoppedAtByteLimit, into: sink
+                )
+            }
+            if !keepGoing {
+                reachedEnd = false
+                break
+            }
+        }
+
+        _ = sink.endBatch()
+        if !reachedEnd {
+            try finishUnreadRows(of: opened)
+        }
+
+        return DuckDBSinkedResult(
+            columns: opened.schema.names,
+            columnTypeNames: opened.schema.typeNames,
+            rowsAffected: Int(opened.rowsChanged),
+            executionTime: Date().timeIntervalSince(startTime),
+            isTruncated: budget.isExceeded || stoppedAtByteLimit
+        )
+    }
+
     // Text as UTF-8, bytes as they are, null as nothing: never more than the host counts for the same row, so a read
     // never stops before the host's own budget is full.
     static func decodedByteCount(of row: [PluginCellValue]) -> Int {
@@ -1127,16 +1454,6 @@ actor DuckDBConnectionActor {
             try finishUnreadRows(of: opened)
         }
         return cancelled
-    }
-
-    private static func end(
-        _ continuation: AsyncThrowingStream<PluginStreamElement, Error>.Continuation, cancelled: Bool
-    ) {
-        if cancelled {
-            continuation.finish(throwing: CancellationError())
-        } else {
-            continuation.finish()
-        }
     }
 
     // Returns false when `body` stopped the read before the result ended.
@@ -1223,6 +1540,85 @@ actor DuckDBConnectionActor {
             }
             defer { duckdb_destroy_data_chunk(&chunk) }
             batch.append(contentsOf: rows(of: fetched, types: types, names: names, reading: read))
+        }
+    }
+
+    // Sink twin of `renderedRows`: writes each rendered chunk's rows into the sink. Returns false once a bound is hit.
+    private static func writeRenderedChunks(
+        of rendered: inout duckdb_result,
+        columnCount: Int,
+        budget: inout DuckDBFetchBudget,
+        byteLimit: Int?,
+        bytes: inout Int,
+        stoppedAtByteLimit: inout Bool,
+        into sink: PluginColumnBatchSink
+    ) throws -> Bool {
+        let types = storageTypes(of: &rendered)
+        while true {
+            var chunk = duckdb_fetch_chunk(rendered)
+            guard let fetched = chunk else {
+                if let message = duckdb_result_error(&rendered) {
+                    throw DuckDBPluginError.queryFailed(String(cString: message))
+                }
+                return true
+            }
+            defer { duckdb_destroy_data_chunk(&chunk) }
+            guard writeChunk(
+                fetched, types: types, columnCount: columnCount, budget: &budget, byteLimit: byteLimit, bytes: &bytes,
+                stoppedAtByteLimit: &stoppedAtByteLimit, into: sink
+            ) else {
+                return false
+            }
+        }
+    }
+
+    // Sink twin of `rows`: writes a chunk's rows cell by cell from its vectors, holding `extractResult`'s row cap and
+    // byte bound. Returns false once the cap or byte limit is reached, keeping the row that crossed the bound.
+    private static func writeChunk(
+        _ chunk: duckdb_data_chunk,
+        types: [duckdb_type],
+        columnCount: Int,
+        budget: inout DuckDBFetchBudget,
+        byteLimit: Int?,
+        bytes: inout Int,
+        stoppedAtByteLimit: inout Bool,
+        into sink: PluginColumnBatchSink
+    ) -> Bool {
+        let kept = budget.take(Int(duckdb_data_chunk_get_size(chunk)))
+        let vectors = (0..<columnCount).map { duckdb_data_chunk_get_vector(chunk, idx_t($0)) }
+        for row in 0..<kept {
+            var rowBytes = 0
+            for column in 0..<columnCount {
+                rowBytes += writeCell(chunkValue(vectors[column], type: types[column], row: idx_t(row)), column: column, into: sink)
+            }
+            // The driver owns truncation, so endRow's return is ignored; the row is committed either way.
+            _ = sink.endRow()
+            guard let byteLimit else { continue }
+            bytes += rowBytes
+            if bytes > byteLimit {
+                stoppedAtByteLimit = true
+                return false
+            }
+        }
+        return !budget.isExceeded && !stoppedAtByteLimit
+    }
+
+    // Sink twin of `DuckDBChunkValue.pluginValue`: each branch writes the same bytes, no String for text or bytes.
+    // Returns the byte count `decodedByteCount` charges for the value, so the byte bound stops at the same row.
+    private static func writeCell(_ value: DuckDBChunkValue, column: Int, into sink: PluginColumnBatchSink) -> Int {
+        switch value {
+        case .null:
+            sink.appendNull(column: column)
+            return 0
+        case .text(let utf8):
+            sink.appendText(column: column, utf8)
+            return utf8.count
+        case .bytes(let bytes):
+            sink.appendBytes(column: column, bytes)
+            return bytes.count
+        case .spelled(let text):
+            sink.appendText(column: column, utf8: text)
+            return text.utf8.count
         }
     }
 
@@ -1331,6 +1727,15 @@ nonisolated struct DuckDBRawResult: @unchecked Sendable {
     let columns: [String]
     let columnTypeNames: [String]
     var rows: [[PluginCellValue]]
+    let rowsAffected: Int
+    let executionTime: TimeInterval
+    let isTruncated: Bool
+}
+
+// The shape and run of a sink-filled read, whose rows went into the sink.
+nonisolated struct DuckDBSinkedResult: Sendable {
+    let columns: [String]
+    let columnTypeNames: [String]
     let rowsAffected: Int
     let executionTime: TimeInterval
     let isTruncated: Bool

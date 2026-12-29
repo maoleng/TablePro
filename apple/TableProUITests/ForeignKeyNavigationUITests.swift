@@ -14,8 +14,8 @@ final class ForeignKeyNavigationUITests: UITestCase {
         app.typeKey(.rightArrow, modifierFlags: [])
         app.typeKey(.space, modifierFlags: [])
 
-        let openArtist = window.buttons["Open artist"].firstMatch
-        XCTAssertTrue(openArtist.waitToExist(timeout: 30), "Preview FK Reference must offer to open artist")
+        let openArtist = window.buttons["fk-preview-open"].firstMatch
+        XCTAssertTrue(openArtist.waitToExist(timeout: 30), "Preview Referenced Row must offer to open artist")
         XCTAssertTrue(
             waitForPredicate(timeout: 20) { openArtist.isEnabled },
             "The preview must load the referenced row before it can be opened"

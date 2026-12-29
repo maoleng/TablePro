@@ -206,7 +206,7 @@ fn edit_keys_match_cell_editor_entries() {
     for (action, outcome) in expected {
         let triggers = crate::application::triggers_for(action);
         assert!(!triggers.is_empty(), "{action} is not in the table");
-        for accel in triggers {
+        for accel in &triggers {
             let (key, modifiers) = keystroke(accel);
             assert_eq!(editor_key(key, modifiers), Some(outcome), "{accel}");
         }
@@ -598,7 +598,7 @@ fn a_value_too_large_to_lay_out_does_not_open_and_says_why() {
         "the detail pane took a value too large to lay out"
     );
     // GLib puts a no-break space between the number and the unit.
-    assert_eq!(toasts(&grid), ["Values over 1.0\u{a0}MB can't be edited here"]);
+    assert_eq!(toasts(&grid), ["Values over 1.0\u{a0}MB can’t be edited here"]);
 }
 
 #[gtk4::test]
@@ -618,7 +618,7 @@ fn a_text_with_a_nul_draws_and_refuses_an_editor() {
     );
     assert_eq!(
         toasts(&grid),
-        ["Values with a NUL character can't be edited here"],
+        ["Values with a NUL character can’t be edited here"],
         "the refusal was not explained"
     );
 }

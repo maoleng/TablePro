@@ -11,16 +11,19 @@ struct SettingsView: View {
     @AppStorage(AppLockState.lockTimeoutKey) private var lockTimeoutSeconds = AppLockState.AutoLockTimeout.fiveMinutes.rawValue
     @AppStorage(AppPreferences.syncPasswordsKey) private var syncPasswords = false
     @AppStorage(AppPreferences.defaultPageSizeKey) private var defaultPageSize = 100
-    @AppStorage(AppPreferences.defaultSafeModeKey) private var defaultSafeModeRaw = SafeModeLevel.off.rawValue
+    @AppStorage(AppPreferences.defaultSafeModeKey) private var defaultSafeModeRaw: String?
+    @AppStorage(AppPreferences.exactDefaultSafeModeKey) private var exactDefaultSafeModeRaw: String?
     @AppStorage(AppPreferences.hideQueryPreviewInActivityKey) private var hideQueryPreviewInActivity = false
 
     private let auth = BiometricAuthService()
 
     var body: some View {
         Form {
+            AccountSection(account: appState.account, managed: appState.onboarding.managed)
             biometricSection
             iCloudSection
-            defaultsSection
+            connectionsSection
+            dataSection
             usageDataSection
             liveActivitySection
             aboutSection
@@ -46,7 +49,7 @@ struct SettingsView: View {
                 Text("Security")
             } footer: {
                 if lockEnabled {
-                    Text("Locks TablePro when reopened after the selected idle time. Cold launches always require authentication.")
+                    Text("Locks TablePro when you return to it after this long. Opening the app always asks.")
                 }
             }
         }
@@ -55,6 +58,7 @@ struct SettingsView: View {
     private var iCloudSection: some View {
         Section {
             Toggle(String(localized: "iCloud Sync"), isOn: cloudSyncBinding)
+                .disabled(appState.onboarding.managed.locksICloudSync)
             if appState.onboarding.isCloudSyncEnabled {
                 LabeledContent(String(localized: "Last Sync")) {
                     lastSyncLabel
@@ -65,9 +69,13 @@ struct SettingsView: View {
                 Toggle(String(localized: "Sync Passwords"), isOn: $syncPasswords)
             }
         } header: {
-            Text("iCloud")
+            Text("Sync")
         } footer: {
-            if appState.onboarding.isCloudSyncEnabled {
+            if !appState.onboarding.managed.allowsICloudSync {
+                Text("Your organization turned off iCloud sync for TablePro.")
+            } else if appState.onboarding.managed.locksICloudSync {
+                Text("Your organization manages iCloud sync for TablePro.")
+            } else if appState.onboarding.isCloudSyncEnabled {
                 Text("Passwords sync through iCloud Keychain, which is end-to-end encrypted. Turning it on affects new saves only, so re-save a password to sync it.")
             } else {
                 Text("When off, nothing is sent to iCloud and nothing already there is deleted. Changes you make meanwhile sync once you turn it back on.")
@@ -123,34 +131,48 @@ struct SettingsView: View {
         }
     }
 
-    private var defaultsSection: some View {
+    // Section names follow the Mac's Settings panes where the setting lives there too.
+    private var connectionsSection: some View {
+        Section {
+            SafeModeRow(title: "Default Safe Mode", level: defaultSafeModeBinding)
+        } header: {
+            Text("Connections")
+        } footer: {
+            Text("Applied when you add a connection.")
+        }
+    }
+
+    private var dataSection: some View {
         Section {
             Picker(String(localized: "Rows per Page"), selection: $defaultPageSize) {
                 ForEach(AppPreferences.pageSizeOptions, id: \.self) { size in
                     Text("\(size) rows").tag(size)
                 }
             }
-
-            Picker(String(localized: "Default Safe Mode"), selection: $defaultSafeModeRaw) {
-                ForEach(SafeModeLevel.allCases) { level in
-                    Text(level.displayName).tag(level.rawValue)
-                }
-            }
         } header: {
-            Text("New Connections")
+            Text("Data")
         } footer: {
-            Text("Defaults applied when adding a new connection and when opening a table for the first time.")
+            Text("Applied when a table opens for the first time.")
         }
     }
 
     private var usageDataSection: some View {
         Section {
             Toggle(String(localized: "Share Usage Data"), isOn: usageDataBinding)
+                .disabled(!appState.onboarding.managed.allowsUsageData)
         } header: {
             Text("Privacy")
         } footer: {
-            Text("Off until you turn it on. Sent to PostHog with a random ID: app and iOS versions, device model, screen size, language, time zone, network type, database types, connection count, and first connection and query. PostHog derives an approximate location from your IP address. Never hostnames, credentials, queries, or rows.")
+            if !appState.onboarding.managed.allowsUsageData {
+                Text("Your organization turned off usage data for TablePro.")
+            } else {
+                usageDataExplanation
+            }
         }
+    }
+
+    private var usageDataExplanation: some View {
+        Text("Off until you turn it on. Sent to PostHog with a random ID: app and iOS versions, device model, screen size, language, time zone, network type, database types, connection count, and first connection and query. PostHog derives an approximate location from your IP address. Never hostnames, credentials, queries, or rows.")
     }
 
     private var liveActivitySection: some View {
@@ -184,6 +206,16 @@ struct SettingsView: View {
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
         guard !build.isEmpty else { return appState.currentAppVersion }
         return String(format: String(localized: "%1$@ (%2$@)"), appState.currentAppVersion, build)
+    }
+
+    private var defaultSafeModeBinding: Binding<SafeModeLevel> {
+        Binding(
+            get: { AppPreferences.defaultSafeMode(stored: defaultSafeModeRaw, exact: exactDefaultSafeModeRaw) },
+            set: { level in
+                defaultSafeModeRaw = level.previousStableValue
+                exactDefaultSafeModeRaw = level.rawValue
+            }
+        )
     }
 
     private var lockBinding: Binding<Bool> {

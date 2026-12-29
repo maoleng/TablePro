@@ -10,7 +10,7 @@ public sealed partial class WorkspaceView
     internal DatabaseLayout? Layout => _session?.Layout;
 
     // A connection saved with no database is in the one the server lists as the login's, once the button learned it.
-    internal string? OwnDatabase => _session is null ? null : _session.Database ?? _listedOwnDatabase;
+    internal string? OwnDatabase => _session is null ? null : _session.Database ?? _database.Listed;
 
     // The catalog's entry, so a view opens as a view; false when the connection went while the catalog was read.
     internal async Task<bool> OpenLinkedTableAsync(string? schema, string table)
@@ -44,18 +44,22 @@ public sealed partial class WorkspaceView
     }
 
     // A tab that already holds exactly this SQL comes forward rather than a second one opening, as on macOS.
-    internal void OpenLinkedQuery(string sql)
+    internal void OpenLinkedQuery(string sql, string? database = null)
     {
         ArgumentNullException.ThrowIfNull(sql);
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>())
+        // A past query runs where it ran, so a tab holding its text in another database is not it.
+        var place = _session is { Layout: not DatabaseLayout.OneDatabase } ? database : null;
+        foreach (var item in _tabManager.TabItems)
         {
-            if (item.Content is IQueryTabView query && string.Equals(query.WholeText, sql, StringComparison.Ordinal))
+            if (_tabManager.ContentOf(item) is QueryTabView tab
+                && string.Equals(((IQueryTabView)tab).WholeText, sql, StringComparison.Ordinal)
+                && (place is null || string.Equals(tab.ShownDatabase, place, StringComparison.Ordinal)))
             {
-                Tabs.SelectedItem = item;
+                _tabManager.SelectedItem = item;
                 return;
             }
         }
 
-        NewQueryTab(sql);
+        OpenQueryIn(sql, database);
     }
 }

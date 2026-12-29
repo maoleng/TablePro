@@ -12,8 +12,10 @@ mod connect_failed_page;
 mod connect_failure_details;
 mod connect_failure_view;
 mod connect_flow;
+mod connect_work;
 mod connecting_page;
 mod connections;
+mod connects;
 mod file_location_dialog;
 mod imp;
 mod import_from_app;
@@ -25,62 +27,58 @@ mod notifications;
 mod other_databases;
 mod picker_page;
 mod resolve_file_identity;
+mod scripts;
 mod secret_retry;
 mod session_page;
 mod session_restore;
 mod session_teardown;
 mod session_window_command;
 mod session_window_input;
+mod setup_guide;
 mod state_file_status;
 #[cfg(test)]
 pub(crate) mod tests;
 mod window_actions;
 mod work_notifier;
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use futures::FutureExt;
-use futures::future::BoxFuture;
 use gtk4 as gtk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
-use tokio_util::sync::CancellationToken;
 
-use tablepro_core::{DataModel, DatabaseDriver, DriverError, SafeModeLevel, TransportClass};
-use tablepro_session::connect::StoreConnectionWrites;
-use tablepro_session::registry::FileIdentity;
-use tablepro_session::runtime::ProcessHold;
 use tablepro_session::{
-    ClaimError, ConnectError, ConnectIntent, ConnectSource, CredentialSource, MonitorSignal, PendingSession,
-    RequestTarget, Session, SessionClaim, SessionKey,
+    ClaimError, ConnectSource, CredentialSource, MonitorSignal, PendingSession, Session, SessionClaim, SessionKey,
 };
-use tablepro_storage::{CredentialDemand, SavedConnection};
 
 pub(super) use self::connect_failed_page::ConnectFailedPage;
 use self::connect_failure_view::ConnectFailureView;
 pub(super) use self::connecting_page::ConnectingPage;
-use self::file_location_dialog::FileCheck;
 pub(crate) use self::launch_notice::LaunchNotice;
 pub(super) use self::picker_page::PickerPage;
-use self::resolve_file_identity::{FileResolveError, FileTarget, ResolvedFile, resolve_file_blocking};
-use self::session_page::{FailedConnect, OpenSession, PendingConnect, SessionPage, TakenFailure, source_key};
+use self::resolve_file_identity::FileResolveError;
+use self::session_page::{FailedConnect, OpenSession, PendingConnect, SessionPage};
 use self::session_window_command::{AttemptError, ConnectFailure, Connected, SessionWindowCommand};
-pub(crate) use self::session_window_input::{LibraryEdit, MovedTab, ScriptInput, SessionWindowInput, WaitingScript};
+pub(crate) use self::session_window_input::{LibraryEdit, MovedTab, ScriptInput, SessionWindowInput};
 use crate::application::{AppServices, WindowHost, WindowLaunch};
 use crate::runtime::{DeliverInput, InputSender};
 use crate::services::connection_link::without_password;
 use crate::services::secret_save_report::{ReportingCredentials, SecretSaveOutcome};
 use crate::services::session_context::SessionContext;
-use crate::ui::connect_dialog::{ConnectDialogMode, ConnectSubmission};
+use crate::ui::connect_dialog::ConnectDialogMode;
+use crate::ui::setup_guide::SetupGuide;
 use crate::ui::welcome_view::WelcomeView;
 use crate::ui::workspace::{Workspace, WorkspaceInit, WorkspaceInput, WorkspaceShell};
 use crate::workspace::{
     ApplicationInhibit, CloseDecision, CloseGuards, CloseReason, InhibitReason, WindowInhibitor, WorkspaceHandle,
 };
+
+use self::connect_work::{discard_pending, source_name, unadopted};
 
 glib::wrapper! {
     pub struct SessionWindow(ObjectSubclass<imp::SessionWindow>)
@@ -102,6 +100,10 @@ pub(crate) struct WindowState {
     /// Reaches the application's other windows.
     host: Rc<dyn WindowHost>,
     context: Rc<SessionContext>,
+    // The setup guide, while it is the window's page.
+    setup: RefCell<Option<SetupGuide>>,
+    // Only the launch's first picker window offers the guide, once, when its library is read.
+    offer_guide: Cell<bool>,
 }
 
 impl Default for SessionWindow {
@@ -140,7 +142,9 @@ impl SessionWindow {
         }
         crate::ui::window_geometry::restore(self.upcast_ref(), &services.settings);
         window_actions::install(self.upcast_ref(), &input);
+        self.follow_terminal_setting(&services.settings, &input);
         self.install_notifier(&input);
+        self.follow_input();
         imp.prompt_presenter
             .replace(Some(crate::ui::credential_prompt::CredentialPromptPresenter::start(
                 prompts, self,
@@ -154,6 +158,11 @@ impl SessionWindow {
         let welcome = WelcomeView::new(list.clone(), Some(services.tasks.clone()));
         crate::ui::picker::install_picker_actions(&welcome, list.clone(), input.clone());
         let picker = PickerPage::new(&welcome, self.application().as_ref());
+        picker.set_project_menu(&services.project_menu.section());
+        picker.follow_support_prompt(services.shows_support_prompt());
+        if let Some(app) = self.application() {
+            services.project_menu.attach(&app);
+        }
         let searching = welcome.downgrade();
         picker.search_entry().connect_search_changed(move |entry| {
             if let Some(welcome) = searching.upgrade() {
@@ -180,21 +189,35 @@ impl SessionWindow {
         imp.list_observer.set(Some(list.connect_state_changed(move |_| {
             if let Some(window) = window.upgrade() {
                 window.show_connection_list_banner();
+                window.show_active_project();
+                window.offer_setup_guide();
+            }
+        })));
+        // A switch publishes no list, so the label and the radio follow the scope apart from it.
+        let window = self.downgrade();
+        imp.scope_observer.set(Some(list.connect_scope_changed(move || {
+            if let Some(window) = window.upgrade() {
+                window.show_active_project();
             }
         })));
         imp.welcome.replace(Some(welcome));
         let _ = imp.picker.set(picker);
+        let offer_guide = matches!(launch, WindowLaunch::Picker) && services.claim_first_picker_window();
         let _ = imp.state.set(WindowState {
             services,
             host,
             context,
+            setup: RefCell::new(None),
+            offer_guide: Cell::new(offer_guide),
         });
 
         self.render();
         self.show_connection_list_banner();
+        self.show_active_project();
         self.watch_state_files();
         input.deliver(SessionWindowInput::LoadConnections);
         self.open_launch(launch, &input);
+        self.offer_setup_guide();
     }
 
     fn open_launch(&self, launch: WindowLaunch, input: &InputSender<SessionWindowInput>) {
@@ -214,6 +237,7 @@ impl SessionWindow {
                 }
                 imp.restoring.replace(keys);
             }
+            WindowLaunch::Setup => self.show_setup_guide(),
         }
     }
 
@@ -221,6 +245,11 @@ impl SessionWindow {
     #[cfg(test)]
     pub(crate) fn connection_list_banner(&self) -> Option<adw::Banner> {
         self.imp().picker.get().map(PickerPage::banner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn script_banner(&self) -> Option<adw::Banner> {
+        self.imp().picker.get().map(PickerPage::script_banner)
     }
 
     #[cfg(test)]
@@ -239,6 +268,16 @@ impl SessionWindow {
     #[cfg(test)]
     pub(crate) fn manage_tags(&self) -> Option<std::rc::Rc<crate::ui::tags::ManageTagsDialog>> {
         self.imp().manage_tags.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn manage_projects(&self) -> Option<std::rc::Rc<crate::ui::projects::ManageProjectsDialog>> {
+        self.imp().manage_projects.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn picker_page(&self) -> Option<PickerPage> {
+        self.imp().picker.get().cloned()
     }
 
     /// What the window's actions, pages and background work send it.
@@ -314,6 +353,11 @@ impl SessionWindow {
             presenter.abort();
         }
         self.stop_state_file_watches();
+        self.forget_launch_notices();
+        // Closing the window is quitting: the guide ends unseen (core ADR 0057).
+        if let Some(guide) = self.state().and_then(|state| state.setup.take()) {
+            guide.shutdown();
+        }
         self.release_session();
         drop(imp.dialog.take());
         if let Some(welcome) = imp.welcome.take() {
@@ -321,6 +365,9 @@ impl SessionWindow {
         }
         if let (Some(observer), Some(state)) = (imp.list_observer.take(), imp.state.get()) {
             state.services.saved_connections.disconnect_state_changed(observer);
+        }
+        if let (Some(observer), Some(state)) = (imp.scope_observer.take(), imp.state.get()) {
+            state.services.saved_connections.disconnect_scope_changed(observer);
         }
         drop(imp.inhibitor.take());
     }
@@ -349,6 +396,12 @@ impl SessionWindow {
             .and_then(|connects| connects.first().map(|pending| pending.id))
         {
             Some(id) => SessionPage::Connecting(id),
+            None if self
+                .state()
+                .is_some_and(|state| state.setup.try_borrow().is_ok_and(|setup| setup.is_some())) =>
+            {
+                SessionPage::Setup
+            }
             None => SessionPage::Picker,
         }
     }
@@ -474,7 +527,8 @@ impl SessionWindow {
             SessionWindowInput::Remedy { key, remedy } => self.on_remedy(key, remedy),
             SessionWindowInput::ShowConnectFailure(key) => self.on_show_connect_failure(key),
             SessionWindowInput::ForgetConnectFailure(key) => self.forget_failure(&key),
-            SessionWindowInput::EditSavedConnection(id) => self.on_edit_saved_connection(id),
+            SessionWindowInput::EditSavedConnection(id) => self.on_edit_saved_connection(id, None),
+            SessionWindowInput::EditAssistantSetting(key) => self.on_edit_assistant_setting(key),
             SessionWindowInput::ConnectionSaved(id) => self.on_connection_saved(id),
             SessionWindowInput::Disconnect => self.on_disconnect_front(),
             SessionWindowInput::DisconnectSession(key) => self.on_disconnect(key),
@@ -483,15 +537,24 @@ impl SessionWindow {
             SessionWindowInput::NewDatabaseIn(key) => self.deliver_to(&key, WorkspaceInput::NewDatabasePrompt),
             SessionWindowInput::NewSchemaIn(key) => self.deliver_to(&key, WorkspaceInput::NewSchemaPrompt),
             SessionWindowInput::DropDatabaseIn(key) => self.drop_database_in(key),
-            SessionWindowInput::ReleaseDatabase { target, options } => self.release_database(target, options),
+            SessionWindowInput::ReleaseDatabase { target, container, run } => {
+                self.release_database(target, container, run);
+            }
             SessionWindowInput::DatabaseDropFinished(target) => self.lift_reservation(&target),
             SessionWindowInput::DatabasesChanged(key) => self.databases_changed(&key),
             SessionWindowInput::OpenDatabaseIn { key, database } => self.open_database_in(&key, database),
+            SessionWindowInput::ListDatabases(key) => self.list_databases(&key),
             SessionWindowInput::MovedTab(asked) => self.on_moved_tab(asked),
             SessionWindowInput::SessionTeardownApproved(key) => self.on_session_teardown_approved(&key),
             SessionWindowInput::ShowSession(key) => self.show_session(&key),
             SessionWindowInput::NewQueryIn(key) => self.deliver_to(&key, WorkspaceInput::NewEditorTab),
             SessionWindowInput::RefreshIn(key) => self.deliver_to(&key, WorkspaceInput::RefreshCatalog),
+            SessionWindowInput::NewTerminal(key) => self.open_terminal(&key, None),
+            SessionWindowInput::OpenCli(key) => self.open_terminal(&key, Some(None)),
+            SessionWindowInput::OpenCliIn(key, client) => self.open_terminal(&key, Some(Some(client))),
+            SessionWindowInput::RunFile(key) => self.run_file(&key),
+            SessionWindowInput::OpenSshShell(key) => self.open_ssh_shell(&key),
+            SessionWindowInput::TerminalEnabled(on) => self.on_terminal_enabled(on),
             SessionWindowInput::FrontChanged => self.sync_actions(),
             SessionWindowInput::ReturnTab(page) => {
                 if let Some(page) = page.upgrade() {
@@ -502,10 +565,13 @@ impl SessionWindow {
             SessionWindowInput::ReopenApproved(id) => self.on_reopen_approved(id),
             SessionWindowInput::CloseCurrent => self.on_close_current(),
             SessionWindowInput::Reconnect => self.on_reconnect(),
+            SessionWindowInput::AllowFileAccess => self.on_allow_file_access(),
             SessionWindowInput::ResetWorkspaceLayout => self.on_reset_workspace_layout(),
             SessionWindowInput::CloseRequested(reason) => self.on_close_requested(reason),
             SessionWindowInput::DirtyChanged | SessionWindowInput::SavesInFlightChanged => self.refresh_dirty(),
             SessionWindowInput::WorkCompleted(work) => self.on_work_completed(work),
+            #[cfg(feature = "terminal")]
+            SessionWindowInput::TerminalNotice(notice) => self.on_terminal_notice(&notice),
             SessionWindowInput::TabsChanged => self.on_tabs_changed(),
             SessionWindowInput::FocusTab(tab) => self.on_focus_tab(tab),
             SessionWindowInput::Command(command) => match *command {
@@ -513,7 +579,6 @@ impl SessionWindow {
             },
             SessionWindowInput::LocationChosen { id, choice } => self.on_location_chosen(id, choice),
             SessionWindowInput::FileLocated { id, path } => self.on_file_located(id, path),
-            SessionWindowInput::LocatedSaved(located) => self.on_located_saved(*located),
             SessionWindowInput::LoadConnections => self.on_load_connections(),
             SessionWindowInput::ResetConnectionList => self.on_reset_connection_list(),
             SessionWindowInput::SecretDeleteFailed(id, options) => self.on_secret_delete_failed(id, options),
@@ -528,6 +593,8 @@ impl SessionWindow {
             SessionWindowInput::UpdateTag(tag) => self.on_update_tag(tag),
             SessionWindowInput::DeleteTag(id) => self.on_delete_tag(id),
             SessionWindowInput::ManageTags => self.on_manage_tags(),
+            SessionWindowInput::NewProject => self.on_new_project(),
+            SessionWindowInput::ManageProjects => self.on_manage_projects(),
             SessionWindowInput::ExportConnections => self.on_export_connections(),
             SessionWindowInput::ImportConnections => self.on_import_connections(),
             SessionWindowInput::ConnectionsFileRead { path, bytes } => self.on_connections_file_read(path, bytes),
@@ -540,7 +607,7 @@ impl SessionWindow {
         }
     }
 
-    /// The health banner's Retry, for the session in front.
+    /// The health banner's Try Again, for the session in front.
     fn on_reconnect(&self) {
         if let Some((_, session)) = self.front_session() {
             session.signal(MonitorSignal::RetryNow);
@@ -583,8 +650,9 @@ impl SessionWindow {
     fn add_toast(&self, toast: adw::Toast) {
         #[cfg(test)]
         self.imp().toasts.borrow_mut().push(toast.clone());
-        match self.imp().page_toasts.borrow().as_ref() {
-            Some(overlay) => overlay.add_toast(toast),
+        let overlay = self.imp().page_toasts.borrow().clone();
+        match overlay {
+            Some(overlay) => self.add_toast_to(&overlay, toast),
             None => tracing::debug!(title = ?toast.title(), "a toast with no page to show it on"),
         }
     }
@@ -603,6 +671,9 @@ impl SessionWindow {
 
     fn render(&self) {
         let page = self.page();
+        if page != SessionPage::Setup {
+            self.leave_setup_guide();
+        }
         if self.imp().shown.replace(Some(page)) != Some(page) {
             self.show_page(page);
         }
@@ -660,13 +731,22 @@ impl SessionWindow {
                     ShownPage::Other,
                 )
             }
+            SessionPage::Setup => {
+                self.set_title(Some(&crate::i18n::gettext("TablePro")));
+                let guide = self.state().and_then(|state| state.setup.borrow().clone());
+                (
+                    guide.clone().map(|guide| guide.upcast()),
+                    guide.map(|guide| guide.toast_overlay()),
+                    ShownPage::Other,
+                )
+            }
         };
         if page != SessionPage::Picker {
             imp.opened_for_file.set(false);
         }
         imp.page_toasts.replace(toasts);
         self.show_launch_notices();
-        // A Cancel or Retry left as the default would take Enter on a
+        // A Stop or Try Again left as the default would take Enter on a
         // page that no longer shows it.
         self.set_default_widget(None::<&gtk::Widget>);
         // Unparented with the focus inside, GTK 4.22 keeps the focus on the detached widget and never frees the page.
@@ -697,8 +777,10 @@ impl SessionWindow {
             if let Some(id) = connected.take() {
                 clock.disconnect(id);
             }
+            // A question asked before this paint focuses its own field, unless something in it already has the focus.
             if let Some(window) = window.upgrade()
                 && GtkWindowExt::focus(&window).is_none()
+                && window.visible_dialog().is_none()
             {
                 window.child_focus(gtk::DirectionType::TabForward);
             }
@@ -718,6 +800,11 @@ impl SessionWindow {
             });
             window_actions::sync(self.upcast_ref(), page, failure);
         }
+        #[cfg(feature = "terminal")]
+        window_actions::sync_terminal(
+            self.upcast_ref(),
+            self.front_session().map(|(_, session)| session).as_deref(),
+        );
         self.show_safe_mode();
     }
 
@@ -770,7 +857,7 @@ impl SessionWindow {
     /// claim for its ways on. Beside a session or another connect, a
     /// toast says so and its Details say why. A session restored at
     /// launch that no longer opens is not tried again at the next one; a
-    /// Retry that works records it again.
+    /// Try Again that works records it again.
     /// The connection's other databases wait with the failure for the
     /// connect that brings it back.
     fn on_connect_failed(
@@ -822,6 +909,90 @@ impl SessionWindow {
             shell.show_session(&workspace);
         }
     }
+
+    // Off, the module leaves no action, menu item or key behind; on, its folder of client logins is swept first.
+    fn follow_terminal_setting(
+        &self,
+        settings: &Rc<tablepro_linux_platform::AppSettings>,
+        input: &crate::runtime::InputSender<SessionWindowInput>,
+    ) {
+        if !cfg!(feature = "terminal") {
+            return;
+        }
+        #[cfg(feature = "terminal")]
+        if settings.terminal_enabled() {
+            crate::services::terminal::sweep_at_start();
+        }
+        window_actions::show_terminal(self.upcast_ref(), input, settings.terminal_enabled());
+        let changed = input.clone();
+        let handler = settings.connect_terminal_enabled_changed(move |on| {
+            changed.deliver(SessionWindowInput::TerminalEnabled(on));
+        });
+        self.imp()
+            .terminal_setting
+            .replace(Some(crate::ui::handler_guard::HandlerGuard::new(
+                settings.gio(),
+                handler,
+            )));
+    }
+
+    #[cfg(feature = "terminal")]
+    fn on_terminal_enabled(&self, on: bool) {
+        if let Some(input) = self.imp().input.get() {
+            window_actions::show_terminal(self.upcast_ref(), input, on);
+        }
+        if on {
+            std::thread::spawn(crate::services::terminal::sweep);
+            self.sync_actions();
+            return;
+        }
+        for workspace in self.workspaces() {
+            if let Some(input) = workspace.sender() {
+                input.deliver(WorkspaceInput::Terminal(crate::ui::workspace::TerminalInput::Disabled));
+            }
+        }
+    }
+
+    #[cfg(not(feature = "terminal"))]
+    fn on_terminal_enabled(&self, _on: bool) {}
+
+    // `client` is none for the shell, else the client by name or, with none named, the first one found. A session
+    // closed since its action ran has no workspace left, and the request goes with it.
+    #[cfg(feature = "terminal")]
+    fn open_terminal(&self, key: &SessionKey, client: Option<Option<String>>) {
+        use crate::ui::workspace::{TerminalInput, TerminalOpen};
+        let open = match client {
+            Some(name) => TerminalOpen::Client { name, script: None },
+            None => TerminalOpen::Shell,
+        };
+        self.deliver_to(key, WorkspaceInput::Terminal(TerminalInput::Open(open)));
+    }
+
+    #[cfg(not(feature = "terminal"))]
+    fn open_terminal(&self, _key: &SessionKey, _client: Option<Option<String>>) {}
+
+    #[cfg(feature = "terminal")]
+    fn run_file(&self, key: &SessionKey) {
+        self.deliver_to(
+            key,
+            WorkspaceInput::Terminal(crate::ui::workspace::TerminalInput::RunFile),
+        );
+    }
+
+    #[cfg(not(feature = "terminal"))]
+    fn run_file(&self, _key: &SessionKey) {}
+
+    #[cfg(feature = "terminal")]
+    fn open_ssh_shell(&self, key: &SessionKey) {
+        use crate::ui::workspace::{TerminalInput, TerminalOpen};
+        self.deliver_to(
+            key,
+            WorkspaceInput::Terminal(TerminalInput::Open(TerminalOpen::SshShell)),
+        );
+    }
+
+    #[cfg(not(feature = "terminal"))]
+    fn open_ssh_shell(&self, _key: &SessionKey) {}
 
     fn deliver_to(&self, key: &SessionKey, message: WorkspaceInput) {
         if let Some(input) = self.session_workspace(key).and_then(|workspace| workspace.sender()) {
@@ -883,6 +1054,7 @@ impl SessionWindow {
             move |outcome| refused.deliver(SessionWindowInput::SecretSave(outcome)),
         ));
         let session = Session::start(pending, state.context.session_deps(credentials));
+        let warnings = session.warnings();
         claim.attach(&session);
         self.remember_session(&key, saved.as_ref());
         if let ConnectSource::Intent(intent) = &source
@@ -912,6 +1084,9 @@ impl SessionWindow {
         self.sync_actions();
         if let Some(outcome) = secrets {
             self.on_secret_save(outcome);
+        }
+        for warning in warnings {
+            self.show_toast(&crate::ui::error_text::connection_warning_message(warning));
         }
         if let SessionKey::Saved(id) = key {
             self.touch_last_opened(id);
@@ -987,211 +1162,6 @@ impl SessionWindow {
         presented
     }
 
-    /// The claim for a connect to `key`, unless the window shows that
-    /// session already, which comes forward, or connects it already. A
-    /// failed page about another key goes first; one about this key hands
-    /// its claim over, since the dialog may be editing that connection.
-    fn claim_for(&self, key: &SessionKey) -> Option<SessionClaim> {
-        if self.holds_session(key) {
-            self.show_session(key);
-            return None;
-        }
-        if self.is_connecting(key) {
-            return None;
-        }
-        match self.imp().failed.take() {
-            Some(FailedConnect {
-                claim,
-                source,
-                failure,
-                databases,
-            }) if claim.key() == key => {
-                // The connect this claim starts takes them, as it takes
-                // a failure beside the window's sessions.
-                self.imp()
-                    .failures
-                    .borrow_mut()
-                    .insert(key.clone(), (source, failure, databases));
-                Some(claim)
-            }
-            failed => {
-                let left = failed.is_some();
-                drop(failed);
-                let claim = self.claim(key.clone());
-                if claim.is_none() && left {
-                    self.render();
-                }
-                claim
-            }
-        }
-    }
-
-    /// Every connect starts here, whatever asked for it: the picker, the
-    /// tree, the connect dialog, a file, a restore, a Retry or MCP.
-    fn connect(&self, source: ConnectSource, demand: CredentialDemand) {
-        if let Some(claim) = self.claim_for(&source_key(&source)) {
-            self.start_connect(claim, source, None, demand);
-        }
-    }
-
-    /// Connect with the failed page's claim when there is one, else as
-    /// any connect does.
-    /// Connect `source` with `claim`, or a claim of its own, and open
-    /// `databases` beside it once it joins: a reconnect's or a restore's.
-    pub(super) fn connect_reopening(
-        &self,
-        claim: Option<SessionClaim>,
-        source: ConnectSource,
-        demand: CredentialDemand,
-        databases: Vec<String>,
-    ) {
-        let key = source_key(&source);
-        let claim = match claim {
-            Some(claim) => claim,
-            None => match self.claim_for(&key) {
-                Some(claim) => claim,
-                None => {
-                    self.open_beside(&key, databases);
-                    return;
-                }
-            },
-        };
-        if let Some(mut pending) = self.spawn_connect(claim, source, None, demand) {
-            pending.databases.extend(databases);
-            self.imp().connects.borrow_mut().push(pending);
-        }
-        self.connects_changed();
-    }
-
-    /// Open `databases` beside the connection under `key` that is open or
-    /// connecting already, in this window or the one that holds it.
-    fn open_beside(&self, key: &SessionKey, databases: Vec<String>) {
-        let SessionKey::Saved(id) = *key else {
-            return;
-        };
-        if self.holds_session(key) {
-            for database in databases {
-                self.open_database(id, database);
-            }
-            return;
-        }
-        let joined = {
-            let mut connects = self.imp().connects.borrow_mut();
-            match connects.iter_mut().find(|pending| pending.claim.key() == key) {
-                Some(pending) => {
-                    pending.databases.extend(databases.iter().cloned());
-                    true
-                }
-                None => false,
-            }
-        };
-        if joined {
-            return;
-        }
-        // Another window holds the connection, and its databases open
-        // there.
-        let owner = self
-            .state()
-            .and_then(|state| state.context.sessions.window_for(key))
-            .filter(|owner| *owner != self.id());
-        let owner = owner.and_then(|owner| {
-            self.application()?
-                .windows()
-                .into_iter()
-                .filter_map(|window| window.downcast::<SessionWindow>().ok())
-                .find(|window| window.id() == owner)
-        });
-        if let Some(owner) = owner {
-            owner.open_beside(key, databases);
-        }
-    }
-
-    fn connect_with(&self, claim: Option<SessionClaim>, source: ConnectSource, demand: CredentialDemand) {
-        match claim {
-            Some(claim) => self.start_connect(claim, source, None, demand),
-            None => self.connect(source, demand),
-        }
-    }
-
-    fn on_open_saved(&self, saved: SavedConnection) {
-        // A picker another window deleted the entry under still lists it.
-        match self.saved_as_stored(&saved) {
-            Some(saved) => self.connect(ConnectSource::Saved(Box::new(saved)), CredentialDemand::default()),
-            None => self.show_toast(&crate::i18n::gettext("The connection was deleted.")),
-        }
-    }
-
-    /// The file is resolved off the GTK thread: canonicalizing its path
-    /// and matching it against the saved connections read the disk.
-    fn on_open_file(&self, file: gio::File) {
-        let Some(state) = self.state() else {
-            return;
-        };
-        self.imp().opening_file.set(true);
-        let path = file.path();
-        let uri = file.uri().to_string();
-        let resolving_uri = uri.clone();
-        let connections = state.services.storage.connections().clone();
-        let drivers = state.services.drivers.clone();
-        let resolving = state
-            .services
-            .tasks
-            .spawn_blocking_task(move || resolve_file_blocking(path, resolving_uri, &connections, &drivers));
-        let input = self.input();
-        glib::spawn_future_local(async move {
-            let resolved = resolving.await.unwrap_or_else(|failure| ResolvedFile {
-                uri,
-                target: Err(FileResolveError::Interrupted(failure)),
-            });
-            if let Some(input) = input {
-                input.deliver(SessionWindowInput::FileResolved(Box::new(resolved)));
-            }
-        });
-    }
-
-    /// A file restored under a key it no longer resolves to would be
-    /// reopened under both, so that key is forgotten.
-    fn on_file_resolved(&self, resolved: ResolvedFile) {
-        self.imp().opening_file.set(false);
-        let ResolvedFile { uri, target } = resolved;
-        let arrived = SessionKey::File(uri.clone());
-        self.end_restore(&arrived);
-        match target {
-            Ok(FileTarget::Saved(saved)) => {
-                self.forget_unclaimed(&arrived);
-                self.on_open_saved(*saved);
-            }
-            Ok(FileTarget::File(identity)) => {
-                if identity.uri != uri {
-                    self.forget_unclaimed(&arrived);
-                }
-                self.connect(ConnectSource::File(identity), CredentialDemand::default());
-            }
-            Ok(FileTarget::Script) => {
-                self.forget_unclaimed(&arrived);
-                self.on_open_script(gio::File::for_uri(&uri));
-            }
-            Err(error) => {
-                tracing::warn!(%error, uri = %without_password(&uri), "could not open the file");
-                self.forget_unclaimed(&arrived);
-                let message = file_failure_message(&uri, &error);
-                if !matches!(self.page(), SessionPage::Picker | SessionPage::Failed) {
-                    self.show_toast(&message);
-                    return;
-                }
-                let Some(claim) = self.claim_for(&arrived) else {
-                    return;
-                };
-                self.show_failure(FailedConnect {
-                    claim,
-                    source: ConnectSource::File(FileIdentity::new(None, uri)),
-                    failure: ConnectFailure::new(message),
-                    databases: Vec::new(),
-                });
-            }
-        }
-    }
-
     // Sessions still to restore, connecting, or reading their saved tabs may hold a script in a tab
     // that is not there yet.
     pub(crate) fn settling(&self) -> bool {
@@ -1205,225 +1175,6 @@ impl SessionWindow {
             || self.workspaces().iter().any(Workspace::tabs_loading)
     }
 
-    // Every window: while a script waited, a tab bound to its file may have come back in another one.
-    fn focus_bound_tab(&self, file: &gio::File) -> bool {
-        self.application()
-            .is_some_and(|app| Self::focus_tab_bound_to(&app, file))
-    }
-
-    // A workspace handling input answers no lookup, so the caller checks its own tabs itself.
-    pub(crate) fn focus_tab_bound_to(app: &impl IsA<gtk::Application>, file: &gio::File) -> bool {
-        let found = app
-            .windows()
-            .into_iter()
-            .filter_map(|window| window.downcast::<SessionWindow>().ok())
-            .find_map(|window| window.script_tab(file).map(|tab| (window, tab)));
-        let Some((window, tab)) = found else {
-            return false;
-        };
-        window.send(SessionWindowInput::FocusTab(tab));
-        window.present();
-        true
-    }
-
-    pub(crate) fn script_tab(&self, file: &gio::File) -> Option<uuid::Uuid> {
-        self.workspaces()
-            .iter()
-            .find_map(|workspace| workspace.editor_tab_for(file))
-    }
-
-    // Read the way Open SQL File reads, with the same limit and messages.
-    fn on_script_input(&self, input: ScriptInput) {
-        match input {
-            ScriptInput::Open(file) => self.on_open_script(file),
-            ScriptInput::Loaded { file, text, target } => self.on_script_loaded(file, text, target),
-            ScriptInput::Shared { title, sql } => {
-                let target = self.relational_front().and_then(|workspace| workspace.key());
-                self.place_waiting_script(WaitingScript::Shared { title, sql }, target);
-            }
-            ScriptInput::For { key, scripts } => self.on_scripts_for(key, scripts),
-            ScriptInput::DropWaiting => {
-                self.imp().waiting_scripts.borrow_mut().clear();
-                self.show_waiting_scripts();
-            }
-        }
-    }
-
-    fn relational_front(&self) -> Option<Workspace> {
-        self.workspace()
-            .filter(|workspace| workspace.data_model() == Some(DataModel::Relational))
-    }
-
-    // The session in front now is the one it goes to, even if another comes forward during a slow read.
-    fn on_open_script(&self, file: gio::File) {
-        let Some(input) = self.input() else {
-            return;
-        };
-        let target = self.relational_front().and_then(|workspace| workspace.key());
-        glib::spawn_future_local(async move {
-            let text = crate::ui::editor::load_text(&file).await;
-            input.deliver(SessionWindowInput::Script(ScriptInput::Loaded { file, text, target }));
-        });
-    }
-
-    fn on_script_loaded(&self, file: gio::File, text: Result<String, String>, target: Option<SessionKey>) {
-        let text = match text {
-            Ok(text) => text,
-            Err(reason) => {
-                let name = file.parse_name().to_string();
-                self.show_toast(&crate::i18n::gettext_f(
-                    "{file} could not be opened. {reason}",
-                    &[("file", &name), ("reason", &reason)],
-                ));
-                return;
-            }
-        };
-        if self.focus_bound_tab(&file) {
-            return;
-        }
-        self.place_waiting_script(WaitingScript::File { file, text }, target);
-    }
-
-    // A script opens in the relational session in front and is never run.
-    fn place_waiting_script(&self, script: WaitingScript, target: Option<SessionKey>) {
-        let chosen = target.and_then(|key| {
-            self.workspaces()
-                .into_iter()
-                .find(|workspace| workspace.key().as_ref() == Some(&key))
-        });
-        let front = chosen
-            .or_else(|| self.workspace())
-            .filter(|workspace| workspace.data_model() == Some(DataModel::Relational))
-            .and_then(|workspace| workspace.sender());
-        match front {
-            Some(input) => input.deliver(script_input(script)),
-            None if self.page() != SessionPage::Shell => self.wait_for_session(script),
-            None => self.ask_elsewhere(vec![script]),
-        }
-    }
-
-    fn wait_for_session(&self, script: WaitingScript) {
-        {
-            let mut waiting = self.imp().waiting_scripts.borrow_mut();
-            waiting.retain(|kept| !kept.same_as(&script));
-            waiting.push(script);
-        }
-        self.show_waiting_scripts();
-    }
-
-    // A session that holds keys or documents runs no SQL, so the script
-    // asks for a connection in a window of its own.
-    fn ask_elsewhere(&self, scripts: Vec<WaitingScript>) {
-        if scripts.is_empty() {
-            return;
-        }
-        let window = self
-            .application()
-            .and_downcast::<crate::application::TableProApplication>()
-            .and_then(|app| app.open_window(WindowLaunch::Picker))
-            .and_downcast::<SessionWindow>();
-        let Some(window) = window else {
-            tracing::warn!("no window to open a SQL file in");
-            return;
-        };
-        for script in scripts {
-            window.send(SessionWindowInput::Script(match script {
-                WaitingScript::File { file, text } => ScriptInput::Loaded {
-                    file,
-                    text: Ok(text),
-                    target: None,
-                },
-                WaitingScript::Shared { title, sql } => ScriptInput::Shared { title, sql },
-            }));
-        }
-    }
-
-    // Only to a session that has joined there: one still connecting could fail or be cancelled, and
-    // the scripts would no longer be asked for anywhere.
-    fn hand_waiting_scripts_to(&self, window_id: u32, key: &SessionKey) {
-        let Some(owner) = self
-            .application()
-            .and_then(|app| app.window_by_id(window_id))
-            .and_downcast::<SessionWindow>()
-        else {
-            return;
-        };
-        if self.imp().waiting_scripts.borrow().is_empty() {
-            return;
-        }
-        if !owner
-            .workspaces()
-            .iter()
-            .any(|workspace| workspace.key().as_ref() == Some(key))
-        {
-            self.show_toast(&crate::i18n::gettext(
-                "That connection is still connecting in another window. Choose it again once it is open.",
-            ));
-            return;
-        }
-        let scripts = self.imp().waiting_scripts.take();
-        owner.send(SessionWindowInput::Script(ScriptInput::For {
-            key: key.clone(),
-            scripts,
-        }));
-        self.show_waiting_scripts();
-    }
-
-    // The session left between the hand-over and now: they wait here instead, behind the picker's banner.
-    fn on_scripts_for(&self, key: SessionKey, scripts: Vec<WaitingScript>) {
-        match self
-            .workspaces()
-            .into_iter()
-            .find(|workspace| workspace.key().as_ref() == Some(&key))
-        {
-            Some(workspace) => self.open_scripts_in(&workspace, scripts),
-            None => {
-                for script in scripts {
-                    self.wait_for_session(script);
-                }
-            }
-        }
-    }
-
-    // A session that runs no SQL leaves them waiting for one that does.
-    fn open_scripts_in(&self, workspace: &Workspace, scripts: Vec<WaitingScript>) {
-        let scripts: Vec<WaitingScript> = scripts
-            .into_iter()
-            .filter(|script| !script.file().is_some_and(|file| self.focus_bound_tab(file)))
-            .collect();
-        let input = workspace
-            .sender()
-            .filter(|_| workspace.data_model() == Some(DataModel::Relational));
-        match input {
-            Some(input) => {
-                for script in scripts {
-                    input.deliver(script_input(script));
-                }
-            }
-            None => self.ask_elsewhere(scripts),
-        }
-    }
-
-    fn show_waiting_scripts(&self) {
-        let Some(picker) = self.imp().picker.get() else {
-            return;
-        };
-        let banner = picker.script_banner();
-        let title = waiting_title(&self.imp().waiting_scripts.borrow());
-        match title {
-            Some(title) => {
-                banner.set_title(&title);
-                banner.set_revealed(true);
-            }
-            None => banner.set_revealed(false),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn script_banner(&self) -> Option<adw::Banner> {
-        self.imp().picker.get().map(PickerPage::script_banner)
-    }
-
     #[cfg(test)]
     pub(crate) fn toast_titles(&self) -> Vec<String> {
         self.imp()
@@ -1432,320 +1183,6 @@ impl SessionWindow {
             .iter()
             .filter_map(|toast| toast.title().map(String::from))
             .collect()
-    }
-
-    /// The dialog may be editing a connection the window shows or already
-    /// connects, or one open in another window: its edits are kept for
-    /// that connection's next connect.
-    fn on_connect_from_dialog(&self, submission: ConnectSubmission) {
-        let ConnectSubmission { request, pending_save } = submission;
-        let key = SessionKey::Saved(pending_save.connection.id);
-        match self.claim_for(&key) {
-            Some(claim) => self.start_connect(
-                claim,
-                ConnectSource::Intent(Box::new(ConnectIntent {
-                    key,
-                    request,
-                    pending_save: Some(pending_save),
-                })),
-                None,
-                CredentialDemand::default(),
-            ),
-            None => self.persist_pending_save(pending_save),
-        }
-    }
-
-    fn start_connect(
-        &self,
-        claim: SessionClaim,
-        source: ConnectSource,
-        answer: Option<bool>,
-        demand: CredentialDemand,
-    ) {
-        if let Some(pending) = self.spawn_connect(claim, source, answer, demand) {
-            self.imp().connects.borrow_mut().push(pending);
-        }
-        self.connects_changed();
-    }
-
-    /// Start connecting `source` under a new id, and give back what the
-    /// window keeps of it. `answer` is how the user chose to open a
-    /// database file on a filesystem whose locking the engines cannot
-    /// trust, once asked. The key's last failure goes: this connect
-    /// speaks for it now.
-    fn spawn_connect(
-        &self,
-        claim: SessionClaim,
-        source: ConnectSource,
-        answer: Option<bool>,
-        demand: CredentialDemand,
-    ) -> Option<PendingConnect> {
-        let state = self.state()?;
-        let imp = self.imp();
-        let id = imp.next_connect.get().wrapping_add(1);
-        imp.next_connect.set(id);
-        let key = claim.key();
-        // Whatever brings a failed connection back reopens the other
-        // databases its failure kept.
-        let databases = match imp.failures.borrow_mut().remove(key) {
-            Some((_, _, databases)) => {
-                if let Some(tree) = self.shell().and_then(|shell| shell.tree()) {
-                    tree.set_failure(key, None);
-                }
-                databases
-            }
-            None => Vec::new(),
-        };
-        let cancel = CancellationToken::new();
-        let check = self.file_check(&source, answer);
-        let work = connect_work(state, &source, check, demand, cancel.clone());
-        self.deliver_attempt(work, id);
-        Some(PendingConnect {
-            id,
-            claim,
-            source,
-            cancel,
-            demand,
-            databases,
-        })
-    }
-
-    /// The tree and the page follow the window's connects.
-    fn connects_changed(&self) {
-        self.sync_tree();
-        self.render();
-    }
-
-    /// The tree shows a row connecting for each connect the window runs,
-    /// and sets none itself.
-    fn sync_tree(&self) {
-        let Some(shell) = self.shell() else {
-            return;
-        };
-        let connects: Vec<(SessionKey, String)> = self
-            .imp()
-            .connects
-            .borrow()
-            .iter()
-            .map(|pending| (pending.claim.key().clone(), source_name(&pending.source)))
-            .collect();
-        if let Some(tree) = shell.tree() {
-            tree.set_connects(&connects);
-        }
-    }
-
-    /// Stop the connect for `key`. A result that still lands finds none
-    /// waiting for it and is closed.
-    fn stop_connecting(&self, key: &SessionKey) {
-        let stopped = {
-            let mut connects = self.imp().connects.borrow_mut();
-            connects
-                .iter()
-                .position(|pending| pending.claim.key() == key)
-                .map(|position| connects.remove(position))
-        };
-        if let Some(stopped) = stopped {
-            self.drop_connect(stopped);
-            self.connects_changed();
-        }
-    }
-
-    /// Stop every connect the window runs.
-    fn stop_connects(&self) {
-        let stopped = match self.imp().connects.try_borrow_mut() {
-            Ok(mut connects) => std::mem::take(&mut *connects),
-            Err(_) => {
-                tracing::warn!("the window's connects were stopped while they were read");
-                return;
-            }
-        };
-        for pending in stopped {
-            self.drop_connect(pending);
-        }
-    }
-
-    fn drop_connect(&self, pending: PendingConnect) {
-        let PendingConnect { claim, cancel, .. } = pending;
-        cancel.cancel();
-        let key = claim.key().clone();
-        drop(claim);
-        self.forget_session(&key);
-    }
-
-    fn deliver_attempt(&self, work: BoxFuture<'static, Result<Connected, AttemptError>>, id: u64) {
-        let Some(state) = self.state() else {
-            return;
-        };
-        let input = self.input();
-        let (tasks, hold) = (state.services.tasks.clone(), state.services.hold());
-        crate::runtime::spawn_and_deliver(&state.services.tasks, work, move |outcome| {
-            let result = outcome.unwrap_or_else(|failure| {
-                Err(AttemptError::Failed(ConnectFailure::new(
-                    crate::ui::error_text::task_failure_message(&failure),
-                )))
-            });
-            let Some(input) = input else {
-                return;
-            };
-            let attempt = SessionWindowCommand::Attempt { id, result };
-            if let Err(unsent) = input.send(SessionWindowInput::Command(Box::new(attempt)))
-                && let Some(pending) = unadopted(unsent.0)
-            {
-                discard_pending(pending, &tasks, &*hold);
-            }
-        });
-    }
-
-    /// The connecting page's Cancel stops every connect, since the window
-    /// has nothing else; the failed page's Choose Connection leaves it.
-    fn on_cancel_connect(&self) {
-        match self.page() {
-            SessionPage::Connecting(_) => self.stop_connects(),
-            SessionPage::Failed => drop(self.imp().failed.take()),
-            SessionPage::Picker | SessionPage::Shell => return,
-        }
-        self.connects_changed();
-    }
-
-    // The failure page's buttons act on the connect that failed.
-    fn on_failed(&self, act: impl FnOnce(&SessionKey)) {
-        if let Some(key) = self.failed_key() {
-            act(&key);
-        }
-    }
-
-    fn failed_key(&self) -> Option<SessionKey> {
-        self.imp()
-            .failed
-            .borrow()
-            .as_ref()
-            .map(|failed| failed.claim.key().clone())
-    }
-
-    /// Read the last failure for `key`: the failed page's, or one beside
-    /// the window's sessions.
-    pub(super) fn with_failure<R>(
-        &self,
-        key: &SessionKey,
-        read: impl FnOnce(&ConnectSource, &ConnectFailure) -> R,
-    ) -> Option<R> {
-        let imp = self.imp();
-        if let Some(failed) = imp.failed.borrow().as_ref().filter(|failed| failed.claim.key() == key) {
-            return Some(read(&failed.source, &failed.failure));
-        }
-        imp.failures
-            .borrow()
-            .get(key)
-            .map(|(source, failure, _)| read(source, failure))
-    }
-
-    /// Take the last failure for `key` to act on it, with the failed
-    /// page's claim when it is the page's.
-    pub(super) fn take_failure(&self, key: &SessionKey) -> Option<TakenFailure> {
-        let imp = self.imp();
-        let page = imp.failed.borrow_mut().take_if(|failed| failed.claim.key() == key);
-        if let Some(FailedConnect {
-            claim,
-            source,
-            databases,
-            ..
-        }) = page
-        {
-            return Some(TakenFailure {
-                claim: Some(claim),
-                source,
-                databases,
-            });
-        }
-        let (source, _, databases) = imp.failures.borrow_mut().remove(key)?;
-        if let Some(tree) = self.shell().and_then(|shell| shell.tree()) {
-            tree.set_failure(key, None);
-        }
-        Some(TakenFailure {
-            claim: None,
-            source,
-            databases,
-        })
-    }
-
-    /// Drop the last failure for `key` beside the window's sessions, and
-    /// the tree's row for it when no saved connection names it.
-    fn forget_failure(&self, key: &SessionKey) {
-        if self.imp().failures.borrow_mut().remove(key).is_some()
-            && let Some(tree) = self.shell().and_then(|shell| shell.tree())
-        {
-            tree.set_failure(key, None);
-        }
-    }
-
-    /// Connect again from where the failed connect came from, reading
-    /// the keyring again.
-    fn on_retry_connect(&self, key: &SessionKey) {
-        if let Some(taken) = self.take_failure(key) {
-            self.reconnect(taken, CredentialDemand::default());
-        }
-    }
-
-    /// Connect `source` again as it is now: a file is resolved again,
-    /// since it may have moved, and a saved connection read as saved now,
-    /// since another window may have edited or deleted it.
-    fn reconnect(&self, taken: TakenFailure, demand: CredentialDemand) {
-        let TakenFailure {
-            claim,
-            source,
-            databases,
-        } = taken;
-        match source {
-            ConnectSource::File(identity) => {
-                drop(claim);
-                self.render();
-                self.on_open_file(gio::File::for_uri(&identity.uri));
-            }
-            ConnectSource::Saved(saved) => match self.saved_as_stored(&saved) {
-                Some(current) => {
-                    self.connect_reopening(claim, ConnectSource::Saved(Box::new(current)), demand, databases)
-                }
-                None => {
-                    drop(claim);
-                    self.render();
-                    self.show_toast(&crate::i18n::gettext("The connection was deleted."));
-                }
-            },
-            // An edited connection's retry brings its databases back too.
-            source => self.connect_reopening(claim, source, demand, databases),
-        }
-    }
-
-    /// Edit Connection for a failed connect. A saved connection opens as
-    /// an Edit of the entry as saved now, whose Save connects again; a
-    /// new one reopens the connect dialog on what was typed.
-    fn on_edit_connection(&self, key: &SessionKey) {
-        let edit = self.with_failure(key, |source, failure| {
-            (
-                match source {
-                    ConnectSource::Saved(saved) => Some((**saved).clone()),
-                    _ => None,
-                },
-                connections::prefill_for(source),
-                failure.remedy.map(crate::ui::connect_dialog::remedy_field),
-            )
-        });
-        let Some((saved, prefill, focus)) = edit else {
-            return;
-        };
-        match (saved, prefill) {
-            (Some(saved), _) => match self.saved_as_stored(&saved) {
-                Some(current) => self.present_connect_dialog(ConnectDialogMode::Edit(Box::new(current)), None, focus),
-                None => self.show_toast(&crate::i18n::gettext("The connection was deleted.")),
-            },
-            (None, Some(prefill)) => {
-                // What was typed becomes a new connection, under another
-                // id, so this failure is left with nothing to try again.
-                self.forget_failure(key);
-                self.present_connect_dialog(ConnectDialogMode::Create, Some(prefill), focus);
-            }
-            (None, None) => {}
-        }
     }
 
     fn on_disconnect_front(&self) {
@@ -1882,295 +1319,6 @@ impl SessionWindow {
     }
 }
 
-/// The connection a message carries that its window will never adopt
-/// now. It is closed rather than dropped, so the server sees it end.
-fn unadopted(message: SessionWindowInput) -> Option<PendingSession> {
-    match message {
-        SessionWindowInput::Command(command) => match *command {
-            SessionWindowCommand::Attempt { result, .. } => result.ok().map(|connected| connected.pending),
-        },
-        _ => None,
-    }
-}
-
-/// Throw away a connection nobody adopted, closing it under the close
-/// deadline while the process stays alive for it.
-fn discard_pending(pending: PendingSession, tasks: &tablepro_session::runtime::Tasks, hold: &dyn ProcessHold) {
-    crate::runtime::spawn_held(tasks, hold, async move {
-        let report = pending.discard().await;
-        tracing::debug!(?report, "closed a connection that was not adopted");
-    });
-}
-
-/// The connect a source makes, off the GTK thread, once `check` finds
-/// its file safe to open. Reading the keyring, asking for what it lacks
-/// and connecting all happen there; only the outcome comes back.
-fn connect_work(
-    state: &WindowState,
-    source: &ConnectSource,
-    check: FileCheck,
-    demand: CredentialDemand,
-    cancel: CancellationToken,
-) -> BoxFuture<'static, Result<Connected, AttemptError>> {
-    let connecting = connect_source(state, source, check.read_only(), demand, cancel.clone());
-    check.guard(&state.services.tasks, cancel, connecting)
-}
-
-/// `read_only` opens it read-only whatever the source says.
-fn connect_source(
-    state: &WindowState,
-    source: &ConnectSource,
-    read_only: bool,
-    demand: CredentialDemand,
-    cancel: CancellationToken,
-) -> BoxFuture<'static, Result<Connected, AttemptError>> {
-    match source {
-        ConnectSource::Saved(saved) => connect_saved(&state.context, saved, read_only, demand, cancel),
-        ConnectSource::Intent(intent) => connect_intent(state, intent, read_only, cancel),
-        ConnectSource::File(identity) => connect_file(&state.context, identity, read_only, cancel),
-    }
-}
-
-fn connect_saved(
-    context: &SessionContext,
-    saved: &SavedConnection,
-    read_only: bool,
-    demand: CredentialDemand,
-    cancel: CancellationToken,
-) -> BoxFuture<'static, Result<Connected, AttemptError>> {
-    let connector = context.connector.clone();
-    let interaction = context.attended();
-    let saved = saved.clone();
-    let mut opened = saved.clone();
-    if read_only {
-        opened.safe_mode = SafeModeLevel::ReadOnly;
-    }
-    let drivers = context.drivers.clone();
-    let credentials = context.credentials_for(Some(&saved));
-    let server_name_shown = crate::ui::connect_dialog::driver_shows_server_name(
-        drivers
-            .get(&saved.driver_id)
-            .as_deref()
-            .map(DatabaseDriver::capabilities),
-        route(saved.ssh.is_some()),
-    );
-    async move {
-        let connected = connect_flow::connect_saved(
-            &opened,
-            &drivers,
-            &*credentials,
-            &*connector,
-            interaction,
-            demand,
-            cancel,
-        )
-        .await;
-        match connected {
-            Ok(login) => Ok(Connected {
-                pending: login.pending,
-                saved: Some(saved),
-                secrets: SecretSaveOutcome::of_connection(login.asked_to_keep, &login.refused),
-                session_only: login.session_only,
-            }),
-            Err(error) => Err(match attempt_error(&error, server_name_shown) {
-                AttemptError::Failed(failure) => AttemptError::Failed(ConnectFailure {
-                    reenter: secret_retry::refused_secret(&error, &saved),
-                    ..failure
-                }),
-                cancelled => cancelled,
-            }),
-        }
-    }
-    .boxed()
-}
-
-/// A connection typed into the connect dialog, saved first when the
-/// dialog asked for that.
-fn connect_intent(
-    state: &WindowState,
-    intent: &ConnectIntent,
-    read_only: bool,
-    cancel: CancellationToken,
-) -> BoxFuture<'static, Result<Connected, AttemptError>> {
-    let context = &state.context;
-    let connector = context.connector.clone();
-    let interaction = context.attended();
-    let mut request = intent.request.clone();
-    if read_only {
-        request.open_read_only();
-    }
-    let server_name_shown = match &request.target {
-        RequestTarget::Network { ssh, .. } => crate::ui::connect_dialog::driver_shows_server_name(
-            Some(request.driver.capabilities()),
-            route(ssh.is_some()),
-        ),
-        RequestTarget::File(_) => false,
-    };
-    let Some(pending_save) = intent.pending_save.clone() else {
-        return async move {
-            connect_flow::connect_request(&*connector, request, interaction, cancel)
-                .await
-                .map(unsaved)
-                .map_err(|error| attempt_error(&error, server_name_shown))
-        }
-        .boxed();
-    };
-    let asked_to_keep = pending_save.secrets.len();
-    let secrets = context.secrets.clone();
-    let writes = StoreConnectionWrites::new(
-        state.services.storage.connections().clone(),
-        state.services.tasks.clone(),
-    );
-    async move {
-        let saving = connect_flow::connect_then_save(
-            &*connector,
-            request,
-            interaction,
-            cancel,
-            &*secrets,
-            &writes,
-            pending_save,
-        )
-        .await;
-        match saving {
-            Ok((pending, report)) => Ok(Connected {
-                pending,
-                secrets: SecretSaveOutcome::of_connection(asked_to_keep, &report.secret_failures),
-                session_only: report.secret_failures.iter().map(|(kind, _)| *kind).collect(),
-                saved: Some(report.saved),
-            }),
-            Err(connect_flow::SubmitError::Connect(error)) => Err(attempt_error(&error, server_name_shown)),
-            Err(connect_flow::SubmitError::Save(error)) => Err(AttemptError::Failed(ConnectFailure {
-                heading: Some(crate::i18n::gettext("Could Not Save the Connection")),
-                ..ConnectFailure::new(crate::ui::error_text::saved_connection_error_message(
-                    &crate::services::saved_connection_error::SavedConnectionError::Storage(error),
-                ))
-            })),
-        }
-    }
-    .boxed()
-}
-
-fn connect_file(
-    context: &SessionContext,
-    identity: &FileIdentity,
-    read_only: bool,
-    cancel: CancellationToken,
-) -> BoxFuture<'static, Result<Connected, AttemptError>> {
-    let connector = context.connector.clone();
-    let interaction = context.attended();
-    let drivers = context.drivers.clone();
-    let identity = identity.clone();
-    let path = resolve_file_identity::file_path(&identity);
-    let header_len = drivers.file_header_len();
-    // Which engine opens the file is in its first bytes, read off the
-    // GTK thread.
-    let reading = context
-        .tasks
-        .spawn_blocking_task(move || resolve_file_identity::read_header_blocking(&path, header_len));
-    async move {
-        let header = cancel
-            .run_until_cancelled(reading)
-            .await
-            .ok_or(AttemptError::Cancelled)?
-            .map_err(|failure| DriverError::Protocol(format!("reading the file stopped: {failure}")))
-            .and_then(|read| read)
-            .map_err(|error| attempt_error(&ConnectError::Driver(error), false))?;
-        let request = resolve_file_identity::file_request(&identity, &drivers, &header, read_only)
-            .map_err(|error| attempt_error(&error, false))?;
-        connect_flow::connect_request(&*connector, request, interaction, cancel)
-            .await
-            .map(unsaved)
-            .map_err(|error| attempt_error(&error, false))
-    }
-    .boxed()
-}
-
-fn unsaved(pending: PendingSession) -> Connected {
-    Connected {
-        pending,
-        saved: None,
-        secrets: None,
-        session_only: Vec::new(),
-    }
-}
-
-fn route(tunnelled: bool) -> TransportClass {
-    if tunnelled {
-        TransportClass::SshForward
-    } else {
-        TransportClass::DirectTcp
-    }
-}
-
-/// `server_name_shown` says whether the connect dialog shows the server
-/// name row for this connection, so a remedy never opens a hidden row.
-fn attempt_error(error: &ConnectError, server_name_shown: bool) -> AttemptError {
-    match error {
-        ConnectError::Cancelled => AttemptError::Cancelled,
-        error => AttemptError::Failed(ConnectFailure {
-            message: crate::ui::error_text::connect_error_message(error),
-            remedy: crate::ui::error_text::connect_remedy(error, server_name_shown),
-            reenter: None,
-            missing_file: match error {
-                ConnectError::Driver(DriverError::FileNotFound { path }) => Some(path.clone()),
-                _ => None,
-            },
-            heading: None,
-        }),
-    }
-}
-
-/// What the connecting page, the tree and a failure's toast call a
-/// connect: the connection, or the file.
-fn source_name(source: &ConnectSource) -> String {
-    match source {
-        ConnectSource::Saved(saved) => saved.name.clone(),
-        ConnectSource::Intent(intent) => intent.request.metadata.name.clone(),
-        ConnectSource::File(identity) => file_display_name(&identity.uri),
-    }
-}
-
-fn script_input(script: WaitingScript) -> WorkspaceInput {
-    match script {
-        WaitingScript::File { file, text } => WorkspaceInput::OpenScript { file, text },
-        WaitingScript::Shared { sql, .. } => WorkspaceInput::OpenInEditor { sql, database: None },
-    }
-}
-
-fn waiting_title(waiting: &[WaitingScript]) -> Option<String> {
-    match waiting {
-        [] => None,
-        [WaitingScript::File { file, .. }] => Some(crate::i18n::gettext_f(
-            "Choose a connection to open “{name}”",
-            &[("name", &file_display_name(&file.uri()))],
-        )),
-        [WaitingScript::Shared { title, .. }] if !title.trim().is_empty() => Some(crate::i18n::gettext_f(
-            "Choose a connection to open “{name}”",
-            &[("name", title.trim())],
-        )),
-        [WaitingScript::Shared { .. }] => Some(crate::i18n::gettext("Choose a connection to open the shared query")),
-        waiting if waiting.iter().all(|script| script.file().is_some()) => {
-            let count = waiting.len();
-            Some(crate::i18n::ngettext_f(
-                "Choose a connection to open {n} SQL file",
-                "Choose a connection to open {n} SQL files",
-                u32::try_from(count).unwrap_or(u32::MAX),
-                &[("n", &count.to_string())],
-            ))
-        }
-        waiting => {
-            let count = waiting.len();
-            Some(crate::i18n::ngettext_f(
-                "Choose a connection to open {n} query",
-                "Choose a connection to open {n} queries",
-                u32::try_from(count).unwrap_or(u32::MAX),
-                &[("n", &count.to_string())],
-            ))
-        }
-    }
-}
-
 fn file_display_name(uri: &str) -> String {
     let file = gio::File::for_uri(uri);
     file.basename()
@@ -2182,7 +1330,7 @@ fn file_display_name(uri: &str) -> String {
 fn edit_label(failure: &ConnectFailure) -> String {
     failure
         .remedy
-        .map_or_else(|| crate::i18n::gettext("Edit Connection…"), |remedy| remedy.label())
+        .map_or_else(|| crate::i18n::gettext("E_dit Connection…"), |remedy| remedy.label())
 }
 
 /// A page that says what it shows once it is in the window.

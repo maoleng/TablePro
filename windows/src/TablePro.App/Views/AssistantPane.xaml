@@ -31,6 +31,13 @@
             <Setter Property="CornerRadius" Value="4" />
             <Setter Property="Padding" Value="8" />
         </Style>
+        <Style x:Key="AssistantToolCardStyle" TargetType="Border">
+            <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorSecondaryBrush}" />
+            <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="6" />
+            <Setter Property="Padding" Value="10" />
+        </Style>
     </UserControl.Resources>
 
     <Grid>
@@ -82,7 +89,11 @@
             </ScrollViewer>
         </Grid>
 
-        <Grid x:Name="ComposerBar" Grid.Row="2" Margin="8" ColumnSpacing="8" Visibility="Collapsed">
+        <Grid x:Name="ComposerBar" Grid.Row="2" Margin="8" ColumnSpacing="8" RowSpacing="8" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -118,6 +129,16 @@
                 Visibility="Collapsed">
                 <SymbolIcon Symbol="Stop" />
             </Button>
+            <!-- Its content is the level chosen, set in code. -->
+            <DropDownButton
+                x:Name="PermissionButton"
+                Grid.Row="1"
+                Grid.ColumnSpan="2"
+                AutomationProperties.AutomationId="AssistantPermissionButton">
+                <DropDownButton.Flyout>
+                    <MenuFlyout x:Name="PermissionMenu" Closed="OnPermissionMenuClosed" Opening="OnPermissionMenuOpening" Placement="TopEdgeAlignedLeft" />
+                </DropDownButton.Flyout>
+            </DropDownButton>
         </Grid>
     </Grid>
 </UserControl>

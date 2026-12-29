@@ -40,6 +40,11 @@ nonisolated final class CloudflareD1PluginDriver: PluginDatabaseDriver, @uncheck
         return _serverVersion
     }
 
+    // D1 has no release a client can read: the API's `version` names the backend, such as "production".
+    var serverIdentity: PluginServerIdentity? {
+        lock.withLock { httpClient == nil ? nil : PluginServerIdentity(product: "Cloudflare D1") }
+    }
+
     /// The name of the database the client points at, set at connect and by every switch, whether the connection
     /// named it or gave its UUID.
     ///
@@ -102,7 +107,7 @@ nonisolated final class CloudflareD1PluginDriver: PluginDatabaseDriver, @uncheck
         do {
             guard let found = try await Self.lookUpDatabase(databaseName, client: client) else {
                 throw CloudflareD1Error(
-                    message: String(format: String(localized: "Database '%@' not found in account"), databaseName)
+                    message: String(format: String(localized: "Database “%@” not found in account"), databaseName)
                 )
             }
             details = found
@@ -196,6 +201,32 @@ nonisolated final class CloudflareD1PluginDriver: PluginDatabaseDriver, @uncheck
         let payload = try await client.executeRaw(sql: trimmed, params: anyParams)
         let executionTime = Date().timeIntervalSince(startTime)
         return mapRawResult(payload, executionTime: executionTime)
+    }
+
+    // One HTTP response carries the whole result, so a read under a byte limit asks for its leading rows, and again for
+    // more while they fall short of the limit. A statement with a limit of its own is read whole and cut.
+    func executeUserQuery(
+        query: String,
+        rowCap: Int?,
+        parameters: [PluginCellValue]?,
+        context: PluginStatementContext
+    ) async throws -> PluginQueryResult {
+        guard let byteLimit = context.resultByteLimit, parameters?.isEmpty ?? true else {
+            return try await PluginParameterBinder.withHostContext(context) {
+                try await executeUserQuery(query: query, rowCap: rowCap, parameters: parameters)
+            }
+        }
+        if let statement = SQLStatementRowLimit.boundableRead(query, grammar: Self.lexicalGrammar),
+           !SQLStatementRowLimit.hasExplicitRowLimit(statement, countsTop: false, grammar: Self.lexicalGrammar) {
+            return try await PluginBoundedStream.collectRerunning(rowCap: rowCap, byteLimit: byteLimit) { limit in
+                try await execute(query: SQLStatementRowLimit.appendingLimit(limit, to: statement))
+            }
+        }
+        let sent = rowCap.flatMap {
+            SQLStatementRowLimit.boundedRead(query, rowCap: $0, grammar: Self.lexicalGrammar)
+        }
+        let result = try await execute(query: sent ?? query)
+        return PluginBoundedStream.trimmed(result, rowCap: rowCap, byteLimit: byteLimit)
     }
 
     /// D1 fails a result over 50 MB from 2026-11-04 and answers each request with the whole result, so a read that
@@ -494,11 +525,7 @@ nonisolated final class CloudflareD1PluginDriver: PluginDatabaseDriver, @uncheck
             return Int64(countStr.asText ?? "0")
         }()
 
-        return PluginTableMetadata(
-            tableName: table,
-            rowCount: rowCount,
-            engine: "Cloudflare D1"
-        )
+        return PluginTableMetadata(tableName: table, rowCount: rowCount)
     }
 
     // MARK: - Database Operations
@@ -551,7 +578,7 @@ nonisolated final class CloudflareD1PluginDriver: PluginDatabaseDriver, @uncheck
             databaseId = name
         } else {
             guard let found = try await Self.lookUpDatabase(name, client: client) else {
-                throw CloudflareD1Error(message: String(format: String(localized: "Database '%@' not found"), name))
+                throw CloudflareD1Error(message: String(format: String(localized: "Database “%@” not found"), name))
             }
             databaseId = found.uuid
         }
@@ -576,7 +603,7 @@ nonisolated final class CloudflareD1PluginDriver: PluginDatabaseDriver, @uncheck
             }
             guard let found = try await Self.lookUpDatabase(database, client: client) else {
                 throw CloudflareD1Error(
-                    message: String(format: String(localized: "Database '%@' not found"), database)
+                    message: String(format: String(localized: "Database “%@” not found"), database)
                 )
             }
             target = (found.name, found.uuid)
@@ -596,7 +623,7 @@ nonisolated final class CloudflareD1PluginDriver: PluginDatabaseDriver, @uncheck
         // The text goes into the URL path, so only the two shapes D1 accepts get that far.
         guard isUuid(nameOrId) || isDatabaseName(nameOrId) else {
             throw CloudflareD1Error(
-                message: String(format: String(localized: "'%@' is not a Cloudflare D1 database name or UUID"), nameOrId)
+                message: String(format: String(localized: "“%@” is not a Cloudflare D1 database name or UUID"), nameOrId)
             )
         }
         do {
@@ -721,6 +748,14 @@ nonisolated final class CloudflareD1PluginDriver: PluginDatabaseDriver, @uncheck
         return "ALTER TABLE \(quoteIdentifier(table)) ADD COLUMN \(def)"
     }
 
+    func generateModifyColumnSQL(
+        table: String,
+        oldColumn: PluginColumnDefinition,
+        newColumn: PluginColumnDefinition
+    ) -> String? {
+        SQLiteTableDDL.modifyColumnStatement(table: table, oldColumn: oldColumn, newColumn: newColumn)
+    }
+
     func generateDropColumnSQL(table: String, columnName: String) -> String? {
         "ALTER TABLE \(quoteIdentifier(table)) DROP COLUMN \(quoteIdentifier(columnName))"
     }
@@ -782,6 +817,11 @@ nonisolated final class CloudflareD1PluginDriver: PluginDatabaseDriver, @uncheck
         switch operation {
         case .addColumn(let column):
             return Self.columnRefusal(column)
+        case .modifyColumn(let old, let new) where SQLiteTableDDL.needsRebuild(oldColumn: old, newColumn: new):
+            return String(
+                format: String(localized: "Only the name of %@ can be changed here. The rest needs the table to be created again."),
+                old.name
+            )
         case .addIndex(let index):
             return Self.indexRefusal(index)
         default:

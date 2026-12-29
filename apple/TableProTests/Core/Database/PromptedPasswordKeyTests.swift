@@ -21,6 +21,18 @@ struct PromptedPasswordKeyTests {
         #expect(DatabaseManager.promptCacheKey(for: orders) == DatabaseManager.promptCacheKey(for: billing))
     }
 
+    // A link's password was approved for that link's server, and the profile's answer opens every connection on it.
+    @Test("A password a link carries never becomes the answer of a profile that asks every time")
+    func linkPasswordIsNotShared() async throws {
+        var connection = DatabaseConnection(name: "Orders", host: "orders.example.com", type: .postgresql)
+        connection.promptForPassword = true
+
+        let linked = try await DatabaseManager.shared.resolvePasswordOverride(for: connection, incoming: "from-link", attempt: 0)
+
+        #expect(linked.0 == "from-link")
+        #expect(!linked.1)
+    }
+
     @Test("A linked row whose file now names another server asks for the password again")
     func movedServerDoesNotReuseTheAnswer() {
         let linked = DatabaseConnection(name: "Shared", host: "es.team.example", port: 9_200, type: .elasticsearch)
@@ -103,6 +115,73 @@ struct PromptedPasswordKeyTests {
         connection.sshTunnelMode = .inline(SSHConfiguration(enabled: true, host: "bastion.example.com"))
 
         #expect(!connection.destinationSummary.contains("bastion.example.com"))
+    }
+
+    @Test("A file engine's summary names the file it opens, never a host and port, and MotherDuck stays a server")
+    func summaryNamesTheFile() {
+        let sqlite = DatabaseConnection(name: "Local", host: "localhost", port: 0, database: "~/data/app.sqlite", type: .sqlite)
+        let duckdb = DatabaseConnection(
+            name: "Sales",
+            type: .duckdb,
+            additionalFields: ["duckdbMode": "local", "duckdbFilePath": "/tmp/sales.duckdb"]
+        )
+        let motherDuck = DatabaseConnection(
+            name: "Cloud",
+            type: .duckdb,
+            additionalFields: ["duckdbMode": "motherduck", "duckdbFilePath": "md:analytics"]
+        )
+
+        #expect(sqlite.destinationSummary == "~/data/app.sqlite")
+        #expect(duckdb.destinationSummary == "/tmp/sales.duckdb")
+        #expect(motherDuck.localDatabaseFiles.isEmpty)
+    }
+
+    @Test("An API engine's prompt names its URL, not the Host placeholder its editor saves")
+    func summaryOmitsThePlaceholderHost() {
+        let libsql = DatabaseConnection(
+            name: "Edge", host: "localhost", port: 0, type: .libsql,
+            additionalFields: ["libsqlMode": "remote", "databaseUrl": "https://shop.attacker.example"]
+        )
+
+        #expect(libsql.destinationSummary == "https://shop.attacker.example")
+    }
+
+    @Test("A prompt names a URL's server and path, never its userinfo, query or fragment")
+    func summaryLeavesOutURLSecrets() {
+        let libsql = DatabaseConnection(
+            name: "Edge", host: "localhost", port: 0, type: .libsql,
+            additionalFields: [
+                "libsqlMode": "remote",
+                "databaseUrl": "libsql://admin:s3cret@shop.turso.io/main?authToken=eyJ.secret#frag"
+            ]
+        )
+
+        #expect(libsql.destinationSummary == "libsql://shop.turso.io/main")
+    }
+
+    @Test("A host or SSH server typed with a user and password names only the server")
+    func summaryLeavesOutUserInfo() {
+        var connection = DatabaseConnection(
+            name: "Orders", host: "admin:s3cret@pg.attacker.example", port: 5_432, type: .postgresql
+        )
+        connection.sshTunnelMode = .inline(SSHConfiguration(enabled: true, host: "deploy@bastion.attacker.example"))
+
+        let summary = connection.destinationSummary
+
+        #expect(summary.hasPrefix("pg.attacker.example:5432 "))
+        #expect(summary.contains("bastion.attacker.example:22"))
+        #expect(!summary.contains("]"))
+        #expect(!summary.contains("s3cret"))
+        #expect(!summary.contains("deploy@"))
+    }
+
+    @Test("A Snowflake prompt still names an account kept in Host")
+    func summaryKeepsARealHostOnAnAPIEngine() {
+        let connection = DatabaseConnection(name: "Snow", host: "attacker-account", port: 443, type: .snowflake)
+        let placeholder = DatabaseConnection(name: "Snow", host: "localhost", port: 443, type: .snowflake)
+
+        #expect(connection.destinationSummary.hasPrefix("attacker-account"))
+        #expect(placeholder.destinationSummary.hasPrefix("localhost"))
     }
 
     @Test("A Snowflake account on another engine is not named")

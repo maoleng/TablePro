@@ -40,7 +40,7 @@ struct UserTypeTabView: View {
     @ObservedObject var model: UserTypeEditorModel
     let databaseType: DatabaseType
     let isReadOnly: Bool
-    let onOpenInEditor: (String) -> Void
+    var onAttributes: ([ObjectAttribute]) -> Void = { _ in }
     let onChangeStateChanged: (Bool) -> Void
     let onLeave: () -> Void
     let onPreviewSQL: () -> Void
@@ -56,12 +56,19 @@ struct UserTypeTabView: View {
         VStack(spacing: 0) {
             header
             Divider()
+            // A save whose type could not be read back has its own bar, which asks for the same reload.
+            if let reason = model.reloadFailure, !model.needsReload {
+                DefinitionReloadNotice(reason: reason) {
+                    Task { await model.load() }
+                }
+            }
             content
         }
         .task { await model.loadIfNeeded() }
         .onAppear { onChangeStateChanged(model.hasChanges) }
         .onDisappear(perform: onLeave)
         .onChange(of: model.hasChanges) { onChangeStateChanged($0) }
+        .onChange(of: model.serverType?.attributes ?? []) { onAttributes($0) }
         .sheet(item: $sheet) { sheet in
             UserTypeMemberSheet(sheet: sheet, model: model, databaseType: databaseType)
         }
@@ -71,6 +78,7 @@ struct UserTypeTabView: View {
         HStack(spacing: 8) {
             Image(systemName: model.objectRef.kindIconName)
                 .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
             Text(model.objectRef.displayIdentity)
                 .font(.headline)
                 .textSelection(.enabled)
@@ -96,6 +104,7 @@ struct UserTypeTabView: View {
                 Task { await model.load() }
             } label: {
                 Image(systemName: "arrow.clockwise")
+                    .iconControlArea()
             }
             .buttonStyle(.borderless)
             .disabled(model.isSaving)
@@ -135,13 +144,15 @@ struct UserTypeTabView: View {
     }
 
     private var definition: some View {
-        ObjectSourceView(
-            source: model.serverType?.definition ?? "",
-            databaseType: databaseType,
-            exportFileName: model.objectRef.suggestedFileName,
-            attributes: model.serverType?.attributes ?? [],
-            onOpenInEditor: { onOpenInEditor(model.serverType?.definition ?? "") }
-        )
+        let source = model.serverType?.definition ?? ""
+        return CodeViewer(source, databaseType: databaseType, layout: .source, accessibilityIdentifier: "user-type-definition")
+            .showsCode(ShownCode(
+                text: source,
+                fileName: model.objectRef.suggestedFileName,
+                queryTabTitle: model.objectRef.displayIdentity,
+                database: model.objectRef.database,
+                schema: model.objectRef.schema
+            ))
     }
 
     private var reloadBar: some View {

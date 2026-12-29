@@ -249,7 +249,9 @@ extension PluginMetadataRegistry {
                     supportsDatabaseTriggerBrowse: true,
                     defaultSSLMode: .preferred,
                     browsingRequiresSelectedDatabase: true,
-                    binaryLengthFunction: "OCTET_LENGTH",
+                    seeksKeyedPages: true,
+                    largeValueFunctions: .mySQL,
+                    leavesColumnsOutOfStar: true,
                     readsCheckListsFromDDL: false,
                     readOnlyEnforcement: .sessionDefault
                 ),
@@ -322,7 +324,9 @@ extension PluginMetadataRegistry {
                     supportsDatabaseTriggerBrowse: true,
                     defaultSSLMode: .preferred,
                     browsingRequiresSelectedDatabase: true,
-                    binaryLengthFunction: "OCTET_LENGTH",
+                    seeksKeyedPages: true,
+                    largeValueFunctions: .mySQL,
+                    leavesColumnsOutOfStar: true,
                     readsCheckListsFromDDL: false,
                     readOnlyEnforcement: .sessionDefault
                 ),
@@ -403,6 +407,8 @@ extension PluginMetadataRegistry {
                     supportsUserDefinedTypeBrowse: true,
                     defaultSSLMode: .preferred,
                     verifiesServerWithSystemTrust: true,
+                    seeksKeyedPages: true,
+                    largeValueFunctions: .postgreSQL,
                     readsCheckListsFromDDL: false,
                     readOnlyEnforcement: .sessionDefault
                 ),
@@ -431,7 +437,7 @@ extension PluginMetadataRegistry {
                 connection: PluginMetadataSnapshot.ConnectionConfig(
                     additionalConnectionFields: [pgpassField] + postgresqlAuthFields + [connectionOptionsField],
                     category: .relational,
-                    tagline: String(localized: "Advanced object-relational SQL"),
+                    tagline: String(localized: "Open-source SQL database server"),
                     defaultUnixSocketPath: "/var/run/postgresql/.s.PGSQL.5432",
                     defaultLocalSocketPath: PostgreSQLLocalSocket.defaultDirectory
                 )
@@ -685,10 +691,13 @@ extension PluginMetadataRegistry {
                     supportsCheckConstraintEditing: true,
                     supportsGeneratedColumns: true,
                     supportsDatabaseTriggerBrowse: true,
+                    seeksKeyedPages: true,
                     localFilePathField: .database,
                     newDatabaseFileExtensions: Self.sqliteFileExtensions,
                     supportsRemoteDatabaseFile: true,
                     supportsRemoteDatabaseSession: true,
+                    takesFileEncryptionKey: true,
+                    largeValueFunctions: .sqlite,
                     readsCheckListsFromDDL: false,
                     readOnlyEnforcement: .engineEnforced
                 ),
@@ -716,7 +725,7 @@ extension PluginMetadataRegistry {
                 connection: PluginMetadataSnapshot.ConnectionConfig(
                     additionalConnectionFields: [.attachedDatabases(), .loadableExtensions()],
                     category: .relational,
-                    tagline: String(localized: "Embedded zero-config SQL database")
+                    tagline: String(localized: "Database in one file, no server needed")
                 )
             ))
         ]

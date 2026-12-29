@@ -30,14 +30,45 @@ extension MCPConnectionBridge {
     }
 
     // The SELECT a browse runs, built on the metadata driver before anyone approves it, and the rows it may return.
-    func browseStatement(scope: DatabaseScope, request: MCPBrowseRequest) async throws -> (statement: OperationStatement, limit: Int) {
+    // Text only, so the session's driver answers and no pooled connection opens for it.
+    func leadingRowsStatement(_ select: String, limit: Int, scope: DatabaseScope) async throws -> String? {
+        let (driver, _) = try await resolveDriver(scope.connectionId)
+        return driver.windowedStatement(select, columns: [], limit: limit, offset: 0)
+    }
+
+    // The columns a whole-table export names, or nil where `SELECT *` returns them. `table` may name its container, as
+    // in `shop.orders`.
+    func exportedColumnNames(in table: String, scope: DatabaseScope, forInserts: Bool) async throws -> [String]? {
+        let databaseType = try await ensureConnected(scope.connectionId)
+        guard StarSelectList.canLeaveColumnsOut(databaseType) else { return nil }
+        let parts = table.split(separator: ".").map(String.init)
+        // On the session the SELECT runs on, where a temporary table can stand in front of a permanent one.
+        let columns = try await DatabaseManager.shared.withMetadataRead(scope: scope.sessionBound) { driver in
+            try await driver.fetchColumns(table: parts.last ?? table, schema: parts.dropLast().last ?? scope.schema)
+        }
+        return forInserts ? StarSelectList.insertedNames(over: columns) : StarSelectList.names(over: columns)
+    }
+
+    func literalWriter(
+        for connectionId: UUID
+    ) async throws -> @Sendable (_ value: PluginCellValue, _ type: String) -> String? {
+        let (driver, _) = try await resolveDriver(connectionId)
+        return { driver.literal(for: $0, valueType: $1) }
+    }
+
+    func browseStatement(
+        scope: DatabaseScope,
+        request: MCPBrowseRequest
+    ) async throws -> (statement: OperationStatement, limit: Int, projection: DatabaseAccessBridge.ResultProjection?) {
         let databaseType = try await ensureConnected(scope.connectionId)
         let schema = scope.schema
         let dialect = try? resolveSQLDialect(for: databaseType)
         let pagination = await MainActor.run { PluginManager.shared.paginationCapability(for: databaseType) }
         let limit = try MCPConnectionBridge.browseLimit(for: request, pagination: pagination)
 
-        let sql = try await DatabaseManager.shared.withMetadataDriver(scope: scope) { driver -> String in
+        // The columns named are the ones the session's own table has, a temporary one in front of a permanent one too.
+        let columnScope = StarSelectList.canLeaveColumnsOut(databaseType) ? scope.sessionBound : scope
+        let (sql, selected) = try await DatabaseManager.shared.withMetadataRead(scope: columnScope) { driver -> (String, [String]?) in
             let columnInfos = try await driver.fetchColumns(table: request.table, schema: schema)
             guard !columnInfos.isEmpty else {
                 throw DatabaseAccessError.notFound(
@@ -55,16 +86,20 @@ extension MCPConnectionBridge {
                 dialectQuote: dialect.map { quoteIdentifierFromDialect($0, databaseType: databaseType) } ?? { SQLEscaping.quoteIdentifier($0) },
                 sessionDriver: driver
             )
-            let sortState = try MCPConnectionBridge.sortState(from: request.sort, columns: names)
+            let sortState = builder.pageOrder(
+                try MCPConnectionBridge.sortState(from: request.sort, columns: names),
+                primaryKeys: columnInfos.filter { $0.isPrimaryKey && $0.isReadable }.map(\.name),
+                columns: names
+            )
             let requested = try MCPConnectionBridge.validatedSelection(request.columns, available: names)
             let sortColumnNames = sortState?.columns.compactMap(\.columnName) ?? []
-            // A projection that leaves out the sorted column drops the sort with it, so the missing sort columns are
-            // appended: every column the caller asked for keeps its position in the positional rows.
+            // Some drivers order only by a column they select, so a sort column joins the SELECT; the answer is cut
+            // back to the requested columns.
             let selected = requested.map { projection in
                 projection + sortColumnNames.filter { !projection.contains($0) && names.contains($0) }
-            }
+            } ?? StarSelectList.names(over: columnInfos)
             guard !request.filters.isEmpty else {
-                return builder.buildBaseQuery(
+                let query = builder.buildBaseQuery(
                     tableName: request.table,
                     schemaName: schema,
                     sortState: sortState,
@@ -73,6 +108,7 @@ extension MCPConnectionBridge {
                     limit: limit,
                     offset: request.offset
                 )
+                return (query, requested)
             }
             guard let query = builder.buildFilteredQuery(
                 tableName: request.table,
@@ -87,18 +123,23 @@ extension MCPConnectionBridge {
                 offset: request.offset
             ) else {
                 throw DatabaseAccessError.dataSourceError(
-                    String(localized: "This engine cannot filter that table with those conditions.")
+                    FilterSQLGenerator.refusalMessage(for: request.filters, databaseType: databaseType)
+                        ?? String(localized: "This engine cannot filter that table with those conditions.")
                 )
             }
-            return query
+            return (query, requested)
         }
-        return (try await plannedStatement(scope: scope, query: sql, maxRows: limit), limit)
+        let projection = selected.map {
+            DatabaseAccessBridge.ResultProjection(columns: $0, allowsAbsent: databaseType.columnsAreSampled)
+        }
+        return (try await plannedStatement(scope: scope, query: sql, maxRows: limit), limit, projection)
     }
 
     func browseTable(
         _ operation: ApprovedOperation,
         request: MCPBrowseRequest,
         limit: Int,
+        projection: DatabaseAccessBridge.ResultProjection? = nil,
         timeoutSeconds: Int,
         cancellation: MCPCancellationToken?
     ) async throws -> JsonValue {
@@ -107,7 +148,8 @@ extension MCPConnectionBridge {
             maxRows: limit,
             timeoutSeconds: timeoutSeconds,
             cancellation: cancellation,
-            masking: .table(request.table)
+            masking: .table(request.table),
+            projection: projection
         )
         if case .object(var fields) = payload {
             fields["table"] = .string(request.table)
@@ -247,6 +289,7 @@ extension MCPConnectionBridge {
 
     static func sortState(from sort: [(column: String, descending: Bool)], columns: [String]) throws -> SortState? {
         try rejectUnknownColumns(sort.map(\.column), available: columns)
+        try rejectRepeatedColumns(sort.map(\.column))
         let resolved: [SortColumn] = sort.compactMap { entry in
             guard let index = columns.firstIndex(of: entry.column) else { return nil }
             return SortColumn(
@@ -262,7 +305,18 @@ extension MCPConnectionBridge {
     static func validatedSelection(_ requested: [String]?, available: [String]) throws -> [String]? {
         guard let requested, !requested.isEmpty else { return nil }
         try rejectUnknownColumns(requested, available: available)
+        try rejectRepeatedColumns(requested)
         return requested
+    }
+
+    private static func rejectRepeatedColumns(_ requested: [String]) throws {
+        var seen = Set<[Unicode.Scalar]>()
+        let repeated = Set(requested.filter { !seen.insert(Array($0.unicodeScalars)).inserted }).sorted()
+        guard repeated.isEmpty else {
+            throw DatabaseAccessError.invalidArgument(
+                String(format: String(localized: "Column(s) named more than once: %@"), repeated.joined(separator: ", "))
+            )
+        }
     }
 
     private static func rejectUnknownColumns(_ requested: [String], available: [String]) throws {
@@ -457,20 +511,9 @@ extension MCPConnectionBridge {
             )
         @unknown default:
             throw DatabaseAccessError.invalidArgument(
-                String(format: String(localized: "Unknown explain variant '%@'. This database offers: %@."),
+                String(format: String(localized: "Unknown explain variant “%@”. This database offers: %@."),
                        variant.id, variants.map(\.id).joined(separator: ", "))
             )
-        }
-    }
-
-    private static func runsStatement(_ variant: ExplainVariant) -> Bool {
-        switch variant.step {
-        case .sqlPrefix:
-            return variant.sqlPrefix.uppercased().contains("ANALYZE")
-        case .driver(let runsStatement):
-            return runsStatement
-        @unknown default:
-            return false
         }
     }
 
@@ -481,12 +524,12 @@ extension MCPConnectionBridge {
         first: ExplainVariant
     ) throws -> ExplainVariant {
         let offered = variants.map(\.id).joined(separator: ", ")
-        let running = variants.filter(runsStatement)
+        let running = variants.filter(\.runsStatement)
         let chosen: ExplainVariant
         if let id {
             guard let variant = variants.first(where: { $0.id == id }) else {
                 throw DatabaseAccessError.invalidArgument(
-                    String(format: String(localized: "Unknown explain variant '%@'. This database offers: %@."), id, offered)
+                    String(format: String(localized: "Unknown explain variant “%@”. This database offers: %@."), id, offered)
                 )
             }
             chosen = variant
@@ -507,7 +550,7 @@ extension MCPConnectionBridge {
         throw DatabaseAccessError.invalidArgument(
             String(
                 format: String(
-                    localized: "The '%1$@' variant does not run the statement. Leave 'analyze' off, or pass one that does: %2$@."
+                    localized: "The “%1$@” variant does not run the statement. Leave 'analyze' off, or pass one that does: %2$@."
                 ),
                 chosen.id,
                 running.map(\.id).joined(separator: ", ")
@@ -521,7 +564,7 @@ extension MCPConnectionBridge {
                 "id": .string(variant.id),
                 "label": .string(variant.label),
                 "sql_prefix": .string(variant.sqlPrefix),
-                "runs_statement": .bool(runsStatement(variant))
+                "runs_statement": .bool(variant.runsStatement)
             ])
         })
     }

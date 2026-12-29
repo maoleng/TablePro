@@ -11,11 +11,17 @@ public interface ITabSession
 
     bool IsReadOnly { get; }
 
+    // Whether the engine reads SQL, so an IN list copied from its rows is something it runs.
+    bool SpeaksSql { get; }
+
     // How the server's databases stand to the catalog; OneDatabase where a connection reaches one.
     DatabaseLayout Layout { get; }
 
     // The database the connection was asked to open; null for a file or a login that named none.
     string? Database { get; }
+
+    // The current connection's server, which a reconnect reads again; null once the session is closed.
+    ServerIdentity? Server { get; }
 
     // Opened in database, or moved there before it returns; one that cannot reach it is closed and the call throws.
     Task<ITabEditor> OpenEditorAsync(string? database, CancellationToken cancellationToken);
@@ -49,7 +55,16 @@ public interface ITabSession
     // Null when the object is gone or the engine cannot read its definition.
     Task<ObjectSource?> GetObjectDefinitionAsync(ObjectEntry entry, CancellationToken cancellationToken);
 
+    // The schema's tables and keys, the connection's default schema when null; the token stops the reads on the server.
+    Task<SchemaDiagram> ReadDiagramAsync(
+        string? schema,
+        IProgress<DiagramReadProgress>? progress,
+        CancellationToken cancellationToken);
+
     RunGate GateRun(string sql);
+
+    // The batches Run All sends, each read by Safe Mode on its own; offsets count in sql.
+    ScriptPlan PlanScript(string sql);
 
     Range? StatementAt(string sql, int caret);
 
@@ -62,6 +77,15 @@ public interface ITabSession
     Task<ITableEditor> OpenResultEditorAsync(string sql, ResultSet? rows, CancellationToken cancellationToken);
 
     Task<ITableKeys> ReadTableKeysAsync(TableName table, CancellationToken cancellationToken);
+
+    // One column's values of rows a result holds as an IN list in the engine's spelling, for rows no editor holds.
+    GridCopy CopyInClause(ResultSet rows, IReadOnlyList<long> places, int column);
+
+    // The table as the server defines it now; null opens a new table in schema, the connection's default when null.
+    Task<ITableDesigner> OpenTableDesignerAsync(TableName? table, string? schema, CancellationToken cancellationToken);
+
+    // The catalog's objects in scope as the object tree reads them, for a foreign key's table to pick from.
+    Task<IReadOnlyList<ObjectEntry>> GetObjectsAsync(ObjectScope scope, CancellationToken cancellationToken);
 
     ValueTask ReleaseAsync();
 }
@@ -78,7 +102,9 @@ public sealed record TablePageRead(
 // Where a server-paged table's next page starts; only a read of the same table, sort, filter and size takes it.
 public interface IPageResume : IDisposable;
 
-// A table's rows as a save sees them. `rows` is the set a page was read into, null when no set is shown.
+// A table's or a query result's rows as the save sees them, keyed by the primary key (ADR 0068). The editor holds the
+// pending edits and undo; the app records edits by place and reads the overlay by place. `rows` is the set shown, null
+// when none is.
 public interface ITableEditor : IDisposable
 {
     // The connection's and the table's lock, read again on each call: a level saved while connected can make it read only.
@@ -102,7 +128,50 @@ public interface ITableEditor : IDisposable
 
     CoreError? Check(int column, CellEdit edit, bool newRow);
 
-    IRowSave Plan(ResultSet? rows, IReadOnlyList<RowEdit> edits);
+    // Records a cell the user committed; throws a TableProException whose Code the app words when it cannot be held.
+    EditSummary SetCell(ResultSet? rows, long row, int column, CellEdit edit);
+
+    EditSummary InsertRow();
+
+    EditSummary DuplicateRows(ResultSet? rows, IReadOnlyList<long> places);
+
+    EditSummary DeleteRows(ResultSet? rows, IReadOnlyList<long> places);
+
+    EditSummary RestoreRows(ResultSet? rows, IReadOnlyList<long> places);
+
+    EditSummary Undo();
+
+    EditSummary Redo();
+
+    EditSummary Discard();
+
+    EditSummary Pending { get; }
+
+    // The pending edits laid over `rows`, by place, which the grid draws.
+    PendingOverlay Overlay(ResultSet? rows);
+
+    // The statements a save would run now, its Safe Mode gate and how many rows it deletes.
+    SavePreview Preview();
+
+    // Saves the pending changes; the tracker settles on the outcome. Confirmed answers Safe Mode's question.
+    Task<RowSaveOutcome> SaveAsync(ResultSet? rows, bool confirmed, CancellationToken cancellationToken);
+
+    // Grid rows (the data rows, then the new rows) under result columns in the order the grid shows them, with the
+    // pending edits laid over. A copy of every row can stall a window, so these run off the UI thread.
+    GridCopy Copy(ResultSet? rows, IReadOnlyList<long> places, IReadOnlyList<int> columns, GridCopyFormat format);
+
+    // The table Copy as INSERT writes into: a table tab's, or the one a query result traced to.
+    bool CopiesInserts { get; }
+
+    GridCopy CopyAsInsert(ResultSet? rows, IReadOnlyList<long> places, IReadOnlyList<int> columns);
+
+    GridCopy CopyInClause(ResultSet? rows, IReadOnlyList<long> places, int column);
+
+    // inOrder are result columns as the grid shows them, from the one the paste starts at; off the UI thread.
+    PasteRead ReadPaste(PasteSource source, IReadOnlyList<int> inOrder, bool atCell);
+
+    // The rows as new rows after the data, one undo step.
+    EditSummary InsertPasted(IPastedRows rows);
 }
 
 // A table's foreign keys both ways, read once; what a row of a page leads to is worked out from them.
@@ -114,32 +183,41 @@ public interface ITableKeys : IDisposable
     FollowedReference Follow(ResultSet? rows, long row, RowReferenceChoice choice);
 }
 
-// One save, which runs only the statements it was planned with.
-public interface IRowSave : IDisposable
-{
-    IReadOnlyList<PlannedStatement> Statements { get; }
-
-    bool IsEmpty { get; }
-
-    SaveGate Gate { get; }
-
-    // Confirmed: the gate runs, or the user answered Safe Mode's question with Execute.
-    Task<RowSaveOutcome> RunAsync(bool confirmed, CancellationToken cancellationToken);
-}
-
 // A tab's own connection, so a transaction holds from one run to the next.
 public interface ITabEditor : IAsyncDisposable
 {
-    // Never opened again by itself, since its transaction would not come back with it.
-    bool IsLost { get; }
+    // What the runs so far left on the connection, which goes with it.
+    IReadOnlyList<SessionStateKind> Held { get; }
+
+    // What went with the lost connection, null while it is there; it is never opened again by itself.
+    SessionLoss? Loss { get; }
 
     ITabRun Run(string sql, QueryOptions options, CancellationToken cancellationToken);
+
+    ITabScriptRun RunScript(
+        IReadOnlyList<ScriptBatch> batches,
+        BatchErrorPolicy policy,
+        QueryOptions options,
+        CancellationToken cancellationToken);
 
     // Where an unqualified name resolves now, as the server last said, a typed USE included; null where not followed.
     string? Database { get; }
 
     // Keeps the transaction; an engine that binds the database at connect refuses with driver.unsupported.
     Task UseDatabaseAsync(string database, CancellationToken cancellationToken);
+}
+
+// One Batch event per batch the run reached, then Finished; a ResultSet entry's set is read by its index.
+public interface ITabScriptRun : IDisposable
+{
+    IAsyncEnumerable<ScriptEvent> ReadEventsAsync(CancellationToken cancellationToken);
+
+    ResultSet? GetResultSet(int setIndex);
+
+    // The tab keeps the set no more, so the core lets go of its rows.
+    void ReleaseSet(int setIndex);
+
+    void Cancel();
 }
 
 public interface ITabRun : IDisposable
@@ -171,9 +249,13 @@ public sealed class CoreTabSession : ITabSession
 
     public bool IsReadOnly => _share.Session.IsReadOnly;
 
+    public bool SpeaksSql => _share.Session.SpeaksSql;
+
     public DatabaseLayout Layout => _share.Session.Layout;
 
     public string? Database => _share.Session.Database;
+
+    public ServerIdentity? Server => _share.Session.Server;
 
     public async Task<ITabEditor> OpenEditorAsync(string? database, CancellationToken cancellationToken) =>
         new CoreTabEditor(await _share.Session.OpenEditorAsync(database, cancellationToken).ConfigureAwait(true));
@@ -222,7 +304,15 @@ public sealed class CoreTabSession : ITabSession
     public Task<ObjectSource?> GetObjectDefinitionAsync(ObjectEntry entry, CancellationToken cancellationToken) =>
         _share.Session.GetObjectDefinitionAsync(entry, cancellationToken);
 
+    public Task<SchemaDiagram> ReadDiagramAsync(
+        string? schema,
+        IProgress<DiagramReadProgress>? progress,
+        CancellationToken cancellationToken) =>
+        _share.Session.ReadDiagramAsync(schema, progress, cancellationToken);
+
     public RunGate GateRun(string sql) => _share.Session.GateRun(sql);
+
+    public ScriptPlan PlanScript(string sql) => _share.Session.PlanScript(sql);
 
     public Range? StatementAt(string sql, int caret) => _share.Session.StatementAt(sql, caret);
 
@@ -254,7 +344,39 @@ public sealed class CoreTabSession : ITabSession
     public async Task<ITableKeys> ReadTableKeysAsync(TableName table, CancellationToken cancellationToken) =>
         new CoreTableKeys(await _share.Session.ReadTableKeysAsync(table, cancellationToken).ConfigureAwait(true));
 
+    public GridCopy CopyInClause(ResultSet rows, IReadOnlyList<long> places, int column) =>
+        _share.Session.CopyResultInClause(rows, places, column);
+
+    public async Task<ITableDesigner> OpenTableDesignerAsync(
+        TableName? table,
+        string? schema,
+        CancellationToken cancellationToken) =>
+        new CoreTableDesigner(
+            await _share.Session.OpenTableDesignerAsync(table, schema, cancellationToken).ConfigureAwait(true));
+
+    public Task<IReadOnlyList<ObjectEntry>> GetObjectsAsync(ObjectScope scope, CancellationToken cancellationToken) =>
+        _share.Session.GetObjectsAsync(scope, cancellationToken);
+
     public ValueTask ReleaseAsync() => _share.ReleaseAsync();
+}
+
+internal sealed class CoreTableDesigner(TableDesigner designer) : ITableDesigner
+{
+    public TableDraft StartingDraft() => designer.StartingDraft();
+
+    public DesignerAbilities Abilities(TableDraft draft) => designer.Abilities(draft);
+
+    public DesignerPlan Plan(TableDraft draft) => designer.Plan(draft);
+
+    public Task<TableSaveOutcome> RunAsync(DesignerPlan plan, bool confirmed, CancellationToken cancellationToken) =>
+        designer.RunAsync(plan, confirmed, cancellationToken);
+
+    public Task<IReadOnlyList<CharacterSet>> CharacterSetsAsync(CancellationToken cancellationToken) =>
+        designer.CharacterSetsAsync(cancellationToken);
+
+    public SyntaxProblem? ExpressionProblem(string text) => designer.ExpressionProblem(text);
+
+    public void Dispose() => designer.Dispose();
 }
 
 internal sealed class CoreTableKeys(TableKeys keys) : ITableKeys
@@ -335,24 +457,55 @@ internal sealed class CoreTableEditor(TableEditor editor) : ITableEditor
 
     public CoreError? Check(int column, CellEdit edit, bool newRow) => editor.Check(column, edit, newRow);
 
-    public IRowSave Plan(ResultSet? rows, IReadOnlyList<RowEdit> edits) =>
-        rows is null ? throw new TableProException(RowsGone) : new CoreRowSave(editor.Plan(rows, edits));
+    public EditSummary SetCell(ResultSet? rows, long row, int column, CellEdit edit) =>
+        rows is null ? throw new TableProException(RowsGone) : editor.SetCell(rows, row, column, edit);
+
+    public EditSummary InsertRow() => editor.InsertRow();
+
+    public EditSummary DuplicateRows(ResultSet? rows, IReadOnlyList<long> places) =>
+        rows is null ? throw new TableProException(RowsGone) : editor.DuplicateRows(rows, places);
+
+    public EditSummary DeleteRows(ResultSet? rows, IReadOnlyList<long> places) =>
+        rows is null ? throw new TableProException(RowsGone) : editor.DeleteRows(rows, places);
+
+    public EditSummary RestoreRows(ResultSet? rows, IReadOnlyList<long> places) =>
+        rows is null ? throw new TableProException(RowsGone) : editor.RestoreRows(rows, places);
+
+    public EditSummary Undo() => editor.Undo();
+
+    public EditSummary Redo() => editor.Redo();
+
+    public EditSummary Discard() => editor.Discard();
+
+    public EditSummary Pending => editor.Pending;
+
+    // No set shown means nothing to lay over, so the overlay is empty.
+    public PendingOverlay Overlay(ResultSet? rows) => rows is null ? EmptyOverlay : editor.Overlay(rows);
+
+    public SavePreview Preview() => editor.Preview();
+
+    public Task<RowSaveOutcome> SaveAsync(ResultSet? rows, bool confirmed, CancellationToken cancellationToken) =>
+        rows is null ? throw new TableProException(RowsGone) : editor.SaveAsync(rows, confirmed, cancellationToken);
+
+    public GridCopy Copy(ResultSet? rows, IReadOnlyList<long> places, IReadOnlyList<int> columns, GridCopyFormat format) =>
+        rows is null ? throw new TableProException(RowsGone) : editor.Copy(rows, places, columns, format);
+
+    public bool CopiesInserts => editor.CopiesInserts;
+
+    public GridCopy CopyAsInsert(ResultSet? rows, IReadOnlyList<long> places, IReadOnlyList<int> columns) =>
+        rows is null ? throw new TableProException(RowsGone) : editor.CopyAsInsert(rows, places, columns);
+
+    public GridCopy CopyInClause(ResultSet? rows, IReadOnlyList<long> places, int column) =>
+        rows is null ? throw new TableProException(RowsGone) : editor.CopyInClause(rows, places, column);
+
+    public PasteRead ReadPaste(PasteSource source, IReadOnlyList<int> inOrder, bool atCell) =>
+        editor.ReadPaste(source, inOrder, atCell);
+
+    public EditSummary InsertPasted(IPastedRows rows) => editor.InsertPasted(rows);
 
     public void Dispose() => editor.Dispose();
-}
 
-internal sealed class CoreRowSave(RowSave save) : IRowSave
-{
-    public IReadOnlyList<PlannedStatement> Statements => save.Statements;
-
-    public bool IsEmpty => save.IsEmpty;
-
-    public SaveGate Gate => save.Gate;
-
-    public Task<RowSaveOutcome> RunAsync(bool confirmed, CancellationToken cancellationToken) =>
-        save.RunAsync(confirmed, cancellationToken);
-
-    public void Dispose() => save.Dispose();
+    private static readonly PendingOverlay EmptyOverlay = new([], [], [], []);
 }
 
 internal sealed class CorePageResume(PageResume resume) : IPageResume
@@ -364,12 +517,21 @@ internal sealed class CorePageResume(PageResume resume) : IPageResume
 
 internal sealed class CoreTabEditor(QueryEditor editor) : ITabEditor
 {
-    public bool IsLost => editor.IsLost;
+    public IReadOnlyList<SessionStateKind> Held => editor.Held;
+
+    public SessionLoss? Loss => editor.Loss;
 
     public string? Database => editor.Database;
 
     public ITabRun Run(string sql, QueryOptions options, CancellationToken cancellationToken) =>
         new CoreTabRun(editor.Run(sql, options, cancellationToken));
+
+    public ITabScriptRun RunScript(
+        IReadOnlyList<ScriptBatch> batches,
+        BatchErrorPolicy policy,
+        QueryOptions options,
+        CancellationToken cancellationToken) =>
+        new CoreTabScriptRun(editor.RunScript(batches, policy, options, cancellationToken));
 
     public Task UseDatabaseAsync(string database, CancellationToken cancellationToken) =>
         editor.UseDatabaseAsync(database, cancellationToken);
@@ -394,4 +556,18 @@ internal sealed class CoreTabRun(QueryRun run, IDisposable? page = null) : ITabR
         run.Dispose();
         page?.Dispose();
     }
+}
+
+internal sealed class CoreTabScriptRun(ScriptRun run) : ITabScriptRun
+{
+    public IAsyncEnumerable<ScriptEvent> ReadEventsAsync(CancellationToken cancellationToken) =>
+        run.ReadEventsAsync(cancellationToken);
+
+    public ResultSet? GetResultSet(int setIndex) => run.GetResultSet(setIndex);
+
+    public void ReleaseSet(int setIndex) => run.ReleaseSet(setIndex);
+
+    public void Cancel() => run.Cancel();
+
+    public void Dispose() => run.Dispose();
 }

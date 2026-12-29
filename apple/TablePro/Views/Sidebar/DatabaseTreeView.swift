@@ -195,7 +195,7 @@ struct DatabaseTreeView: View {
             activeDatabase: activeDatabase,
             activeSchema: activeSchema,
             selectedTables: windowState.selectedTables,
-            showRecentTables: sidebarDisplay.options.showRecentTables,
+            showsRowCounts: sidebarDisplay.options.showRowCounts,
             showSystemContainers: showsSystemContainers,
             showsPartitions: sidebarDisplay.options.showPartitions,
             rowSizePreference: sidebarDisplay.options.rowSize
@@ -211,7 +211,7 @@ struct DatabaseTreeView: View {
         VStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
                 .font(.title)
-                .foregroundStyle(.orange)
+                .foregroundStyle(NoticeSeverity.warning.tint)
             RevealedTextView(message)
                 .font(.caption)
                 .foregroundStyle(.secondary)

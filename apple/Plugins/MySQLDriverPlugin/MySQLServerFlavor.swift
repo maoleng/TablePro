@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import TableProMySQLCore
 import TableProPluginKit
 
 nonisolated internal struct MySQLEngineVersion: Comparable, Sendable {
@@ -73,17 +74,26 @@ nonisolated internal enum MySQLServerFlavor: Equatable, Sendable {
     }
 
     static func oceanbaseVersion(fromVersionComment comment: String) -> MySQLEngineVersion? {
-        guard let name = comment.range(
-            of: #"^OceanBase(_CE)? +(?=\d)"#, options: [.regularExpression, .caseInsensitive]
-        ) else { return nil }
-        return MySQLEngineVersion(parsing: comment[name.upperBound...])
+        oceanbaseRelease(fromVersionComment: comment).flatMap { MySQLEngineVersion(parsing: Substring($0)) }
     }
 
     static func oceanbaseVersion(fromServerVersion version: String) -> MySQLEngineVersion? {
+        oceanbaseRelease(fromServerVersion: version).flatMap { MySQLEngineVersion(parsing: Substring($0)) }
+    }
+
+    // All four parts: OceanBase ships fixes in the fourth, 4.2.1.0 then 4.2.1.1.
+    static func oceanbaseRelease(fromVersionComment comment: String) -> String? {
+        guard let name = comment.range(
+            of: #"^OceanBase(_CE)? +(?=\d)"#, options: [.regularExpression, .caseInsensitive]
+        ) else { return nil }
+        return MySQLServerRelease.release(in: comment[name.upperBound...])
+    }
+
+    static func oceanbaseRelease(fromServerVersion version: String) -> String? {
         guard let marker = version.range(
             of: #"-OceanBase(_CE)?-v(?=\d)"#, options: [.regularExpression, .caseInsensitive]
         ) else { return nil }
-        return MySQLEngineVersion(parsing: version[marker.upperBound...])
+        return MySQLServerRelease.release(in: version[marker.upperBound...])
     }
 
     // The curated lexical profile `SQLExpressionFragment` reads this server's text with.
@@ -179,6 +189,16 @@ nonisolated internal enum MySQLServerFlavor: Equatable, Sendable {
     // A StarRocks frontend before 3.2 refuses `COM_STMT_PREPARE`.
     var preparesOnServer: Bool { !isDatabend && !isStarRocks }
 
+    // Measured on MySQL 8.4. MariaDB and TiDB follow the same protocol. The host's `MySQLServerValues` answers the same.
+    var sendsWholeFloats: Bool {
+        switch self {
+        case .mysql, .mariadb, .tidb:
+            return true
+        case .databend, .oceanbase, .starrocks:
+            return false
+        }
+    }
+
     func beginTransactionStatement(mode: PluginTransactionAccessMode) -> String {
         guard !isDatabend, !isStarRocks else { return "BEGIN" }
         guard mode == .readWrite else { return "START TRANSACTION" }
@@ -254,6 +274,14 @@ nonisolated internal enum MySQLFlavorResolution {
         let version = versionComment.flatMap(MySQLServerFlavor.oceanbaseVersion(fromVersionComment:))
             ?? serverVersion.flatMap(MySQLServerFlavor.oceanbaseVersion(fromServerVersion:))
         return version.map { .oceanbase(version: $0) }
+    }
+
+    // The text that named OceanBase's own release: the comment when it did, else `@@version`.
+    static func oceanbaseReleaseText(versionComment: String?, serverVersion: String?) -> String? {
+        if let versionComment, MySQLServerFlavor.oceanbaseRelease(fromVersionComment: versionComment) != nil {
+            return versionComment
+        }
+        return serverVersion
     }
 
     static let tidbVersionProbe = "SELECT tidb_version()"

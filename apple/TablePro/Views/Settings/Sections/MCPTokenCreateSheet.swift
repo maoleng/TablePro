@@ -1,4 +1,5 @@
 import SwiftUI
+import TableProUIModels
 
 struct MCPTokenCreateFailure: Error, Equatable, Sendable {
     let message: String
@@ -56,11 +57,21 @@ struct MCPTokenCreateSheet: View {
                 createForm
             }
         }
-        .frame(minWidth: 540, minHeight: 520)
+        .fittedSheet(minWidth: 520, idealWidth: 560, minHeight: 440)
     }
 
     private var createForm: some View {
-        VStack(spacing: 0) {
+        DialogScaffold(
+            String(localized: "Generate Token"),
+            lead: String(localized: "An MCP client connects with this token and gets only the access you give it."),
+            primary: DialogAction(
+                String(localized: "Generate"),
+                isEnabled: canGenerate,
+                identifier: "mcp-token-generate",
+                perform: generate
+            ),
+            cancel: DialogAction(String(localized: "Cancel")) { dismiss() }
+        ) {
             Form {
                 Section {
                     TextField(text: $name, prompt: Text("Cursor on my Mac")) {
@@ -123,40 +134,21 @@ struct MCPTokenCreateSheet: View {
             }
             .formStyle(.grouped)
             .defaultFocus($focused, .name)
-
-            Divider()
-
-            DialogFooter {
-                Button(String(localized: "Cancel"), role: .cancel) {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Button(String(localized: "Generate"), action: generate)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!canGenerate)
-                    .accessibilityIdentifier("mcp-token-generate")
-            }
-            .padding()
         }
         .task {
             connections = ConnectionStorage.shared.loadConnections()
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         }
-        .alert(
-            String(localized: "Couldn't Create the Token"),
-            isPresented: failureBinding,
-            presenting: failure
-        ) { failure in
-            Button(String(localized: "OK")) {
-                self.failure = nil
-                if failure.endsSheet {
-                    dismiss()
-                }
+        .errorAlert(Binding(
+            get: {
+                failure.map { ErrorPresentation(title: String(localized: "Couldn't Create the Token"), message: $0.message) }
+            },
+            set: { presentation in
+                guard presentation == nil, let answered = failure else { return }
+                failure = nil
+                if answered.endsSheet { dismiss() }
             }
-        } message: { failure in
-            Text(verbatim: failure.message)
-        }
+        ))
     }
 
     private var trimmedName: String {
@@ -165,17 +157,6 @@ struct MCPTokenCreateSheet: View {
 
     private var canGenerate: Bool {
         !isGenerating && !trimmedName.isEmpty && !(access == .selected && selectedConnectionIds.isEmpty)
-    }
-
-    private var failureBinding: Binding<Bool> {
-        Binding(
-            get: { failure != nil },
-            set: { isPresented in
-                if !isPresented {
-                    failure = nil
-                }
-            }
-        )
     }
 
     private func generate() {

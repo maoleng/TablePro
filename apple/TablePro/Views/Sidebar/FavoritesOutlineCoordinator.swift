@@ -17,6 +17,10 @@ internal final class FavoritesOutlineCoordinator<Row: View>: NSObject, NSOutline
     internal private(set) var owner: FavoritesOutlineView<Row>
     internal weak var outlineView: NSOutlineView?
     internal var renameSession: FavoritesRenameSession?
+    // Set while the rename's row has no view in the window yet; the row's arrival gives its editor the keyboard.
+    internal var renameFocus: SidebarRenameFocus?
+    // Set while a reload takes the keyboard from the editor, so that end of editing commits nothing.
+    internal var isSuspendingRename = false
 
     /// Keyed by id and mutated in place, never rebuilt, so `NSOutlineView` keeps the row identity a
     /// reload would otherwise throw away along with the user's expansion and selection.
@@ -73,6 +77,7 @@ internal final class FavoritesOutlineCoordinator<Row: View>: NSObject, NSOutline
     private func reload() {
         guard let outlineView else { return }
         isReloading = true
+        suspendRenameForReload()
         childrenCache.removeAll()
         outlineView.reloadData()
         applyExpansion()
@@ -332,21 +337,36 @@ internal final class FavoritesOutlineCoordinator<Row: View>: NSObject, NSOutline
     internal func menuNeedsUpdate(_ menu: NSMenu) {
         let clicked = outlineView
             .flatMap { $0.clickedRow >= 0 ? $0.item(atRow: $0.clickedRow) as? FavoritesOutlineNode : nil }
-        let context = FavoritesMenuContext(
-            clicked: clicked?.kind,
+        SidebarMenuBuilder.fill(
+            menu,
+            with: FavoritesMenuSpec.sections(for: menuContext(for: clicked)),
+            target: self,
+            action: #selector(performFavoritesMenuCommand(_:))
+        )
+    }
+
+    internal func fillActionsMenu(_ menu: NSMenu) {
+        SidebarMenuBuilder.fill(
+            menu,
+            with: FavoritesMenuSpec.actionSections(for: menuContext(for: selectedNode())),
+            target: self,
+            action: #selector(performFavoritesMenuCommand(_:)),
+            showsShortcuts: false
+        )
+    }
+
+    private func menuContext(for node: FavoritesOutlineNode?) -> FavoritesMenuContext {
+        FavoritesMenuContext(
+            clicked: node?.kind,
             allFolders: owner.input.allFolders,
             teamLibraryTeams: owner.input.teamLibraryTeams,
             hasTeamLibraryConflicts: owner.input.hasTeamLibraryConflicts,
             databaseEntityName: owner.input.databaseEntityName,
             activeDatabase: owner.input.activeDatabase,
             linkedFileGitStates: owner.input.linkedFileGitStates,
-            linkedFolderGitStates: owner.input.linkedFolderGitStates
-        )
-        SidebarMenuBuilder.fill(
-            menu,
-            with: FavoritesMenuSpec.sections(for: context),
-            target: self,
-            action: #selector(performFavoritesMenuCommand(_:))
+            linkedFolderGitStates: owner.input.linkedFolderGitStates,
+            sharesLinks: ShareAvailability.isAvailable,
+            editableTeamQueryIds: Set(owner.input.teamQueries.filter(\.canWrite).map(\.id))
         )
     }
 
@@ -369,7 +389,7 @@ internal final class FavoritesOutlineCoordinator<Row: View>: NSObject, NSOutline
     /// The click-away path, which commits the way Finder and the Xcode navigator do. It fires for
     /// free because `SidebarOutlineView.mouseDown` claims first responder on every click.
     internal func controlTextDidEndEditing(_ obj: Notification) {
-        guard renameSession != nil else { return }
+        guard renameSession != nil, !isSuspendingRename else { return }
         endRename(commit: true)
     }
 
@@ -423,15 +443,18 @@ internal final class FavoritesOutlineCoordinator<Row: View>: NSObject, NSOutline
         guard let node = item as? FavoritesOutlineNode else { return nil }
         let cell = outlineView.makeView(withIdentifier: Self.cellIdentifier, owner: self)
             as? FavoritesOutlineCellView<Row> ?? makeCell()
-        /// A pooled cell can come back still in rename mode, which would put the edit field over
-        /// whichever row it was handed to next. AppKit keeps a cell with a live edit session out of
-        /// the pool, but only while its field holds the keyboard, and losing focus is exactly how an
-        /// edit ends up abandoned rather than finished.
-        if cell.isRenaming, node.id != renameSession?.nodeId {
-            cell.endRename()
-        }
         cell.update(rootView: owner.row(node))
+        SidebarRenameEditor.place(
+            in: cell,
+            isRenamedRow: node.id == renameSession?.nodeId,
+            text: { renameSession?.pendingName ?? "" },
+            delegate: self
+        )
         return cell
+    }
+
+    internal func outlineView(_ outlineView: NSOutlineView, didAdd rowView: NSTableRowView, forRow row: Int) {
+        focusRenameEditor(onArrivalOf: row, in: outlineView)
     }
 
     internal func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {

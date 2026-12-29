@@ -3,7 +3,8 @@ use tablepro_core::sql_syntax::terminated;
 use tablepro_core::{DriverError, UnsupportedFeature};
 use tokio_postgres::Client;
 
-use super::{decode_error, text_rows};
+use super::{cockroach, decode_error, text_rows};
+use crate::catalog_release::CatalogRelease;
 
 /// `prokind` keeps a function and a procedure of one name apart, and
 /// leaves out aggregates, which `pg_get_functiondef` refuses.
@@ -11,16 +12,18 @@ pub(super) const FUNCTIONS_SQL: &str = "\
 SELECT pg_catalog.pg_get_functiondef(p.oid)::text
 FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-WHERE n.nspname::text = $1 AND p.proname::text = $2 AND p.prokind::text = $3
+WHERE n.nspname::text = $1 AND p.proname::text = $2 AND {p.prokind}::text = $3
 ORDER BY pg_catalog.pg_get_function_identity_arguments(p.oid), p.oid";
 
 /// Every clause CREATE SEQUENCE takes: the settings, whether it is
 /// unlogged or temporary, the column that owns it (`a`), and whether an
-/// identity column makes it (`i`).
+/// identity column makes it (`i`). CockroachDB casts the type to text as
+/// its oid.
 pub(super) const SEQUENCE_SQL: &str = "\
 SELECT pg_catalog.quote_ident(s.schemaname) || '.' || pg_catalog.quote_ident(s.sequencename),
        pg_catalog.quote_ident(s.sequencename),
-       s.data_type::text, s.start_value, s.increment_by, s.min_value, s.max_value, s.cache_size, s.cycle,
+       pg_catalog.format_type(s.data_type::pg_catalog.oid, NULL),
+       s.start_value, s.increment_by, s.min_value, s.max_value, s.cache_size, s.cycle,
        c.relpersistence::text,
        (SELECT pg_catalog.quote_ident(tn.nspname) || '.' || pg_catalog.quote_ident(t.relname) || '.'
                || pg_catalog.quote_ident(a.attname)
@@ -64,15 +67,16 @@ struct SequenceFacts {
 /// Every text names the object with its schema, so it runs in any tab.
 pub(crate) async fn fetch_object_definition(
     client: &Client,
+    release: CatalogRelease,
     object: &ObjectInfo,
 ) -> Result<Option<ObjectDefinition>, DriverError> {
     let schema = object.schema.as_deref().unwrap_or_default();
     let name = object.name.as_str();
     let sql = match (object.kind, object.parent_table.as_deref()) {
-        (ObjectKind::Function, _) => function_definitions(client, schema, name, "f").await?,
-        (ObjectKind::Procedure, _) => function_definitions(client, schema, name, "p").await?,
+        (ObjectKind::Function, _) => function_definitions(client, release, schema, name, "f").await?,
+        (ObjectKind::Procedure, _) => function_definitions(client, release, schema, name, "p").await?,
         (ObjectKind::Sequence, _) => return sequence_definition(client, schema, name).await,
-        (ObjectKind::Trigger, Some(table)) => trigger_definition(client, schema, name, table).await?,
+        (ObjectKind::Trigger, Some(table)) => trigger_definition(client, release, schema, name, table).await?,
         _ => {
             return Err(DriverError::Unsupported {
                 feature: UnsupportedFeature::ObjectDefinitions,
@@ -88,13 +92,14 @@ pub(crate) async fn fetch_object_definition(
 
 async fn function_definitions(
     client: &Client,
+    release: CatalogRelease,
     schema: &str,
     name: &str,
     prokind: &str,
 ) -> Result<Option<String>, DriverError> {
     let field = decode_error("pg_proc");
     let mut definitions = Vec::new();
-    for row in text_rows(client, FUNCTIONS_SQL, &[schema, name, prokind]).await? {
+    for row in text_rows(client, &release.render(FUNCTIONS_SQL), &[schema, name, prokind]).await? {
         let text: Option<String> = row.try_get(0).map_err(&field)?;
         definitions.extend(text.map(|text| terminated(&text)));
     }
@@ -136,12 +141,16 @@ async fn sequence_definition(
 
 async fn trigger_definition(
     client: &Client,
+    release: CatalogRelease,
     schema: &str,
     name: &str,
     table: &str,
 ) -> Result<Option<String>, DriverError> {
     let field = decode_error("pg_trigger");
-    let rows = text_rows(client, TRIGGER_SQL, &[schema, name, table]).await?;
+    let rows = match release.is_cockroach() {
+        true => text_rows(client, &cockroach::trigger_sql(schema, name, table), &[]).await?,
+        false => text_rows(client, TRIGGER_SQL, &[schema, name, table]).await?,
+    };
     let text: Option<String> = match rows.first() {
         Some(row) => row.try_get(0).map_err(&field)?,
         None => None,

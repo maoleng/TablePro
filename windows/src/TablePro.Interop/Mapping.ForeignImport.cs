@@ -12,6 +12,7 @@ internal static partial class Mapping
         Native.ForeignAppTag.DataGrip => Interop.ForeignApp.DataGrip,
         Native.ForeignAppTag.BeekeeperStudio => Interop.ForeignApp.BeekeeperStudio,
         Native.ForeignAppTag.Navicat => Interop.ForeignApp.Navicat,
+        Native.ForeignAppTag.MySqlWorkbench => Interop.ForeignApp.MySqlWorkbench,
         _ => Interop.ForeignApp.Dbx,
     };
 
@@ -23,15 +24,22 @@ internal static partial class Mapping
         Interop.ForeignApp.DataGrip => Native.ForeignAppTag.DataGrip,
         Interop.ForeignApp.BeekeeperStudio => Native.ForeignAppTag.BeekeeperStudio,
         Interop.ForeignApp.Navicat => Native.ForeignAppTag.Navicat,
+        Interop.ForeignApp.MySqlWorkbench => Native.ForeignAppTag.MySqlWorkbench,
         _ => Native.ForeignAppTag.Dbx,
     };
 
     public static Native.ForeignAppDirsArg Dirs(ForeignAppDirs dirs) => new(dirs.Home, dirs.Config, dirs.Data);
 
+    public static Native.ScanDepthTag Depth(ForeignScanDepth depth) => depth switch
+    {
+        ForeignScanDepth.Presence => Native.ScanDepthTag.Presence,
+        _ => Native.ScanDepthTag.Inventory,
+    };
+
     public static ForeignSource Source(Native.ForeignSourceInfo source) => new(
         ForeignApp(source.App),
         source.Name,
-        source.Available,
+        Availability(source.Availability),
         Count(source.Connections),
         Count(source.SavedQueries),
         [.. source.FileExtensions],
@@ -44,7 +52,26 @@ internal static partial class Mapping
             Native.SavedQuerySupportTag.Scripts => ForeignSavedQuerySupport.Scripts,
             Native.SavedQuerySupportTag.Consoles => ForeignSavedQuerySupport.Consoles,
             _ => ForeignSavedQuerySupport.NotInExport,
-        });
+        },
+        source.PasswordOffer switch
+        {
+            Native.PasswordOfferTag.DecryptedWhileReading => ForeignPasswordOffer.DecryptedWhileReading,
+            Native.PasswordOfferTag.PasswordFile => ForeignPasswordOffer.PasswordFile,
+            Native.PasswordOfferTag.KeyInCredentialManager => ForeignPasswordOffer.KeyInCredentialManager,
+            _ => ForeignPasswordOffer.SystemStore,
+        },
+        source.OffersSavedQueries,
+        source.StartsTicked,
+        source.Preselected);
+
+    private static ForeignSourceAvailability Availability(Native.SourceAvailabilityTag availability) =>
+        availability switch
+        {
+            Native.SourceAvailabilityTag.Available => ForeignSourceAvailability.Available.Instance,
+            Native.SourceAvailabilityTag.Unreadable unreadable =>
+                new ForeignSourceAvailability.Unreadable(unreadable.Code, unreadable.Detail),
+            _ => ForeignSourceAvailability.NotFound.Instance,
+        };
 
     public static ForeignPasswordOutcome Outcome(Native.PasswordOutcomeTag outcome) => outcome switch
     {
@@ -102,7 +129,7 @@ internal static partial class Mapping
         Native.RowNoteInfo.ClientKeyMissing missing => new ForeignRowNote.ClientKeyMissing(missing.Path),
         Native.RowNoteInfo.TlsModeChanged changed =>
             new ForeignRowNote.TlsModeChanged(SslMode(changed.From), Tls(changed.To)),
-        Native.RowNoteInfo.TlsSettingsNotRead => new ForeignRowNote.TlsSettingsNotRead(),
+        Native.RowNoteInfo.TlsSettingsNotRead unread => new ForeignRowNote.TlsSettingsNotRead(Tls(unread.Mode)),
         Native.RowNoteInfo.TlsFromDriverDefault from => new ForeignRowNote.TlsFromDriverDefault(SslMode(from.Mode)),
         Native.RowNoteInfo.TlsNotKept dropped => new ForeignRowNote.TlsNotKept(SslMode(dropped.From)),
         Native.RowNoteInfo.CaFileNotKept dropped =>
@@ -116,6 +143,7 @@ internal static partial class Mapping
         Native.RowNoteInfo.JumpHostKeyNotKept dropped =>
             new ForeignRowNote.JumpHostKeyNotKept(dropped.Host, dropped.Path),
         Native.RowNoteInfo.FieldsNotKept dropped => new ForeignRowNote.FieldsNotKept([.. dropped.Fields]),
+        Native.RowNoteInfo.SshConfigFileNotKept dropped => new ForeignRowNote.SshConfigFileNotKept(dropped.Path),
         _ => throw new InvalidOperationException("The core reported a note this build does not know."),
     };
 

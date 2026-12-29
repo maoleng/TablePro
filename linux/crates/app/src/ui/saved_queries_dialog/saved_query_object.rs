@@ -3,6 +3,7 @@ use gtk4::subclass::prelude::*;
 use tablepro_storage::saved_queries::SavedQuery;
 
 use super::saved_query_object_imp as imp;
+use uuid::Uuid;
 
 glib::wrapper! {
     pub struct SavedQueryObject(ObjectSubclass<imp::SavedQueryObject>);
@@ -18,11 +19,11 @@ impl SavedQueryObject {
         object
     }
 
-    fn saved(&self) -> Option<&SavedQuery> {
+    pub(super) fn saved(&self) -> Option<&SavedQuery> {
         self.imp().saved.get()
     }
 
-    pub(super) fn id(&self) -> Option<i64> {
+    pub(super) fn id(&self) -> Option<Uuid> {
         self.saved().map(|saved| saved.id)
     }
 
@@ -32,6 +33,15 @@ impl SavedQueryObject {
 
     pub(super) fn summary(&self) -> Option<&str> {
         self.saved().map(SavedQuery::summary)
+    }
+
+    pub(super) fn keyword(&self) -> Option<&str> {
+        self.saved().and_then(|saved| saved.keyword.as_deref())
+    }
+
+    // None for a query that shows in every connection.
+    pub(super) fn connection_id(&self) -> Option<Uuid> {
+        self.saved().and_then(|saved| saved.connection_id)
     }
 
     pub(super) fn connection_name(&self) -> Option<&str> {

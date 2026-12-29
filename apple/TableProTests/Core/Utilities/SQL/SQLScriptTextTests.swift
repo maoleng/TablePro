@@ -62,6 +62,17 @@ struct SQLScriptTextTests {
         #expect(Self.oracle.sendableStatements(ddl) == ["CREATE TABLE t (\n  a NUMBER\n)", "CREATE INDEX i ON t (a)"])
     }
 
+    @Test("An Oracle view goes out with the comments that running it again would drop")
+    func oracleSplitsAViewFromItsComments() {
+        let view = "CREATE OR REPLACE VIEW v AS\nSELECT 1 a FROM dual"
+        let comment = "COMMENT ON TABLE v IS 'one; two'"
+        let block = "BEGIN\n  EXECUTE IMMEDIATE 'COMMENT ON COLUMN v.a IS ''x''';\nEND;"
+        let text = "\(view)\n/\n\(comment);\n\(block)\n/\n\(comment);"
+
+        #expect(Self.oracle.sendableStatements(text) == [view, comment, block, comment])
+        #expect(Self.oracle.sendableStatements(ofForeignText: text)?.count == 4)
+    }
+
     /// The generic grammar has no rule for a T-SQL body without BEGIN, so dividing it would send
     /// `CREATE PROCEDURE dbo.p AS SET NOCOUNT ON` on its own.
     @Test("An engine whose grammar is not tracked sends its text whole", arguments: [
@@ -354,5 +365,37 @@ struct SQLScriptTextTests {
         #expect(Self.postgres.leadingKeyword(of: "") == nil)
         #expect(Self.postgres.leadingKeyword(of: "  \n\t") == nil)
         #expect(Self.sqlServer.leadingKeyword(of: "-- nothing\n/* at all */") == nil)
+    }
+
+    // MARK: - A file for the client
+
+    @Test("SQL*Plus gets the ending the last statement lacks, and a text already ended stays as typed", arguments: [
+        ("SELECT 1 FROM dual", "\n;\n"),
+        ("SELECT 1 FROM dual -- note", "\n;\n"),
+        ("SELECT 1 FROM dual;", ""),
+        ("SELECT 1 FROM dual;\n-- note", ""),
+        ("SELECT 1 FROM dual\n/\n", ""),
+        ("BEGIN\n  NULL;\nEND;", "\n/\n"),
+        ("BEGIN\n  NULL;\nEND;\n/", ""),
+        ("BEGIN\n  NULL;\nEND; -- note\n/", ""),
+        ("BEGIN\n  NULL;\nEND;\n/* note */\n/\n", ""),
+        ("BEGIN\n  NULL;\nEND; -- note", "\n/\n"),
+        ("SELECT 1 FROM dual -- note;", "\n;\n"),
+        ("SELECT 1 FROM dual;\nBEGIN\n  NULL;\nEND;\n", "\n/\n"),
+        ("SET SERVEROUTPUT ON\nBEGIN\n  NULL;\nEND;", "\n/\n"),
+        (procedure, "\n/\n"),
+        (callTrigger, "\n/\n"),
+        ("-- note", ""),
+        ("", ""),
+    ])
+    func oracleFileEnds(text: String, ending: String) {
+        #expect(Self.oracle.clientFile(text) == text + ending)
+    }
+
+    @Test("Every other client's file is the text as typed")
+    func otherFilesStayAsTyped() {
+        for script in [Self.mysql, Self.postgres, Self.sqlite, Self.sqlServer] {
+            #expect(script.clientFile("SELECT 1") == "SELECT 1")
+        }
     }
 }

@@ -40,7 +40,7 @@ pub async fn execute_query(
     args: QueryArgs,
     cancel: CancellationToken,
 ) -> Result<String, ToolError> {
-    let connection = context.connection(&args.connection_id)?;
+    let connection = context.connection(&args.connection_id, &cancel).await?;
     let limit = row_limit(args.max_rows, "max_rows")?;
     let timeout = timeout(args.timeout_seconds)?;
     if args.query.len() > MAX_QUERY_BYTES {
@@ -52,6 +52,12 @@ pub async fn execute_query(
     let HeldSession { session, database } = context
         .held_session(&connection, args.database.as_deref(), &cancel)
         .await?;
+    // The history says where the statement went; None for a file, or a login that named no database. A name the
+    // client gave that held_session took as the connection's own is still the one it ran in.
+    let ran_in = database
+        .clone()
+        .or_else(|| session.database().map(str::to_owned))
+        .or_else(|| args.database.clone().filter(|name| !name.is_empty()));
     let dialect = session
         .current_dialect()
         .ok_or_else(|| ToolError::NotConnected(format!("“{}” has no connection right now", connection.name)))?;
@@ -90,7 +96,7 @@ pub async fn execute_query(
             }
             // A level the user changed while the question was open
             // applies to the answer.
-            let now = context.connection(&args.connection_id)?;
+            let now = context.connection(&args.connection_id, &cancel).await?;
             if let ExternalGate::Refuse(reason) = now.external_access.gate(session.safe_mode(), access) {
                 return Err(refusal(&now, reason));
             }
@@ -108,7 +114,10 @@ pub async fn execute_query(
     };
     context
         .host
-        .record(history_entry(&connection, &text, executed_at, elapsed, &ran), dialect)
+        .record(
+            history_entry(&connection, &text, executed_at, elapsed, &ran, ran_in),
+            dialect,
+        )
         .await;
     let (collected, notes) = ran?;
     collected.to_json(elapsed, &notes)
@@ -173,7 +182,7 @@ fn refusal(connection: &SavedConnection, reason: ExternalRefusal) -> ToolError {
     match reason {
         ExternalRefusal::Blocked => ToolError::NotFound(format!("no connection has the id {}", connection.id)),
         ExternalRefusal::ReadOnlyAccess => ToolError::Denied(format!(
-            "“{}” lets MCP clients read only; the user can allow writes under External Clients in the connection's settings",
+            "“{}” lets MCP clients read only; the user can allow writes in the connection's settings",
             connection.name
         )),
         ExternalRefusal::SafeModeReadOnly => ToolError::Denied(format!(
@@ -204,7 +213,7 @@ async fn run_read(session: &Session, text: &str, limit: usize, timeout: Duration
 async fn run_write(session: &Session, text: &str, limit: usize, timeout: Duration, cancel: &CancellationToken) -> Ran {
     let options = EditorSessionOptions {
         statement_timeout: Some(timeout),
-        database: None,
+        ..EditorSessionOptions::default()
     };
     let editor = session
         .open_editor_session(options, cancel)
@@ -299,7 +308,7 @@ pub async fn browse_table(
     args: BrowseArgs,
     cancel: CancellationToken,
 ) -> Result<String, ToolError> {
-    let connection = context.connection(&args.connection_id)?;
+    let connection = context.connection(&args.connection_id, &cancel).await?;
     let limit = row_limit(args.limit, "limit")?;
     let filter = filter_set(&args.filters, args.logic)?;
     let session = context.session(&connection).await?;
@@ -368,7 +377,7 @@ pub async fn count_rows(
     args: CountArgs,
     cancel: CancellationToken,
 ) -> Result<String, ToolError> {
-    let connection = context.connection(&args.connection_id)?;
+    let connection = context.connection(&args.connection_id, &cancel).await?;
     let filter = filter_set(&args.filters, args.logic)?;
     let session = context.session(&connection).await?;
     let table = TableRef::new(args.schema, args.table);
@@ -431,6 +440,7 @@ fn history_entry(
     executed_at: SystemTime,
     elapsed: Duration,
     ran: &Ran,
+    database: Option<String>,
 ) -> NewEntry {
     let (rows_affected, outcome) = match ran {
         Ok((collected, _)) => (
@@ -441,14 +451,20 @@ fn history_entry(
         Err(error) => (None, Outcome::Error(error.message().to_owned())),
     };
     NewEntry {
+        record_id: uuid::Uuid::new_v4(),
         query: text.to_owned(),
         driver_id: connection.driver_id.clone(),
         connection_id: connection.id,
         connection_name: connection.name.clone(),
         executed_at,
-        duration_ms: i64::try_from(elapsed.as_millis()).ok(),
+        duration_us: i64::try_from(elapsed.as_micros()).ok(),
         rows_affected,
         outcome,
+        details: tablepro_storage::query_history::RunDetails {
+            database,
+            source: Some(tablepro_storage::query_history::RunSource::Mcp),
+            ..Default::default()
+        },
     }
 }
 

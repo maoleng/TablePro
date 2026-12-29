@@ -60,9 +60,21 @@ enum ConnectionCoverageFixture {
             cloudflareTunnelMode: .inline(CloudflareConfiguration(accessHostname: "db.access.example.com")),
             cloudSQLProxyMode: .inline(CloudSQLProxyConfiguration(instanceConnectionName: "project:region:instance")),
             socksProxyMode: .inline(SOCKSProxyConfiguration(host: "proxy.internal", port: 1_080, username: "relay")),
-            tunnelCommandMode: .inline(
-                TunnelCommandConfiguration(kubernetesNamespace: "data", kubernetesResource: "svc/postgres")
-            ),
+            // Every field set, the inactive method's too, so a mapping that drops one shows up.
+            tunnelCommandMode: .inline(TunnelCommandConfiguration(
+                method: .awsSSM,
+                command: "forward {port}",
+                executablePath: "/opt/homebrew/bin/aws",
+                kubernetesNamespace: "data",
+                kubernetesResource: "svc/postgres",
+                kubernetesContext: "prod-eks",
+                awsTargetKind: .tag,
+                awsTarget: "i-0123456789abcdef0",
+                awsTagKey: "Name",
+                awsTagValue: "db-bastion",
+                awsProfile: "prod",
+                awsRegion: "eu-west-1"
+            )),
             safeModeLevel: .alertFull,
             aiPolicy: .askEachTime,
             aiRules: "Never drop tables",
@@ -84,6 +96,7 @@ enum ConnectionCoverageFixture {
             target: PublishedSSHRoute.Target(alias: "bastion", host: "10.0.0.3", port: 2_222, username: "deploy")
         )
         connection.origin = .imported
+        connection.projectId = UUID()
         return connection
     }
 }
@@ -188,17 +201,17 @@ struct ConnectionDuplicateCoverageTests {
         let unique = UUID().uuidString
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("tablepro-tests")
-            .appendingPathComponent("duplicate_coverage_\(unique).json")
+            .appendingPathComponent("duplicate_coverage_\(unique)", isDirectory: true)
+            .appendingPathComponent("connections.json")
         try FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
         let defaults = try pool.make().defaults
-        let syncDefaults = try pool.make().defaults
         storage = ConnectionStorage(
             fileURL: fileURL,
             userDefaults: defaults,
-            syncTracker: SyncChangeTracker(metadataStorage: SyncMetadataStorage(userDefaults: syncDefaults)),
+            syncJournal: SyncHostJournal(),
             keychain: InMemoryKeychain()
         )
     }

@@ -14,17 +14,24 @@ internal final class WhatsNewWindowController: NSWindowController {
     }
 
     internal convenience init() {
-        let content = WhatsNewView {
-            guard let url = URL(string: MainMenuLink.changelog) else { return }
-            NSWorkspace.shared.open(url)
-        }
+        var close: () -> Void = {}
+        let content = WhatsNewView(
+            onViewFullChangelog: {
+                guard let url = URL(string: MainMenuLink.changelog) else { return }
+                NSWorkspace.shared.open(url)
+            },
+            onDone: { close() }
+        )
         let hosting = NSHostingController(rootView: content)
-        let window = NSWindow(contentViewController: hosting)
-        window.title = String(localized: "What's New")
-        window.keepsKeyViewLoopCurrent()
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        let window = NSWindow.titled(String(localized: "What's New"), contentViewController: hosting)
+        close = { [weak window] in window?.performClose(nil) }
+        // The setup guide's style, except that its background doesn't move the window: a drag here selects text.
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        // The title stays set: the Window menu and VoiceOver read it.
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
         window.isRestorable = false
-        window.setContentSize(NSSize(width: 480, height: 380))
+        window.setContentSize(NSSize(width: 480, height: 520))
         window.center()
         self.init(window: window)
     }

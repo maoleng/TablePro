@@ -24,13 +24,15 @@ final class PaginationCoordinator: ObservableObject {
 
     func goToNextPage() {
         guard canSeek, let (tab, _) = parent.tabManager.selectedTabAndIndex, tab.tabType == .table else { return }
-        let loadedRowCount = parent.tabSessionRegistry.tableRows(for: tab.id).rows.count
+        let loadedRowCount = parent.tabSessionRegistry.tableRows(for: tab.id).fetchedRowCount
         guard tab.pagination.canGoToNextPage(loadedRowCount: loadedRowCount) else { return }
-        paginateAfterConfirmation(tabId: tab.id) { $0.goToNextPage(loadedRowCount: loadedRowCount) }
+        paginateAfterConfirmation(tabId: tab.id, move: .next) { $0.goToNextPage(loadedRowCount: loadedRowCount) }
     }
 
+    // Page 1 is read from the start, which no seek beats.
     func goToPreviousPage() {
-        seekIfPossible(where: \.hasPreviousPage) { $0.goToPreviousPage() }
+        let move: PageMove? = (parent.tabManager.selectedTab?.pagination.currentPage ?? 0) > 2 ? .previous : nil
+        seekIfPossible(where: \.hasPreviousPage, move: move) { $0.goToPreviousPage() }
     }
 
     func goToFirstPage() {
@@ -38,7 +40,7 @@ final class PaginationCoordinator: ObservableObject {
     }
 
     func goToLastPage() {
-        seekIfPossible(where: { $0.isLastPageKnown && $0.currentPage != $0.totalPages }) { $0.goToLastPage() }
+        seekIfPossible(where: { $0.isLastPageKnown && $0.currentPage != $0.totalPages }, move: .last) { $0.goToLastPage() }
     }
 
     func goToPage(_ page: Int) {
@@ -58,10 +60,11 @@ final class PaginationCoordinator: ObservableObject {
 
     private func seekIfPossible(
         where condition: (PaginationState) -> Bool,
+        move: PageMove? = nil,
         mutate: @escaping (inout PaginationState) -> Void
     ) {
         guard canSeek else { return }
-        paginateIfPossible(where: condition, mutate: mutate)
+        paginateIfPossible(where: condition, move: move, mutate: mutate)
     }
 
     // Only sized from a real count: the driver's estimate (MySQL guessed 420,000) loaded a LIMIT that silently dropped rows.
@@ -74,11 +77,8 @@ final class PaginationCoordinator: ObservableObject {
 
         let tabId = tab.id
         confirmLargeFetch(
-            messageText: String(localized: "Show All Rows"),
-            informativeText: String(
-                format: String(localized: "This will load all %@ rows on a single page. Large result sets use significant memory. Continue?"),
-                total.formatted()
-            ),
+            messageText: String(format: String(localized: "Load All %@ Rows on One Page?"), total.formatted()),
+            informativeText: String(localized: "A large page can take a lot of memory."),
             confirmTitle: String(localized: "Show All")
         ) { [weak self] in
             guard let self, parent.tabManager.tabs.contains(where: { $0.id == tabId }) else { return }
@@ -95,19 +95,9 @@ final class PaginationCoordinator: ObservableObject {
         confirmTitle: String,
         onConfirm: @escaping () -> Void
     ) {
-        let alert = NSAlert()
-        alert.messageText = messageText
-        alert.informativeText = informativeText
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: confirmTitle)
-        alert.addButton(withTitle: String(localized: "Cancel"))
-
-        if let window = parent.contentWindow ?? NSApp.keyWindow {
-            alert.beginSheetModal(for: window) { response in
-                guard response == .alertFirstButtonReturn else { return }
-                onConfirm()
-            }
-        } else if alert.runModal() == .alertFirstButtonReturn {
+        let alert = AlertHelper.makeAlert(AlertContent(title: messageText, message: informativeText, kind: .command(confirmTitle)))
+        AlertHelper.present(alert, in: parent.contentWindow) { response in
+            guard response == .alertFirstButtonReturn else { return }
             onConfirm()
         }
     }
@@ -115,22 +105,29 @@ final class PaginationCoordinator: ObservableObject {
     // A query tab has no pages: the reload would write a generated table page over the user's SQL.
     private func paginateIfPossible(
         where condition: (PaginationState) -> Bool = { _ in true },
+        move: PageMove? = nil,
         mutate: @escaping (inout PaginationState) -> Void
     ) {
         guard let (tab, _) = parent.tabManager.selectedTabAndIndex,
               tab.tabType == .table,
               condition(tab.pagination) else { return }
-        paginateAfterConfirmation(tabId: tab.id, mutate: mutate)
+        paginateAfterConfirmation(tabId: tab.id, move: move, mutate: mutate)
     }
 
+    // The edge row is read after the confirmation, once a discard has put the page's rows back as the server has them.
     private func paginateAfterConfirmation(
         tabId: UUID,
+        move: PageMove? = nil,
         mutate: @escaping (inout PaginationState) -> Void
     ) {
         parent.confirmDiscardChangesIfNeeded(forTab: tabId, action: .pagination) { [weak self] confirmed in
             guard let self, confirmed else { return }
+            let seek = move.flatMap { move in
+                parent.tabManager.tabs.first(where: { $0.id == tabId }).flatMap { parent.pageSeek(for: $0, move: move) }
+            }
             guard parent.tabManager.mutate(tabId: tabId, { tab in
                 mutate(&tab.pagination)
+                if let seek { tab.pagination.seek = seek }
                 tab.paginationVersion += 1
             }) else { return }
             reloadPage(ofTab: tabId)
@@ -140,6 +137,26 @@ final class PaginationCoordinator: ObservableObject {
     private func reloadPage(ofTab tabId: UUID) {
         parent.rebuildTableQuery(forTab: tabId)
         parent.runQuery(onTab: tabId, viewport: .firstRow)
+    }
+
+    // MARK: - Reload
+
+    // Nil where no count runs on its own: nothing would replace a total that is dropped.
+    var automaticCountThreshold: Int? {
+        guard PluginManager.shared.countsRowsAutomatically(for: parent.connection.type) else { return nil }
+        return parent.services.appSettings.dataGrid.countRowsIfEstimateLessThan
+    }
+
+    func carryRowCount(intoReloadOf tabId: UUID, tableWasTruncated: Bool = false) {
+        let browseSearchIsSupported = parent.filterCoordinator.usesBrowseSearch
+        let countThreshold = automaticCountThreshold
+        parent.tabManager.mutate(tabId: tabId) { tab in
+            tab.carryRowTotalIntoReload(
+                browseSearchIsSupported: browseSearchIsSupported,
+                tableWasTruncated: tableWasTruncated,
+                countThreshold: countThreshold
+            )
+        }
     }
 
     // MARK: - Cancel Current Query
@@ -238,6 +255,7 @@ final class PaginationCoordinator: ObservableObject {
             guard !DatabaseCancellationDiagnosis.isCancellation(error) else { return }
             let message = DatabaseWriteRejectionDiagnosis.formatted(error)
             tab.execution.errorMessage = message
+            tab.execution.settingOffer = ConnectionSettingOffer(error)
             tab.pagination.exactCountError = message
         }
     }
@@ -295,9 +313,9 @@ final class PaginationCoordinator: ObservableObject {
         // No number: only a query tab fetches all, and nothing counts a query's own rows.
         confirmLargeFetch(
             messageText: String(localized: "Fetch All Rows"),
-            informativeText: String(
-                localized: "This will fetch all remaining rows. Large result sets use significant memory. Continue?"
-            ),
+            informativeText: parent.repeatingMayChangeData(resultOf: tab)
+                ? String(localized: "This runs the statement again to read every row, and it may change data. Continue?")
+                : String(localized: "This will fetch all remaining rows. Large result sets use significant memory. Continue?"),
             confirmTitle: String(localized: "Fetch All")
         ) { [weak self] in
             guard let self else { return }
@@ -321,7 +339,7 @@ final class PaginationCoordinator: ObservableObject {
         let owner = TabQueryTaskOwner.unclaimedWork(tabId: tabId, token: workToken)
         let lease = DriverLeaseOwner()
         let isTableTab = parent.tabManager.tabs[idx].tabType == .table
-        let lengthColumns = isTableTab ? parent.unloadedValueLengthColumns(for: parent.tabManager.tabs[idx], sql: baseQuery) : []
+        let unloadedLayout = isTableTab ? parent.unloadedValueLayout(for: parent.tabManager.tabs[idx], sql: baseQuery) : nil
         let failureOutput = ServerOutputBox()
         let safeModeIsReadOnly = parent.runsAtReadOnly
 
@@ -371,14 +389,15 @@ final class PaginationCoordinator: ObservableObject {
                         }
                         return try await driver.executeUserQuery(query: baseQuery, rowCap: nil, parameters: parameters)
                     }
-                    let result: QueryResult
+                    var result: QueryResult
                     if isTableTab {
                         // A table tab's own reads print nothing, as on its first page.
                         result = try await rerun()
                     } else {
                         result = try await ServerOutputCapture.running(on: driver, failureOutput: failureOutput, rerun)
                     }
-                    return result.foldingUnloadedValues(lengthColumns: lengthColumns)
+                    result.foldUnloadedValues(unloadedLayout)
+                    return result
                 }
                 let fetchTime = CFAbsoluteTimeGetCurrent() - start
                 progressLog.info("[fetchAll] rows=\(result.rows.count) fetchTime=\(String(format: "%.3f", fetchTime))s")
@@ -389,6 +408,7 @@ final class PaginationCoordinator: ObservableObject {
                     exportDocuments: result.exportDocuments,
                     absentCells: result.absentCells,
                     unloadedCells: result.unloadedCells,
+                    valueTypes: result.valueTypes,
                     shape: parent.tabSessionRegistry.tableRows(for: tabId).rowShape
                 )
 
@@ -413,20 +433,22 @@ final class PaginationCoordinator: ObservableObject {
                     guard let idx = parent.tabManager.tabs.firstIndex(where: { $0.id == tabId }) else { return }
 
                     parent.mutateActiveTableRows(for: tabId) { rows in
+                        defer { rows.unreadableColumn = result.unreadableColumn }
                         if let installed = rows.install(prepared) { return installed }
                         return rows.replace(
                             rows: result.rows,
                             rowLocators: isTableTab ? result.rowLocators : nil,
                             exportDocuments: result.exportDocuments,
                             absentCells: result.absentCells,
-                            unloadedCells: result.unloadedCells
+                            unloadedCells: result.unloadedCells,
+                            valueTypes: result.valueTypes
                         )
                     }
                     parent.tabManager.mutate(at: idx) { tab in
                         tab.execution.executionTime = result.executionTime
                         tab.schemaVersion += 1
-                        tab.pagination.resetLoadMore()
-                        tab.display.activeResultSet?.isTruncated = false
+                        tab.pagination.followRead(isTruncated: result.isTruncated)
+                        tab.display.activeResultSet?.isTruncated = result.isTruncated
                         tab.display.replaceActiveServerOutput(result.serverOutput)
                     }
                     parent.toolbarState.recordQueryTiming(result.resolvedTiming, for: tabId)

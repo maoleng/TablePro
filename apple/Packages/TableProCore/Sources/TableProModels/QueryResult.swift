@@ -40,13 +40,15 @@ public struct ColumnInfo: Sendable, Identifiable {
     public let ordinalPosition: Int
     public let isAutoIncrement: Bool
     public let isGenerated: Bool
-    /// The server refuses any value written to it, beyond what `isGenerated` says: SQL Server `IDENTITY`, which
-    /// fails an UPDATE with Msg 8102, unlike a MySQL `AUTO_INCREMENT` that takes one.
+    // An identity the server always assigns (SQL Server IDENTITY, GENERATED ALWAYS), unlike a MySQL AUTO_INCREMENT.
     public let rejectsWrittenValues: Bool
     // The labels of an enum column, where the driver read them apart from the type name.
     public let allowedValues: [String]?
+    // `SELECT *` leaves the column out, as it does a MySQL INVISIBLE one.
+    public let isInvisible: Bool
+    // A statement that names the column may not find it, so only `SELECT *` is sure to read it.
+    public let isReadOnlyByStar: Bool
 
-    /// Whether the app may send a value for the column at all.
     public var isServerOwned: Bool {
         isGenerated || rejectsWrittenValues
     }
@@ -63,7 +65,9 @@ public struct ColumnInfo: Sendable, Identifiable {
         isAutoIncrement: Bool = false,
         isGenerated: Bool = false,
         rejectsWrittenValues: Bool = false,
-        allowedValues: [String]? = nil
+        allowedValues: [String]? = nil,
+        isInvisible: Bool = false,
+        isReadOnlyByStar: Bool = false
     ) {
         self.name = name
         self.typeName = typeName
@@ -77,6 +81,8 @@ public struct ColumnInfo: Sendable, Identifiable {
         self.isGenerated = isGenerated
         self.rejectsWrittenValues = rejectsWrittenValues
         self.allowedValues = allowedValues
+        self.isInvisible = isInvisible
+        self.isReadOnlyByStar = isReadOnlyByStar
     }
 
     public func withAllowedValues(_ values: [String]?) -> ColumnInfo {
@@ -84,7 +90,8 @@ public struct ColumnInfo: Sendable, Identifiable {
             name: name, typeName: typeName, isPrimaryKey: isPrimaryKey, isNullable: isNullable,
             defaultValue: defaultValue, comment: comment, characterMaxLength: characterMaxLength,
             ordinalPosition: ordinalPosition, isAutoIncrement: isAutoIncrement, isGenerated: isGenerated,
-            rejectsWrittenValues: rejectsWrittenValues, allowedValues: values
+            rejectsWrittenValues: rejectsWrittenValues, allowedValues: values, isInvisible: isInvisible,
+            isReadOnlyByStar: isReadOnlyByStar
         )
     }
 }
@@ -170,6 +177,27 @@ public struct TableInfo: Hashable, Sendable, Identifiable {
         self.dataSize = dataSize
         self.comment = comment
     }
+
+    // By the name's bytes: String equates two spellings of é a server keeps apart, Redis keys among them, so two
+    // such tables would be one selection and one browser.
+    public static func == (lhs: TableInfo, rhs: TableInfo) -> Bool {
+        lhs.name.utf8.elementsEqual(rhs.name.utf8)
+            && lhs.type == rhs.type
+            && lhs.rowCount == rhs.rowCount
+            && lhs.dataSize == rhs.dataSize
+            && lhs.comment == rhs.comment
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(nameBytes)
+        hasher.combine(type)
+        hasher.combine(rowCount)
+        hasher.combine(dataSize)
+        hasher.combine(comment)
+    }
+
+    /// The name's UTF-8 bytes, an identity for a list where `id`, a String, would merge two spellings of é.
+    public var nameBytes: Data { Data(name.utf8) }
 }
 
 public struct IndexInfo: Sendable {
@@ -309,6 +337,14 @@ public extension TableInfo {
     }
 }
 
+public extension Array where Element == ColumnInfo {
+    // An engine with no DEFAULT VALUES names one column with DEFAULT. An identity takes it, even an always one; a
+    // computed column may not.
+    var defaultsRowColumn: String? {
+        first { !$0.isGenerated }?.name
+    }
+}
+
 public extension ColumnInfo {
     init(from plugin: PluginColumnInfo, ordinalPosition: Int = 0) {
         self.init(
@@ -320,7 +356,10 @@ public extension ColumnInfo {
             comment: plugin.comment,
             ordinalPosition: ordinalPosition,
             isAutoIncrement: plugin.isIdentity,
-            isGenerated: plugin.isGenerated
+            isGenerated: plugin.isGenerated,
+            rejectsWrittenValues: plugin.identityKind == .always,
+            allowedValues: plugin.allowedValues,
+            isInvisible: plugin.isInvisible ?? false
         )
     }
 }

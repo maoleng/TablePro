@@ -47,6 +47,20 @@ namespace TablePro.Interop.Native
         internal static extern TpWindow* tablepro_cursor_fetch_lines(TpCursor* cursor, ulong first_row, uint row_count, uint first_column, uint column_count, uint max_chars);
 
         /// <summary>
+        ///  Lays out the dates, timestamps and clocks of every later window from
+        ///  `cursor` as `format` says, a `GridDateFormat` number: 0 ISO, 1 ISO
+        ///  date, 2 US long, 3 US short, 4 EU long, 5 EU short; any other is ISO.
+        ///  A cell's kind and `raw` stay as they were. A cursor starts at ISO.
+        ///
+        ///  # Safety
+        ///
+        ///  `cursor` is null or a cursor `ResultSet::open_cursor` returned and no
+        ///  one freed, used by one thread at a time.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "tablepro_cursor_set_date_format", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void tablepro_cursor_set_date_format(TpCursor* cursor, uint format);
+
+        /// <summary>
         ///  # Safety
         ///
         ///  `cursor` is null or a cursor `ResultSet::open_cursor` returned, freed
@@ -63,8 +77,8 @@ namespace TablePro.Interop.Native
         ///  token covers at least one unit.
         ///
         ///  `grammar` is 0 PostgreSQL, 1 MySQL, 2 SQLite, 3 SQL Server,
-        ///  4 ClickHouse, 5 DuckDB, 6 CQL, 7 Redis, 8 MongoDB; the last two have no
-        ///  tokens. `backslash_escapes` is 0 off, 1 on, anything else the
+        ///  4 ClickHouse, 5 DuckDB, 6 CQL, 7 Oracle, 8 Redis, 9 MongoDB; the last
+        ///  two have no tokens. `backslash_escapes` is 0 off, 1 on, anything else the
         ///  grammar's default. Null pointers, an unknown grammar or a panic
         ///  write nothing and return 0.
         ///

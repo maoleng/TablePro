@@ -14,7 +14,7 @@ use tablepro_core::meta::{
 use tablepro_core::statement::Statement;
 use tablepro_core::{
     CallOptions, CommitResolution, CommitToken, Connection, DriverError, EditorSession, EditorSessionOptions,
-    ErrorCategory, ForeignKeyInfo, LinkState, LinkWatch, LivenessPolicy, LossPhase, OwnedCalls, QueryResult,
+    ErrorCategory, ForeignKeyInfo, LinkState, LinkWatch, LivenessPolicy, LoginTimeout, LossPhase, OwnedCalls,
     ReadStatement, ResultSink, RowLimit, ServerInfo, SessionFate, StreamSummary, TimeoutPhase, WorkspaceSettings,
     WriteBatch, WriteKind, WriteLedger, WriteReport,
 };
@@ -33,8 +33,9 @@ use crate::mssql_manager::{MssqlPool, probe_timeouts, workspace_timeouts};
 use crate::mssql_pooled::MssqlPooled;
 use crate::standalone::Standalone;
 use crate::stream_read::stream;
-use crate::workspace_call::{Guard, ReadOp, count_op, query_bound_op, read_op};
+use crate::workspace_call::{Guard, ReadOp, count_op, read_op, stream_bound_op};
 use crate::write_batch::{WritePlan, atomicity, perform, precheck};
+use tablepro_core::bridged_sink;
 
 /// A workspace's link to one SQL Server: a pool of four connections
 /// behind the sidebar, the grid and every save.
@@ -134,8 +135,7 @@ impl MssqlConnection {
             Ok(value) => return Ok(value),
             Err(error) => self.endpoint.explain(error).await,
         };
-        // A save reports its outcome around what stopped it.
-        if !suspects_link(error.cause()) {
+        if !suspects_link(&error) {
             return Err(error);
         }
         let lost = match stop.progress() {
@@ -143,7 +143,7 @@ impl MssqlConnection {
             StopProgress::Delivered => false,
             StopProgress::NotSent => {
                 let checked = self.endpoint.check(self.liveness().cancel_grace).await;
-                checked.is_err_and(|failure| means_link_lost(&failure))
+                checked.is_err_and(|failure| failure.means_link_lost())
             }
         };
         if !lost {
@@ -176,28 +176,10 @@ fn bounded(options: &CallOptions, limit: Option<Duration>) -> CallOptions {
     CallOptions::new(deadline, options.cancel().clone())
 }
 
-/// A failure that may mean the route is gone rather than one statement:
-/// a lost connection, a transport error, or a timeout the server never
-/// acknowledged.
+/// A call may log in for its pool, so a login nobody answered is the
+/// route's silence too. A save reports its outcome around what stopped it.
 fn suspects_link(error: &DriverError) -> bool {
-    match error {
-        DriverError::ConnectionLost { .. } | DriverError::Transport(_) => true,
-        DriverError::Timeout {
-            server_cancelled: false,
-            phase,
-        } => matches!(
-            phase,
-            TimeoutPhase::Statement | TimeoutPhase::Probe | TimeoutPhase::Login
-        ),
-        _ => false,
-    }
-}
-
-fn means_link_lost(error: &DriverError) -> bool {
-    matches!(
-        error.category(),
-        ErrorCategory::Network | ErrorCategory::ConnectionLost | ErrorCategory::Timeout
-    )
+    error.cause().suspects_link(LoginTimeout::SuspectsLink)
 }
 
 #[async_trait]
@@ -431,14 +413,18 @@ impl Connection for MssqlConnection {
         .await
     }
 
-    async fn query_bound(
+    async fn stream_bound(
         &self,
         statement: &Statement,
         limit: RowLimit,
+        sink: &mut dyn ResultSink,
         options: CallOptions,
-    ) -> Result<QueryResult, DriverError> {
-        self.read(options, query_bound_op(statement.clone(), limit, self.guard()))
-            .await
+    ) -> Result<(), DriverError> {
+        let (statement, guard) = (statement.clone(), self.guard());
+        bridged_sink(sink, |relay| {
+            self.read(options, stream_bound_op(statement, limit, guard, relay))
+        })
+        .await
     }
 
     async fn count_rows(&self, statement: &Statement, options: CallOptions) -> Result<u64, DriverError> {
@@ -590,5 +576,23 @@ mod tests {
         }));
         assert!(!suspects_link(&DriverError::Cancelled));
         assert!(!suspects_link(&DriverError::server("Invalid object name")));
+    }
+
+    #[test]
+    fn a_login_timeout_suspects_the_link() {
+        assert!(suspects_link(&DriverError::Timeout {
+            phase: TimeoutPhase::Login,
+            server_cancelled: false
+        }));
+    }
+
+    #[test]
+    fn a_save_the_link_cut_short_suspects_it() {
+        assert!(suspects_link(&DriverError::RolledBack {
+            statement_index: 0,
+            source: Box::new(DriverError::ConnectionLost {
+                during: LossPhase::Statement
+            }),
+        }));
     }
 }

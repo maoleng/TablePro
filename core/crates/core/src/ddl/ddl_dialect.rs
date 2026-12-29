@@ -1,11 +1,16 @@
 use super::catalog_plans::{catalog_name, check_database_draft, named, refuse_drop_options, refuse_options};
+use super::ddl_sql::{foreign_key_sql, stated_index_sql};
+use super::maintenance::{MaintenanceInfo, MaintenanceOptions, MaintenanceTarget};
 use super::{
-    BuildDdlError, CatalogCapabilities, CatalogOption, ColumnCapabilities, ColumnDefinition, DatabaseDraft,
-    DdlCapabilities, DdlOperation, DdlPlan, DropDatabaseOptions, DropSchemaOptions, DropTableOptions, Permission,
-    ReferentialAction, SchemaDraft, TableChanges, TableDefinition, TableDraft, TruncateTableOptions,
+    BuildDdlError, CatalogCapabilities, CatalogOption, ColumnCapabilities, ColumnDefinition, ColumnReorder,
+    DatabaseDraft, DdlCapabilities, DdlOperation, DdlPlan, DraftColumn, DropDatabaseOptions, DropSchemaOptions,
+    DropTableOptions, DroppableObject, IndexStatement, Permission, ReferentialAction, SchemaDraft, TableChanges,
+    TableDefinition, TableDraft, TruncateTableOptions,
 };
 use crate::dialect::SqlDialect;
-use crate::meta::{IndexInfo, TableRef};
+use crate::foreign_key_info::ForeignKeyInfo;
+use crate::meta::{IndexInfo, ObjectKind, TableRef};
+use crate::write_ledger::WriteAtomicity;
 
 /// How one engine plans structure changes.
 ///
@@ -19,6 +24,13 @@ use crate::meta::{IndexInfo, TableRef};
 /// refuse, with the same reasons the structure tab shows.
 pub trait DdlDialect: Send + Sync + std::fmt::Debug {
     fn capabilities(&self) -> &DdlCapabilities;
+
+    /// Whether a failed structure change on this server is undone. It is
+    /// what the driver declares, unless a product behind the same driver
+    /// differs: CockroachDB does behind PostgreSQL's.
+    fn ddl_writes(&self, driver: WriteAtomicity) -> WriteAtomicity {
+        driver
+    }
 
     /// The dialect that quotes, binds and parses for this engine.
     fn sql_dialect(&self) -> &dyn SqlDialect;
@@ -55,10 +67,24 @@ pub trait DdlDialect: Send + Sync + std::fmt::Debug {
         &ReferentialAction::ALL
     }
 
+    // Oracle takes ON DELETE and has no ON UPDATE.
+    fn update_actions(&self) -> &'static [ReferentialAction] {
+        self.referential_actions()
+    }
+
     /// Whether a foreign key can reference a table in another schema.
     /// Where it cannot, a key is offered only the tables of its own.
     fn references_other_schemas(&self) -> bool {
         true
+    }
+
+    // One column as CREATE TABLE writes it.
+    fn column_definition(&self, _column: &DraftColumn) -> Result<String, BuildDdlError> {
+        Err(BuildDdlError::Unsupported(DdlOperation::AddColumn))
+    }
+
+    fn foreign_key_definition(&self, table: &TableRef, key: &ForeignKeyInfo) -> String {
+        foreign_key_sql(self.sql_dialect(), table, key)
     }
 
     fn plan_create_table(&self, draft: &TableDraft) -> Result<DdlPlan, BuildDdlError>;
@@ -75,6 +101,64 @@ pub trait DdlDialect: Send + Sync + std::fmt::Debug {
             "DROP TABLE {if_exists}{}{cascade}",
             self.sql_dialect().qualify(table)
         )]))
+    }
+
+    /// Drop a view, materialized view, foreign table or sequence, named by
+    /// its own keyword, which every engine with the object refuses for
+    /// another kind of the same name.
+    fn plan_drop_object(
+        &self,
+        object: DroppableObject,
+        name: &TableRef,
+        options: DropTableOptions,
+    ) -> Result<DdlPlan, BuildDdlError> {
+        let capabilities = self.catalog_capabilities();
+        if !capabilities.drops(object) {
+            return Err(BuildDdlError::Unsupported(object.operation()));
+        }
+        if options.cascade && !capabilities.drop_object_cascade {
+            return Err(BuildDdlError::Unsupported(DdlOperation::DropObjectCascade));
+        }
+        let if_exists = if options.if_exists { "IF EXISTS " } else { "" };
+        let cascade = if options.cascade { " CASCADE" } else { "" };
+        Ok(DdlPlan::from_sql([format!(
+            "DROP {} {if_exists}{}{cascade}",
+            object.keyword(),
+            self.sql_dialect().qualify(name)
+        )]))
+    }
+
+    // A function, a procedure or a trigger whose name alone says which.
+    fn plan_drop_program(
+        &self,
+        _kind: ObjectKind,
+        _name: &TableRef,
+        _if_exists: bool,
+    ) -> Result<DdlPlan, BuildDdlError> {
+        Err(BuildDdlError::Unsupported(DdlOperation::DropProgram))
+    }
+
+    // A view, and a materialized view where the engine renames one. A table is renamed by `plan_alter_table`.
+    fn plan_rename_object(&self, _kind: ObjectKind, _name: &TableRef, _to: &str) -> Result<DdlPlan, BuildDdlError> {
+        Err(BuildDdlError::Unsupported(DdlOperation::RenameObject))
+    }
+
+    // An empty comment takes the one there away.
+    fn plan_comment_on(&self, _kind: ObjectKind, _name: &TableRef, _comment: &str) -> Result<DdlPlan, BuildDdlError> {
+        Err(BuildDdlError::Unsupported(DdlOperation::SetObjectComment))
+    }
+
+    fn plan_reorder_columns(
+        &self,
+        _table: &TableDefinition,
+        _wanted: &[String],
+    ) -> Result<ColumnReorder, BuildDdlError> {
+        Err(BuildDdlError::Unsupported(DdlOperation::ReorderColumns))
+    }
+
+    // For a table whose rows came with their own numbers: the next one is after the highest.
+    fn plan_restart_identity(&self, _table: &TableDefinition) -> Result<DdlPlan, BuildDdlError> {
+        Err(BuildDdlError::Unsupported(DdlOperation::RestartIdentity))
     }
 
     /// What the engine does to whole tables, schemas and databases. The
@@ -171,14 +255,97 @@ pub trait DdlDialect: Send + Sync + std::fmt::Debug {
     /// server's own text where the engine keeps one, otherwise written
     /// from the definition.
     fn create_table_script(&self, definition: &TableDefinition) -> Result<DdlPlan, BuildDdlError> {
+        self.plan_copy_table(definition)
+    }
+
+    /// Create `definition.table` with the columns, keys and indexes the
+    /// definition has, which may have been read from another table. Each
+    /// index's own statement already names the new table
+    /// (`restated_index`).
+    fn plan_copy_table(&self, definition: &TableDefinition) -> Result<DdlPlan, BuildDdlError> {
         let mut draft = TableDraft::from_definition(definition);
-        // Keys alone lose an index's method, operator classes and storage.
-        let (stated, written): (Vec<IndexInfo>, Vec<IndexInfo>) =
-            draft.indexes.into_iter().partition(|index| index.definition.is_some());
+        let (stated, written) = stated_indexes(self.sql_dialect(), &definition.table, draft.indexes);
         draft.indexes = written;
         let mut plan = self.plan_create_table(&draft)?;
-        let stated = DdlPlan::from_sql(stated.into_iter().filter_map(|index| index.definition));
+        plan.statements.extend(DdlPlan::from_sql(stated).statements);
+        Ok(plan)
+    }
+
+    /// `plan_alter_table` for changes that copy another table's indexes.
+    /// Each one goes in as its server stated it (`restated_index`), after
+    /// the rest.
+    fn plan_copy_changes(&self, original: &TableDefinition, changes: &TableChanges) -> Result<DdlPlan, BuildDdlError> {
+        let table = changes.target(&original.table);
+        let (stated, written) = stated_indexes(self.sql_dialect(), &table, changes.added_indexes.clone());
+        let stated = DdlPlan::from_sql(stated);
+        let rest = TableChanges {
+            added_indexes: written,
+            ..changes.clone()
+        };
+        if rest.is_empty() {
+            return Ok(stated);
+        }
+        let mut plan = self.plan_alter_table(original, &rest)?;
         plan.statements.extend(stated.statements);
         Ok(plan)
     }
+
+    /// An index of another table as `table` would have it, its statement
+    /// included. `None` where the statement cannot be read: written from
+    /// its keys, the index would be a different one.
+    fn restated_index(&self, table: &TableRef, index: &IndexInfo) -> Option<IndexInfo> {
+        let dialect = self.sql_dialect();
+        let definition = match &index.definition {
+            Some(sql) => Some(IndexStatement::read(sql, dialect.grammar())?.on_table(&dialect.qualify(table))),
+            None => None,
+        };
+        Some(IndexInfo {
+            definition,
+            ..index.clone()
+        })
+    }
+
+    /// Whether CREATE TABLE takes a foreign key to a table that is not
+    /// there yet. Elsewhere the referenced table comes first.
+    fn declares_missing_parents(&self) -> bool {
+        false
+    }
+
+    /// The maintenance operations the engine offers, in the order the
+    /// app lists them. An engine that offers none lists none, and the
+    /// planner below refuses every operation.
+    fn maintenance_operations(&self) -> Vec<MaintenanceInfo> {
+        Vec::new()
+    }
+
+    /// The statements one maintenance operation runs. Refuses an
+    /// operation the engine does not offer, a target the engine has no
+    /// statement form for, and an option the operation does not take.
+    fn plan_maintenance(
+        &self,
+        operation: DdlOperation,
+        _options: &MaintenanceOptions,
+        _target: &MaintenanceTarget,
+    ) -> Result<DdlPlan, BuildDdlError> {
+        Err(BuildDdlError::Unsupported(operation))
+    }
+}
+
+/// The statements of the indexes a server stated, and the indexes only
+/// their keys are known of. Written from its keys, one of the former
+/// would lose its method, operator classes and storage.
+fn stated_indexes(
+    dialect: &dyn SqlDialect,
+    table: &TableRef,
+    indexes: Vec<IndexInfo>,
+) -> (Vec<String>, Vec<IndexInfo>) {
+    let mut stated = Vec::new();
+    let mut written = Vec::new();
+    for index in indexes {
+        match stated_index_sql(dialect, table, &index) {
+            Some(sql) => stated.push(sql),
+            None => written.push(index),
+        }
+    }
+    (stated, written)
 }

@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import TableProConnectionLibrary
 import TableProPluginKit
 
 // A registry plugin can be older than the app, and it reads a field or option it does not know as the default, which
@@ -47,6 +48,35 @@ struct DriverSettingNotSupportedError: Error, LocalizedError, Equatable {
         return nil
     }
 
+    // `driverFields` are what the driver is about to be given. One from before the setting never reads it and does what
+    // the setting is on for.
+    static func refusal(
+        for connection: DatabaseConnection,
+        driverFields: [String: String],
+        pluginType: any DriverPlugin.Type
+    ) -> DriverSettingNotSupportedError? {
+        guard let grant = connection.fileBoundGrant else { return nil }
+        let curatedFields = PluginMetadataRegistry.shared.curatedSnapshot(for: connection.type)?
+            .connection.additionalConnectionFields ?? []
+        func label(of fieldId: String) -> String {
+            curatedFields.first { $0.id == fieldId }?.label ?? fieldId
+        }
+        let typeName = connection.type.displayName
+        if let modeFieldId = grant.modeFieldId, let mode = grant.unknownMode(in: driverFields) {
+            return DriverSettingNotSupportedError(
+                setting: .option(label: label(of: modeFieldId), option: mode),
+                typeName: typeName
+            )
+        }
+        guard grant.restrictsDriver(database: connection.database, fields: driverFields),
+              !pluginType.additionalConnectionFields.contains(where: { $0.id == grant.fieldId })
+        else { return nil }
+        return DriverSettingNotSupportedError(
+            setting: .option(label: label(of: grant.fieldId), option: String(localized: "Off")),
+            typeName: typeName
+        )
+    }
+
     // A driver that declares the dropdown but not the chosen option opens another one: an older DuckDB driver opens a
     // MotherDuck row as a local file.
     private static func unofferedOption(
@@ -86,7 +116,7 @@ struct DriverSettingNotSupportedError: Error, LocalizedError, Equatable {
                 format: String(
                     localized: """
                         This connection sets %1$@, which the installed %2$@ driver does not support yet. \
-                        Update the database driver in Settings > Extensions, then connect again.
+                        Update the database driver in Settings > Plugins, then connect again.
                         """
                 ),
                 label,
@@ -97,7 +127,7 @@ struct DriverSettingNotSupportedError: Error, LocalizedError, Equatable {
                 format: String(
                     localized: """
                         This connection sets %1$@ to %2$@, which the installed %3$@ driver does not support yet. \
-                        Update the database driver in Settings > Extensions, then connect again.
+                        Update the database driver in Settings > Plugins, then connect again.
                         """
                 ),
                 label,
@@ -109,7 +139,7 @@ struct DriverSettingNotSupportedError: Error, LocalizedError, Equatable {
                 format: String(
                     localized: """
                         The installed %@ driver cannot connect through a tunnel yet. Update the database driver \
-                        in Settings > Extensions, then connect again.
+                        in Settings > Plugins, then connect again.
                         """
                 ),
                 typeName

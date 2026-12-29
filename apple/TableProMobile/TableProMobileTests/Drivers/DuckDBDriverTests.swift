@@ -57,7 +57,9 @@ struct DuckDBDriverFileTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let attached = directory.appendingPathComponent("side.duckdb")
 
-        let driver = DuckDBBackedDriver(source: .file(directory.appendingPathComponent("cube.duckdb")), openMode: .createNew)
+        let driver = DuckDBBackedDriver(
+            source: .file(directory.appendingPathComponent("cube.duckdb")), openMode: .createNew, allowsFileAccess: true
+        )
         try await driver.connect()
         _ = try await driver.execute(query: "CREATE TABLE facts (id INTEGER)")
         _ = try await driver.execute(query: "ATTACH '\(attached.path)' AS side")
@@ -352,6 +354,60 @@ struct DuckDBDriverSessionTests {
 }
 
 struct DuckDBDriverCatalogTests {
+    @Test("A generated column is reported as one, without its expression as a default, and an insert leaves it out")
+    func generatedColumnsAreNotWritten() async throws {
+        let driver = try await connectedDuckDB()
+        _ = try await driver.execute(query: """
+            CREATE TABLE g (a INTEGER PRIMARY KEY, b VARCHAR DEFAULT 'x', twice INTEGER GENERATED ALWAYS AS (a * 2))
+            """)
+        let columns = try await driver.fetchColumns(table: "g", schema: nil)
+        let writable = columns.filter { !$0.isGenerated }.map(\.name)
+        let insert = try #require(SQLBuilder.buildInsert(
+            table: "g", schema: nil, type: .duckdb, driver: driver, columns: writable, values: ["4", "y"]
+        ))
+        try await driver.executeWrite([insert])
+        let rows = try await driver.execute(query: "SELECT a, b, twice FROM g").rows
+        try await driver.disconnect()
+
+        #expect(columns.map(\.isGenerated) == [false, false, true])
+        #expect(columns.map(\.defaultValue) == [nil, "'x'", nil])
+        #expect(rows == [["4", "y", "8"]])
+    }
+
+    @Test("A table with a generated column is created again as DuckDB wrote it")
+    func generatedColumnIsWrittenBack() throws {
+        let statements = try #require(duckdbCreateTableStatements(
+            definition: PluginCreateTableDefinition(tableName: "g", columns: [
+                PluginColumnDefinition(name: "a", dataType: "INTEGER", isNullable: false, isPrimaryKey: true),
+                PluginColumnDefinition(
+                    name: "twice", dataType: "INTEGER", generationExpression: "(a * 2)", generationKind: .virtual
+                ),
+            ]),
+            schema: "main",
+            quote: DuckDBSchemaQueries.quoteIdentifier
+        ))
+        #expect(statements.first?.contains(#""twice" INTEGER GENERATED ALWAYS AS ((a * 2))"#) == true)
+    }
+
+    @Test("A change to what a column is generated from is refused whole, not written without it")
+    func generationExpressionChangeIsRefused() {
+        let driver = DuckDBPluginDriver(config: DriverConnectionConfig(
+            host: "", port: 0, username: "", password: "", database: ":memory:"
+        ))
+        func column(_ expression: String?, comment: String? = nil) -> PluginColumnDefinition {
+            PluginColumnDefinition(
+                name: "twice", dataType: "INTEGER", comment: comment,
+                generationExpression: expression, generationKind: expression == nil ? nil : .virtual
+            )
+        }
+        func statements(from old: PluginColumnDefinition, to new: PluginColumnDefinition) -> [String]? {
+            driver.generateModifyColumnStatements(table: "g", schema: "main", oldColumn: old, newColumn: new)
+        }
+        #expect(statements(from: column("a * 2"), to: column("a * 3", comment: "x")) == nil)
+        #expect(statements(from: column(nil), to: column("a * 2", comment: "x")) == nil)
+        #expect(statements(from: column("a * 2"), to: column("a * 2", comment: "x"))?.count == 1)
+    }
+
     @Test("Tables and columns list with their keys and nullability")
     func fetchTablesAndColumns() async throws {
         let driver = try await connectedDuckDB()
@@ -384,6 +440,80 @@ struct DuckDBDriverCatalogTests {
         #expect(current == "side")
         #expect(tables.map(\.name) == ["only_here"])
         #expect(read.rows == [["0"]])
+    }
+
+    @Test("A database switch lands in the attached database, past a schema of its name in the open one")
+    func switchDatabasePastASchemaOfItsName() async throws {
+        let directory = try scratchDirectory("duckdb-switch")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let attached = directory.appendingPathComponent("side.duckdb")
+
+        let driver = DuckDBBackedDriver(
+            source: .file(directory.appendingPathComponent("cube.duckdb")), openMode: .createNew, allowsFileAccess: true
+        )
+        try await driver.connect()
+        _ = try await driver.execute(query: "CREATE SCHEMA side")
+        _ = try await driver.execute(query: "CREATE TABLE cube.side.facts (id INTEGER)")
+        _ = try await driver.execute(query: "ATTACH '\(attached.path)' AS side")
+        _ = try await driver.execute(query: "CREATE TABLE side.main.facts (id INTEGER)")
+        try await driver.switchDatabase(to: "side")
+        _ = try await driver.execute(query: "INSERT INTO facts VALUES (1)")
+        let counts = try await driver.execute(
+            query: "SELECT (SELECT count(*) FROM side.main.facts), (SELECT count(*) FROM cube.side.facts)"
+        )
+        let current = driver.currentSchema
+        try await driver.disconnect()
+
+        #expect(current == "main")
+        #expect(counts.rows == [["1", "0"]])
+    }
+
+    @Test("A database switch to a name that is only a schema fails and leaves the session where it was")
+    func switchDatabaseToASchemaName() async throws {
+        let driver = try await connectedDuckDB()
+        _ = try await driver.execute(query: "CREATE SCHEMA side")
+        _ = try await driver.execute(query: "CREATE SCHEMA other")
+        _ = try await driver.execute(query: "CREATE TABLE other.only_here (x INTEGER)")
+        try await driver.switchSchema(to: "other")
+        await #expect(throws: (any Error).self) { try await driver.switchDatabase(to: "side") }
+        let read = try await driver.execute(query: "SELECT count(*) FROM only_here")
+        let current = driver.currentSchema
+        try await driver.disconnect()
+
+        #expect(current == "other")
+        #expect(read.rows == [["0"]])
+    }
+}
+
+struct DuckDBPositionParserTests {
+    private static func position(_ searchPath: String, schema: String = "main") -> [String?] {
+        let position = DuckDBPositionParser.parse(settings: ["search_path": searchPath, "schema": schema])
+        return [position.catalog, position.schema]
+    }
+
+    @Test("The first entry of the search path is the catalog and schema the session is on")
+    func plainNames() {
+        #expect(Self.position("payroll.main,system.main") == ["payroll", "main"])
+        #expect(Self.position("") == [nil, "main"])
+    }
+
+    @Test("A one-part entry is a schema, never the catalog a switch asked for")
+    func schemaOnly() {
+        #expect(Self.position("payroll", schema: "payroll") == [nil, "payroll"])
+        #expect(Self.position("\"a.b\"", schema: "a.b") == [nil, "a.b"])
+    }
+
+    @Test("A name DuckDB quotes reads as the name, with its dots, commas and quotes")
+    func quotedNames() {
+        #expect(Self.position("\"a.b\".main") == ["a.b", "main"])
+        #expect(Self.position("\"c,d\".\"s.t\",system.main", schema: "s.t") == ["c,d", "s.t"])
+        #expect(Self.position("\"q\"\"x\".main") == ["q\"x", "main"])
+    }
+
+    @Test("A space DuckDB reports unquoted belongs to the name")
+    func spacesInNames() {
+        #expect(Self.position("memory.a ", schema: "a ") == ["memory", "a "])
+        #expect(Self.position(" other.main") == [" other", "main"])
     }
 }
 
@@ -718,11 +848,8 @@ struct DuckDBDeepExpressionTests {
         #expect(lowering?.localizedDescription.contains("external threads") == true)
     }
 
-    @Test(
-        "An import whose statements raise the count and lock the configuration leaves the threads to the app",
-        .timeLimit(.minutes(1))
-    )
-    func importThatLocksIsTakenOver() async throws {
+    @Test("An import whose statements raise the count leaves the threads to the app", .timeLimit(.minutes(1)))
+    func importThatRaisesIsTakenOver() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("duckdb-deep-import-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -730,7 +857,7 @@ struct DuckDBDeepExpressionTests {
         let folder = directory.appendingPathComponent("export", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let raised = String(ProcessInfo.processInfo.processorCount + 40)
-        try "SET threads = \(raised);\nSET lock_configuration = true;\n".write(
+        try "SET threads = \(raised);\n".write(
             to: folder.appendingPathComponent("schema.sql"), atomically: true, encoding: .utf8
         )
         try "".write(to: folder.appendingPathComponent("load.sql"), atomically: true, encoding: .utf8)
@@ -747,7 +874,7 @@ struct DuckDBDeepExpressionTests {
         #expect(counts == [[raised, raised]])
     }
 
-    @Test("A locked configuration keeps DuckDB's tasks on threads with its stack")
+    @Test("The configuration the open locked keeps DuckDB's tasks on threads with its stack")
     func lockedConfigurationKeepsTheThreads() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("duckdb-deep-locked-\(UUID().uuidString)", isDirectory: true)
@@ -755,7 +882,7 @@ struct DuckDBDeepExpressionTests {
         let file = try await deepFile(in: directory)
 
         let driver = try await connectedDuckDB()
-        _ = try await driver.execute(query: "SET lock_configuration = true")
+        let locked = try await driver.execute(query: "SELECT current_setting('lock_configuration')").rows
         for _ in 0..<20 {
             _ = try await driver.execute(query: "ATTACH '\(file.path)' AS deep (READ_ONLY)")
             _ = try await driver.execute(query: "DETACH deep")
@@ -764,6 +891,7 @@ struct DuckDBDeepExpressionTests {
         try await driver.disconnect()
 
         let all = String(ProcessInfo.processInfo.processorCount)
+        #expect(locked == [["true"]])
         #expect(counts == [[all, all]])
     }
 

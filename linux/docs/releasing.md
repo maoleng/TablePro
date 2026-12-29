@@ -19,14 +19,18 @@ A repository admin does these once. The workflow's header names the same secrets
 2. **Launchpad**, signed in as the maintainer whose account will hold the key:
    1. Add the fingerprint at [OpenPGP keys](https://launchpad.net/~/+editpgpkeys) and open the link in the encrypted mail Launchpad sends. Launchpad mails a failed build to the owner of the key that signed the upload, so that account's mail has to reach someone.
    2. [Register a team](https://launchpad.net/people/+newteam) named `tablepro`, with that account a member.
-   3. On the team's page, Create a new PPA twice: URL `tablepro`, display name `TablePro`, and URL `tablepro-beta`, display name `TablePro beta`. In the beta one's description, tell testers to add `ppa:tablepro/tablepro` as well.
-   4. On each PPA, Edit PPA dependencies: add `~rust-toolchain/ubuntu/staging`. Change details: under Processors, amd64 and arm64, and turn on Build debug symbols and Publish debug symbols.
+   3. On the team's page, Create a new PPA three times: URL `tablepro`, display name `TablePro`; URL `tablepro-beta`, display name `TablePro beta`; and URL `zig`, display name `TablePro Zig`. In the beta one's description, tell testers to add `ppa:tablepro/tablepro` as well.
+   4. On each PPA, Change details: under Processors, amd64 and arm64. On `tablepro` and `tablepro-beta`, also turn on Build debug symbols and Publish debug symbols, and under Edit PPA dependencies add `~rust-toolchain/ubuntu/staging` and `~tablepro/ubuntu/zig`.
 3. **COPR**:
    1. A COPR group is a Fedora Accounts group, which only Fedora Infrastructure creates: [open a ticket](https://forge.fedoraproject.org/infra/tickets/issues/new) asking for the group `tablepro`, then add the maintainers at [Fedora Accounts](https://accounts.fedoraproject.org).
    2. Sign out of COPR and in again, so it reads the group, and choose Activate this group on [My groups](https://copr.fedorainfracloud.org/groups/list/my).
    3. With `copr-cli` and the API token from [COPR's API page](https://copr.fedorainfracloud.org/api/) in `~/.config/copr`, from the repository root:
 
       ```sh
+      copr-cli create @tablepro/zig \
+          --chroot fedora-44-x86_64 --chroot fedora-44-aarch64 \
+          --chroot fedora-45-x86_64 --chroot fedora-45-aarch64 \
+          --follow-fedora-branching on
       for project in tablepro tablepro-beta; do
           copr-cli create "@tablepro/$project" \
               --chroot fedora-44-x86_64 --chroot fedora-44-aarch64 \
@@ -35,7 +39,8 @@ A repository admin does these once. The workflow's header names the same secrets
           copr-cli add-package-custom "@tablepro/$project" --name tablepro --webhook-rebuild on --timeout 36000 \
               --script linux/build-aux/rpm/copr-sources.sh --script-builddeps 'curl rpmdevtools'
           for chroot in fedora-44-x86_64 fedora-44-aarch64 fedora-45-x86_64 fedora-45-aarch64; do
-              copr-cli edit-chroot "@tablepro/$project/$chroot" --rpmbuild-without check
+              copr-cli edit-chroot "@tablepro/$project/$chroot" --rpmbuild-without check \
+                  --repos 'copr://@tablepro/zig'
           done
       done
       ```
@@ -43,6 +48,7 @@ A repository admin does these once. The workflow's header names the same secrets
       COPR builds without `%check`: the release dry run already runs it with this spec on the same Fedora versions and architectures. A chroot that Fedora branching adds needs the same `edit-chroot`.
 
    4. In each project's Settings, tell `tablepro-beta`'s users under Instructions to enable `@tablepro/tablepro` as well, and turn on build failure emails for the admins. Integrations shows the custom webhook URL; add the package name to it: `https://copr.fedorainfracloud.org/webhooks/custom/<id>/<uuid>/tablepro/`.
+   5. Publish [the Zig packages](#the-zig-packages) to the PPA and COPR. Neither builds TablePro without them.
 4. **The Flatpak repository**, in the Cloudflare account that holds the `tablepro.app` zone:
    1. **R2**: under R2 Object Storage, create the bucket `tablepro-flatpak`. Leave its `r2.dev` public URL off.
    2. **The domain**: in the bucket's Settings, under Custom Domains, connect `flatpak.tablepro.app`. Cloudflare adds the DNS record. The release job uploads `repo/` and `beta-repo/` there.
@@ -118,6 +124,7 @@ Before announcing a beta, run this on normal GNOME and Plasma desktop sessions w
 - [ ] Open About's help link in the default browser. Complete an export with the window in the background and check its notification and return to the app.
 - [ ] Connect to a network database and a local database. Check a local socket where supported, and an SSH tunnel through the host agent. Run a read and a test write, then reconnect.
 - [ ] In a disposable desktop session with a required portal backend absent, check the error and recover using [Flatpak connections](troubleshooting.md#flatpak-connections). Restore the backend and repeat the affected secret, chooser or link flow. Record the missing interface and recovery result. Do not disable host security controls to make a check pass.
+- [ ] With a company server whose certificate comes from a private CA installed on the host, sign in from the host build and from the Flatpak bundle, and record whether the Flatpak trusts it ([ADR 0051](decisions/0051-company-server-sign-in-and-the-policy-file.md), Trust). Install `app.tablepro.TablePro.Policy` as [the policy extension](decisions/0051-company-server-sign-in-and-the-policy-file.md#the-policy-file) with `AccountServerURL` and `AllowOtherAccountServers: false`, relaunch, and check that Preferences > Account names the server; then make the file group-writable and check that the page says the policy could not be read.
 - [ ] If an earlier beta exists, update it through its origin and repeat launch and secret reload. If a stable branch exists, switch to it and back using [README, Betas](../README.md#betas). Check saved connections and drafts after each switch. Record unavailable earlier versions as not applicable, with the reason.
 
 For a replacement beta, also record the old and new versions and the result of the user recovery path below. A failed or unrun check remains a release gate.
@@ -160,6 +167,27 @@ Prefer the corrected beta through the same install source in [README, Install](.
 
 If the notice offers an earlier tested version, link its exact release and package instructions. Disabling a beta PPA or COPR project does not uninstall or downgrade its package. Switching Flatpak branches does not restore older data. Follow [After a downgrade](troubleshooting.md#after-a-downgrade) for newer-format refusals and restoration, keeping the newer files aside. The maintainer must test that path with the affected versions before recommending it.
 
+## The Zig packages
+
+The .deb and .rpm build the terminal with `zig0.17`, the Zig 0.17 that libghostty-vt builds with ([ADR 0056](decisions/0056-the-deb-and-rpm-take-zig-from-a-zig0-17-package-of-our-own.md)), from `ppa:tablepro/zig` and the COPR project `@tablepro/zig`. `.github/workflows/linux-zig-packages.yml` builds, tests and keeps it as artifacts, and publishes nothing. A maintainer publishes it for each new Zig, Ubuntu series and Fedora release, from the run of the pull request that adds it, once that run's Zig jobs pass. `linux-packages.yml` builds with the published Zig, so its jobs fail in that pull request until then: rerun them after.
+
+1. **PPA**: download the run's `linux-zig-source-package` artifact, then for each series that lacks this version sign and upload its source package with the PPA key. Launchpad rejects a version it already has:
+
+   ```sh
+   debsign -k <fingerprint> zig0.17_0.17.1-0ppa1~26.04_source.changes
+   dput ppa:tablepro/zig zig0.17_0.17.1-0ppa1~26.04_source.changes
+   ```
+
+2. **COPR**: build the run's source RPM, from any `linux-zig-rpm-<fedora>-X64` artifact:
+
+   ```sh
+   copr-cli build @tablepro/zig zig0.17-0.17.1-1.*.src.rpm
+   ```
+
+   For a new Fedora release, add `--chroot` for each of its chroots.
+
+A new Zig changes `build-aux/zig/zig.lock`, the spec's `Version` and `%changelog`, and for a new minor the package's name; `test_zig_packages.py` checks them against `ghostty-vt.lock`.
+
 ## A future Flathub submission
 
 [ADR 0041, Context](decisions/0041-beta-repositories-and-release-packages.md#context) amends the older permission-policy history in ADRs 0008 and 0018. Passing the linter is not permission approval. A maintainer writes the manifest and submission by hand, discloses AI-assisted material as required, and obtains Flathub's permission review under its [current requirements](https://docs.flathub.org/docs/for-app-authors/requirements). A new app enters stable before it can use Flathub beta.
@@ -175,9 +203,9 @@ Our existing installs keep their TablePro origin. Adding Flathub or changing the
 
 ## Release criteria
 
-What has to hold before 0.1.0, for a user on GNOME 50 with Ubuntu 26.04 or Fedora 44, and where each stands on 2026-11-08:
+What has to hold before 0.1.0, for a user on GNOME 50 with Ubuntu 26.04 or Fedora 44, and where each stands on 2026-12-15:
 
-beta.3 passed all seven items of the [installed-bundle smoke pass](#installed-bundle-smoke-pass) on Fedora 44 GNOME 50.6 and Fedora 44 KDE Plasma 6.8.2. The [record on #4089](https://github.com/TableProApp/TablePro/pull/4089#issuecomment-6713150474) includes the beta.1 to beta.3 Flatpak update on both desktops and the known issues. This does not close the manual accessibility pass or the week of daily use below.
+beta.3 passed all seven items of the [installed-bundle smoke pass](#installed-bundle-smoke-pass) on Fedora 44 GNOME 50.6 and Fedora 44 KDE Plasma 6.8.2. The [record on #4089](https://github.com/TableProApp/TablePro/pull/4089#issuecomment-6713150474) includes the beta.1 to beta.3 Flatpak update on both desktops and the known issues. The maintainer finished the manual accessibility pass and the week of daily use by 2026-12-15.
 
 | # | The user | Holds today | Still needed |
 |---|---|---|---|
@@ -188,9 +216,9 @@ beta.3 passed all seven items of the [installed-bundle smoke pass](#installed-bu
 | 5 | Edits data in place, and the changes commit correctly even when the connection or the app misbehaves | Write, row guard and commit resolution conformance on every engine, with the fault fakes and the grid save Docker test. `kill_during_save` kills TablePro halfway through a SQLite save: the file keeps none of it, and the next launch restores the session with its history, settings and saved tabs. A save into a SQLite file another program holds locked fails as `Busy(FileLocked)`, which says another program or an editor tab holds the file's lock, and leaves the file as it was whether the lock shows at `BEGIN IMMEDIATE` or at the `COMMIT` | Nothing |
 | 6 | Trusts the app with credentials: TLS, SSH tunnels, no password in plain text | Each engine's own client TLS default, Verify full one choice away, the TLS conformance suite, the Secret Service, and statement logging silenced | Nothing. In place of an outside review, a security review by a model other than the one that wrote the code covered every Linux and core surface in `.oss-scanner/threat_model.md` on the release candidate before 0.1.0-beta.1, and its confirmed findings are fixed |
 | 7 | Recovers when the network drops or the database restarts | Health monitoring, backoff and replay rules with their tests, a stopped container in the liveness tests, and a session test that restarts PostgreSQL: the read in flight runs again, the save in flight does not and leaves no row | Nothing |
-| 8 | Works with a screen reader, the keyboard alone and larger text | Label audits of the picker, the connect pages, the workspace, the connect dialog and preferences, labelled cells and real-key tests. Sorting from the cell menu, named filter fields and cell editors, focus handed on when a control hides, and announced query results and errors. Columns move and resize from the keyboard, and a column sized by a key or a header drag draws at that width, also when it comes back. The ER diagram's tables are focusable list items that name their columns and joins | R-10 in the [roadmap](../../ROADMAP.md#linux-010) |
+| 8 | Works with a screen reader, the keyboard alone and larger text | Label audits of the picker, the connect pages, the workspace, the connect dialog and preferences, labelled cells and real-key tests. Sorting from the cell menu, named filter fields and cell editors, focus handed on when a control hides, and announced query results and errors. Columns move and resize from the keyboard, and a column sized by a key or a header drag draws at that width, also when it comes back. The ER diagram's tables are focusable list items that name their columns and joins. The maintainer's manual pass with Orca, the keyboard alone, High Contrast, 1.5x text and a right-to-left locale, done by 2026-12-15 | Nothing |
 | 9 | Sees no message that cannot be translated, even while only English ships | Every string the app writes is in the template. Core errors carry values the app words itself: CSV import, cell and JSON parsing, type and default syntax, the keyring, certificate files, unsupported features, the SSH host, username and jump host checks, a failed write of the saved connections, the SSH runtime directory checks, ssh's exit status, and an ssh that would not start. A panic, an export encoder failure, an SSH failure with no sentence of its own and a TLS failure the app does not classify show the app's words and log the detail | Nothing |
-| 10 | Uses the app daily for a week without an unrecoverable failure | Nothing yet | A dated week of daily use |
+| 10 | Uses the app daily for a week without an unrecoverable failure | The maintainer's week of daily use, done by 2026-12-15 | Nothing |
 | 11 | Works with a database of many schemas or tables, such as one schema per tenant, without the sidebar or completion freezing | The large-catalog case on PostgreSQL with 100 schemas of 500 tables and MySQL with one database of 50,000: the sidebar's first listing, its search a key at a time, and completion after `FROM `, a key typed into it and after a schema's dot each have a time bound, none may stall the main loop past 100 ms, and the catalog has a bound on resident peak growth ([testing.md](testing.md#large-catalog-case)) | Nothing |
 
 ## The first release
@@ -232,4 +260,4 @@ The next version's release commit sets `Release` back to 1.
 
 ## Downgrades
 
-A build refuses a file in a storage format newer than its own and never writes over it; a file in a format it knows it reads and writes, whichever release wrote it. Before the first write in a newer format, a build keeps a copy of the older file beside it ([storage.md](storage.md#copies-before-a-format-upgrade)). [troubleshooting.md](troubleshooting.md#after-a-downgrade) tells users what they see and how to put a copy back.
+A build refuses a file in a storage format newer than its own and never writes over it; a file in a format it knows it reads and writes, whichever release wrote it. Before the first write in a newer format, a build keeps a copy of the older file beside it ([core/docs/storage.md](../../core/docs/storage.md#copies-before-a-format-upgrade)). [troubleshooting.md](troubleshooting.md#after-a-downgrade) tells users what they see and how to put a copy back.

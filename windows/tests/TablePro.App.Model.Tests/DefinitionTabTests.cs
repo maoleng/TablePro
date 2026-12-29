@@ -216,6 +216,11 @@ internal sealed class DefinitionSession : ITabSession
 
     public bool IsReadOnly => false;
 
+    public bool SpeaksSql => true;
+
+    public GridCopy CopyInClause(ResultSet rows, IReadOnlyList<long> places, int column) =>
+        throw new NotSupportedException();
+
     public async Task<ObjectSource?> GetObjectDefinitionAsync(ObjectEntry entry, CancellationToken cancellationToken)
     {
         Reads.Add(entry);
@@ -236,6 +241,8 @@ internal sealed class DefinitionSession : ITabSession
     public DatabaseLayout Layout => DatabaseLayout.OneDatabase;
 
     public string? Database => null;
+
+    public ServerIdentity? Server => null;
 
     public Task<ITabEditor> OpenEditorAsync(string? database, CancellationToken cancellationToken) =>
         throw new NotSupportedException();
@@ -274,7 +281,24 @@ internal sealed class DefinitionSession : ITabSession
     public Task<ITableKeys> ReadTableKeysAsync(TableName table, CancellationToken cancellationToken) =>
         throw new NotSupportedException();
 
+    public Task<ITableDesigner> OpenTableDesignerAsync(
+        TableName? table,
+        string? schema,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException();
+
+    public Task<IReadOnlyList<ObjectEntry>> GetObjectsAsync(ObjectScope scope, CancellationToken cancellationToken) =>
+        throw new NotSupportedException();
+
+    public Task<SchemaDiagram> ReadDiagramAsync(
+        string? schema,
+        IProgress<DiagramReadProgress>? progress,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException();
+
     public RunGate GateRun(string sql) => throw new NotSupportedException();
+
+    public ScriptPlan PlanScript(string sql) => throw new NotSupportedException();
 
     public Range? StatementAt(string sql, int caret) => throw new NotSupportedException();
 

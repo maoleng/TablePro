@@ -3,18 +3,24 @@ use std::time::Instant;
 
 use tablepro_core::browse::{
     ExportFields, ExportRequest, PageRequest, PagingMode, SortKey, build_count, build_page, build_view_sql,
-    paging_mode, read_page,
+    paging_mode, stream_page,
 };
 use tablepro_core::dialect::DatabaseLayout;
 use tablepro_core::filter::FilterSet;
-use tablepro_core::meta::{ObjectInfo, ObjectScope, PagePosition, RowCountEstimate, RowIdentity, TableRef};
+use tablepro_core::meta::{ObjectInfo, ObjectScope, PagePosition, RowCountEstimate, RowIdentity, TableInfo, TableRef};
+use tablepro_core::sql_syntax::completion::CatalogAnswer;
 use tablepro_core::sql_syntax::{SortReference, sort_reference, with_order_by};
 use tablepro_core::{
-    ByteLimit, CallOptions, ColumnInfo, EditorSessionOptions, QueryResult, ResultEvent, ResultSink, Truncation,
+    ByteLimit, ByteLimitSink, CallOptions, ColumnInfo, ConnectionWarning, DriverError, EditorSession,
+    EditorSessionOptions, FileEndpoint, LossPhase, ResultEvent, ResultSink, ServerInfo, SinkFlow,
 };
 use tablepro_session::completion::read_catalog;
 use tablepro_session::runtime::{Tasks, catch_panic};
-use tablepro_session::{FailureCause, MonitorSignal, OperationError, OperationKind, Session, SessionHealth};
+use tablepro_session::{
+    FailureCause, MonitorSignal, OperationError, OperationKind, Reachability, Session, SessionHealth,
+};
+use tablepro_storage::SavedQueries;
+use tablepro_storage::saved_queries::{SavedQuery, offered_snippets};
 use tokio_util::sync::CancellationToken;
 
 use crate::cancel_token::{CancelToken, token};
@@ -22,15 +28,18 @@ use crate::catalog::{ColumnEntry, ObjectEntry, ObjectKindTag, ObjectScopeArg, Sc
 use crate::completion::{CompletionList, CompletionRequest, catalog_home};
 use crate::definition::ObjectSource;
 use crate::editor::QueryEditor;
-use crate::error::{BoxedErrorInfo, CoreError};
+use crate::error::{CoreError, ErrorInfo};
 use crate::filter::{self, FilterChoices, TableFilterArg};
 use crate::key_read::KeyReader;
 use crate::library::SafeModeTag;
-use crate::results::ResultSet;
+use crate::plan::ExplainVariantInfo;
+use crate::results::{GridCopy, ResultSet, copy_as_insert, copy_as_values, copy_in_clause};
 use crate::row_edits::TableEditor;
 use crate::run::{QueryRun, RunListener, RunOutcome, RunSink, RunState, TransactionStateTag};
 use crate::runtime::on_runtime;
 use crate::safe_mode_gate::{self, RunGate};
+use crate::saved_queries::SavedQueryStore;
+use crate::script::{self, ScriptPlanInfo};
 use crate::statement_at::{self, StatementSpan};
 use crate::structure::{self, TableStructure};
 
@@ -113,6 +122,26 @@ impl From<DatabaseLayout> for DatabaseLayoutTag {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ConnectionWarningTag {
+    // The file is not encrypted, so the key given for it protects nothing.
+    EncryptionKeyNotUsed,
+    // The server took the connection without TLS, which the mode allows.
+    TlsNotUsed,
+    // None where the server gave no number.
+    PasswordExpires { days: Option<u32> },
+}
+
+impl From<ConnectionWarning> for ConnectionWarningTag {
+    fn from(warning: ConnectionWarning) -> Self {
+        match warning {
+            ConnectionWarning::EncryptionKeyNotUsed => Self::EncryptionKeyNotUsed,
+            ConnectionWarning::TlsNotUsed => Self::TlsNotUsed,
+            ConnectionWarning::PasswordExpires { days } => Self::PasswordExpires { days },
+        }
+    }
+}
+
 impl std::fmt::Debug for TablePageRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TablePageRead")
@@ -141,12 +170,55 @@ pub struct TableInfoRecord {
     pub total_bytes: Option<u64>,
 }
 
+impl TableInfoRecord {
+    pub(crate) fn new(rows: RowCountEstimate, info: TableInfo) -> Self {
+        Self {
+            rows: rows.into(),
+            comment: info.comment,
+            data_bytes: info.data_bytes,
+            index_bytes: info.index_bytes,
+            total_bytes: info.total_bytes,
+        }
+    }
+}
+
 impl From<RowCountEstimate> for RowEstimate {
     fn from(estimate: RowCountEstimate) -> Self {
         match estimate {
             RowCountEstimate::Exact(rows) => Self::Exact { rows },
             RowCountEstimate::Approximate(rows) => Self::Approximate { rows },
             RowCountEstimate::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ServerKind {
+    Server,
+    // The engine runs in this process, as SQLite and a DuckDB file do, so the version is the library's.
+    Library,
+}
+
+// The server a session reached, as a person reads it: the product and its release, with the full report when it
+// says more than the release. The version is None when the server did not say.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ServerIdentity {
+    pub product: String,
+    pub version: Option<String>,
+    pub report: Option<String>,
+    pub kind: ServerKind,
+}
+
+impl From<&ServerInfo> for ServerIdentity {
+    fn from(server: &ServerInfo) -> Self {
+        Self {
+            product: server.product.clone(),
+            version: Some(server.release.clone()).filter(|release| !release.trim().is_empty()),
+            report: server.report().map(str::to_owned),
+            kind: match server.in_process {
+                true => ServerKind::Library,
+                false => ServerKind::Server,
+            },
         }
     }
 }
@@ -162,7 +234,7 @@ pub enum SessionHealthTag {
     Offline,
     Failed {
         cause: FailureCauseTag,
-        reason: Option<BoxedErrorInfo>,
+        reason: Option<Box<ErrorInfo>>,
     },
 }
 
@@ -213,6 +285,16 @@ impl DatabaseSession {
 
     pub fn read_only(&self) -> bool {
         self.session.read_only()
+    }
+
+    // The file the session opened, which a connection edited since may no longer name. None for a server.
+    pub fn file_path(&self) -> Option<String> {
+        self.session.file().map(|file| file.path().display().to_string())
+    }
+
+    // Whether the session opened with access to files outside its database, whatever was saved since.
+    pub fn allows_file_access(&self) -> bool {
+        self.session.file().is_some_and(FileEndpoint::allows_file_access)
     }
 
     pub async fn schemas(&self, cancel: Option<Arc<CancelToken>>) -> Result<Vec<SchemaEntry>, CoreError> {
@@ -405,13 +487,7 @@ impl DatabaseSession {
                     }
                 })
                 .await?;
-            Ok(TableInfoRecord {
-                rows: RowEstimate::from(estimate),
-                comment: info.comment,
-                data_bytes: info.data_bytes,
-                index_bytes: info.index_bytes,
-                total_bytes: info.total_bytes,
-            })
+            Ok(TableInfoRecord::new(estimate, info))
         })
         .await
     }
@@ -503,9 +579,26 @@ impl DatabaseSession {
         .await
     }
 
-    // Connects again now, which is also the only way out of a failed health.
+    // Connects again now, which is also the only way out of a failed health. An open transaction is lost.
     pub fn reconnect(&self) {
         self.session.signal(MonitorSignal::RetryNow);
+    }
+
+    // For an app that comes back or changes networks: a connection that answers is left alone with its open
+    // transaction, and one that is gone is dialled again. What it finds comes through `health_change`. A server that
+    // suspends when idle is not woken for it: its next statement finds a lost connection.
+    pub fn check_connection(&self) {
+        self.session.check_connection();
+    }
+
+    // Whether the device has a network. Without one a lost session waits instead of dialling, and dials at once when
+    // it is back; one still up stays up. A server on this device is never offline.
+    pub fn reachability(&self, reachable: bool) {
+        self.session.report_reachability(if reachable {
+            Reachability::Reachable
+        } else {
+            Reachability::Unreachable
+        });
     }
 
     // None when the statement cannot run again or the engine can order by neither name nor position.
@@ -535,27 +628,104 @@ impl DatabaseSession {
         safe_mode_gate::gate(&sql, self.session.grammar(), self.session.safe_mode())
     }
 
+    /// The plans the connected server gives, in menu order. Empty for an
+    /// engine without query-plan support.
+    pub fn explain_variants(&self) -> Vec<ExplainVariantInfo> {
+        self.session
+            .explain_variants()
+            .iter()
+            .map(ExplainVariantInfo::from)
+            .collect()
+    }
+
+    // What Safe Mode does to the plan `QueryEditor::explain` makes of `statement` with the engine's variant `variant_id`.
+    pub fn gate_explain(&self, statement: String, variant_id: String) -> RunGate {
+        let variant = crate::editor::variant_of(self.session.explain_variants(), &variant_id);
+        let grammar = self.session.grammar();
+        let statement = crate::editor::explained_text(&statement, variant, grammar);
+        safe_mode_gate::gate_explain(statement, variant, grammar, self.session.safe_mode())
+    }
+
+    // The batches Run All sends with `QueryEditor::run_script`, each judged by Safe Mode at the session's level now.
+    pub fn plan_script(&self, sql: String) -> ScriptPlanInfo {
+        script::plan(&sql, self.session.grammar(), self.session.safe_mode())
+    }
+
     // `caret` and the span count UTF-16 units. Split by the grammar `gate_run` and the driver read the text with.
     pub fn statement_at(&self, sql: String, caret: u32) -> Option<StatementSpan> {
         statement_at::statement_at(&sql, caret, self.session.grammar())
     }
 
+    // `rows` of `result` under `columns` as INSERT statements for the connected engine, into `schema`.`table`.
+    pub fn copy_result_as_insert(
+        &self,
+        result: Arc<ResultSet>,
+        rows: Vec<u64>,
+        columns: Vec<u32>,
+        schema: Option<String>,
+        table: String,
+    ) -> Result<GridCopy, CoreError> {
+        let dialect = self.session.current_dialect().ok_or_else(not_connected)?;
+        copy_as_insert(&result, &rows, &columns, dialect, schema, &table)
+    }
+
+    // Whether the engine reads SQL, so an IN list is something it runs.
+    pub fn speaks_sql(&self) -> bool {
+        self.session
+            .current_dialect()
+            .is_some_and(|dialect| dialect.grammar().is_sql())
+    }
+
+    // One column's values of `rows` as an IN list in the connected engine's spelling.
+    pub fn copy_result_in_clause(
+        &self,
+        result: Arc<ResultSet>,
+        rows: Vec<u64>,
+        column: u32,
+    ) -> Result<GridCopy, CoreError> {
+        let dialect = self.session.current_dialect().ok_or_else(not_connected)?;
+        copy_in_clause(&result, &rows, column, dialect)
+    }
+
+    // Every value of `rows` under `columns` as one list of the connected engine's literals.
+    pub fn copy_result_as_values(
+        &self,
+        result: Arc<ResultSet>,
+        rows: Vec<u64>,
+        columns: Vec<u32>,
+    ) -> Result<GridCopy, CoreError> {
+        let dialect = self.session.current_dialect().ok_or_else(not_connected)?;
+        copy_as_values(&result, &rows, &columns, dialect)
+    }
+
     // What completes at `caret`, in UTF-16 units of `text`, for an editor in `database` (None for the connection's).
     // None where nothing does, and where nothing is typed in a place that takes anything unless `asked`. The catalog
-    // reads are the ones the object tree shares, so typing does not reach the server again.
+    // reads are the ones the object tree shares, so typing does not reach the server again. Where a statement can go
+    // it offers the built-in snippets and the keywords of `saved_queries` this connection shows (core ADR 0129).
     pub async fn complete(
         &self,
         text: String,
         caret: u32,
         asked: bool,
         database: Option<String>,
+        saved_queries: Option<Arc<SavedQueryStore>>,
         cancel: Option<Arc<CancelToken>>,
     ) -> Result<Option<Arc<CompletionList>>, CoreError> {
         let session = self.session.clone();
+        let keywords = saved_queries.map(|store| store.queries.clone());
         self.cancellable(cancel, async move {
             let grammar = session.grammar();
             let Some(request) = CompletionRequest::new(&text, caret, grammar, asked) else {
                 return Ok(None);
+            };
+            let snippets = if request.offers_snippets() {
+                offered_snippets(&keyword_queries(keywords).await, Some(session.metadata().id), grammar)
+            } else {
+                Vec::new()
+            };
+            let Some(scope) = request.scope.clone() else {
+                return Ok((!snippets.is_empty())
+                    .then(|| Arc::new(request.list(&CatalogAnswer::default(), grammar, None, snippets))));
             };
             let dialect = session.current_dialect();
             let home = catalog_home(
@@ -563,10 +733,20 @@ impl DatabaseSession {
                 session.database(),
                 database.as_deref(),
             );
-            let answer = read_catalog(&session, request.scope.clone(), home).await;
-            Ok(Some(Arc::new(request.list(&answer, grammar, dialect.as_deref()))))
+            let answer = read_catalog(&session, scope, home).await;
+            Ok(Some(Arc::new(request.list(
+                &answer,
+                grammar,
+                dialect.as_deref(),
+                snippets,
+            ))))
         })
         .await
+    }
+
+    // The level every run goes through now, Read-only for a session that opened so.
+    pub fn safe_mode(&self) -> SafeModeTag {
+        self.session.safe_mode().into()
     }
 
     // A level saved while the session is open applies to it at once. False when `level` is on the other side of
@@ -607,24 +787,10 @@ impl DatabaseSession {
         let session = self.session.clone();
         let tasks = self.tasks.clone();
         let cancel = token(cancel);
-        let database = database.filter(|name| !name.is_empty());
         on_runtime(&self.tasks, async move {
-            let options = EditorSessionOptions {
-                database: database.clone(),
-                ..EditorSessionOptions::default()
-            };
-            let editor = session.open_editor_session(options, &cancel).await?;
-            if let Some(database) = database
-                && editor.database().as_deref() != Some(database.as_str())
-                && let Err(error) = editor
-                    .use_database(&database, CallOptions::new(None, cancel.clone()))
-                    .await
-            {
-                // Run elsewhere, the tab's text would make its objects in the wrong database.
-                editor.close().await;
-                return Err(error.into());
-            }
-            Ok(Arc::new(QueryEditor::new(editor, tasks)))
+            let editor = editor_in(&session, database, &cancel).await?;
+            let variants = session.explain_variants();
+            Ok(Arc::new(QueryEditor::new(editor, tasks, variants, session.grammar())))
         })
         .await
     }
@@ -634,6 +800,21 @@ impl DatabaseSession {
         self.session
             .current_dialect()
             .map_or(DatabaseLayoutTag::Single, |dialect| dialect.database_layout().into())
+    }
+
+    // The current connection's server, read again by a reconnect; None once the session closed.
+    pub fn server(&self) -> Option<ServerIdentity> {
+        self.session.server_info().as_ref().map(ServerIdentity::from)
+    }
+
+    // What to tell the user about how the connection opened. Read it once the session is there, and again after a
+    // reconnect.
+    pub fn warnings(&self) -> Vec<ConnectionWarningTag> {
+        self.session
+            .warnings()
+            .into_iter()
+            .map(ConnectionWarningTag::from)
+            .collect()
     }
 
     // The database the connection was asked to open, as the user named it. None for a file or a login that named none.
@@ -701,6 +882,23 @@ impl DatabaseSession {
             }
         })
         .await
+    }
+}
+
+// A store that cannot be read offers the built-ins alone.
+async fn keyword_queries(store: Option<SavedQueries>) -> Vec<SavedQuery> {
+    let Some(store) = store else {
+        return Vec::new();
+    };
+    match store.with_keywords().await {
+        Ok(queries) => queries,
+        Err(error) => {
+            tracing::warn!(
+                code = error.code(),
+                "the saved query keywords were not read for completion"
+            );
+            Vec::new()
+        }
     }
 }
 
@@ -862,59 +1060,67 @@ fn start_page(session: Arc<Session>, tasks: &Tasks, plan: PagePlan, listener: Bo
     }
 }
 
-// The run's cancel reaches the driver through the operation, so a cancel stops the statement on the server.
+// The run's cancel reaches the driver through the operation, so a cancel stops the statement on the server. The page
+// streams through the run's byte limit into its store (ADR 0096).
 async fn read_into(
     session: &Session,
     plan: &PagePlan,
     state: &Arc<RunState>,
     next: &Mutex<Option<PagePosition>>,
 ) -> Result<(), OperationError> {
+    let limit = ByteLimit::EDITOR_DEFAULT;
+    let store: Box<dyn ResultSink> = Box::new(RunSink::new(state.clone(), limit));
+    // A page the server pages resumes past its whole page, so a cut would lose the rows between the cut and there.
+    let sink: Box<dyn ResultSink> = match plan.can_seek {
+        true => Box::new(ByteLimitSink::new(store, limit)),
+        false => store,
+    };
+    let slot = Arc::new(tokio::sync::Mutex::new(PageSlot { sink, sent: false }));
     let read = session
-        .run_cancellable(OperationKind::Page, &state.cancel, move |lease, options| async move {
-            let request = PageRequest {
-                table: &plan.table,
-                columns: &plan.columns,
-                filter: &plan.filter,
-                sort: &plan.sort,
-                identity: &plan.identity,
-                position: &plan.position,
-                limit: plan.limit,
-            };
-            read_page::<OperationError>(&*lease, &request, &options).await
+        .run_cancellable(OperationKind::Page, &state.cancel, move |lease, options| {
+            let slot = slot.clone();
+            async move {
+                if slot.lock().await.sent {
+                    return Err(DriverError::ConnectionLost {
+                        during: LossPhase::Statement,
+                    }
+                    .into());
+                }
+                let request = PageRequest {
+                    table: &plan.table,
+                    columns: &plan.columns,
+                    filter: &plan.filter,
+                    sort: &plan.sort,
+                    identity: &plan.identity,
+                    position: &plan.position,
+                    limit: plan.limit,
+                };
+                stream_page::<OperationError>(&*lease, &request, &options, Box::new(SlotSink(slot))).await
+            }
         })
         .await?;
-    // An engine that pages on the server hands back where more rows start, which the next page resumes from.
-    let truncation = match read.result.truncated || (read.mode == PagingMode::ServerPaging && read.next.is_some()) {
-        true => Truncation::ReadPastLimit,
-        false => Truncation::Complete,
-    };
     if let Some(position @ PagePosition::Resume(_)) = read.next {
         *next.lock().unwrap_or_else(PoisonError::into_inner) = Some(position);
     }
-    deliver(
-        RunSink::new(state.clone(), ByteLimit::EDITOR_DEFAULT),
-        read.result,
-        truncation,
-    )
-    .await;
     Ok(())
 }
 
-async fn deliver(mut sink: RunSink, result: QueryResult, truncation: Truncation) {
-    let retained = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
-    sink.accept(ResultEvent::ResultSetStarted {
-        columns: result.columns,
-    })
-    .await;
-    if !result.rows.is_empty() {
-        sink.accept(ResultEvent::Rows(result.rows)).await;
+// A read replayed on a new connection would put its rows in the store a second time, so a replay runs only while none
+// has reached it.
+struct PageSlot {
+    sink: Box<dyn ResultSink>,
+    sent: bool,
+}
+
+struct SlotSink(Arc<tokio::sync::Mutex<PageSlot>>);
+
+#[async_trait::async_trait]
+impl ResultSink for SlotSink {
+    async fn accept(&mut self, event: ResultEvent) -> SinkFlow {
+        let mut slot = self.0.lock().await;
+        slot.sent = true;
+        slot.sink.accept(event).await
     }
-    sink.accept(ResultEvent::ResultSetFinished {
-        retained,
-        total_rows: None,
-        truncation,
-    })
-    .await;
 }
 
 impl std::fmt::Debug for DatabaseSession {
@@ -923,6 +1129,31 @@ impl std::fmt::Debug for DatabaseSession {
             .field("session", &self.session)
             .finish_non_exhaustive()
     }
+}
+
+// An editor session in `database`: an engine that binds it at connect opens there, another moves there. Run
+// elsewhere, its statements would make their objects in the wrong database, so a failed move closes it.
+pub(crate) async fn editor_in(
+    session: &Session,
+    database: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<Arc<dyn EditorSession>, CoreError> {
+    let database = database.filter(|name| !name.is_empty());
+    let options = EditorSessionOptions {
+        database: database.clone(),
+        ..EditorSessionOptions::default()
+    };
+    let editor = session.open_editor_session(options, cancel).await?;
+    if let Some(database) = database
+        && editor.database().as_deref() != Some(database.as_str())
+        && let Err(error) = editor
+            .use_database(&database, CallOptions::new(None, cancel.clone()))
+            .await
+    {
+        editor.close().await;
+        return Err(error.into());
+    }
+    Ok(editor)
 }
 
 #[cfg(test)]
@@ -1019,7 +1250,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(refused.code(), "driver.unsupported");
+        assert_eq!(refused.code(), "unsupported.database_switching");
         assert!(editor.is_closed(), "the editor was left open in the wrong database");
     }
 
@@ -1031,5 +1262,65 @@ mod tests {
         // The fake dialect, as a file, reaches one database.
         assert_eq!(session.database_layout(), DatabaseLayoutTag::Single);
         assert_eq!(session.database(), None);
+    }
+
+    fn identity(server: ServerInfo) -> Option<ServerIdentity> {
+        let (session, tasks) = started(ConnectionScript {
+            server_info: server,
+            ..ConnectionScript::default()
+        });
+        DatabaseSession::new(session, tasks).server()
+    }
+
+    #[tokio::test]
+    async fn a_server_shows_its_release_and_keeps_the_report_that_says_more() {
+        let server = ServerInfo::new("PostgreSQL", "16.4 (Debian 16.4-1.pgdg120+1)", 16, 4, 0).with_release("16.4");
+
+        assert_eq!(
+            identity(server),
+            Some(ServerIdentity {
+                product: "PostgreSQL".to_owned(),
+                version: Some("16.4".to_owned()),
+                report: Some("16.4 (Debian 16.4-1.pgdg120+1)".to_owned()),
+                kind: ServerKind::Server,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_library_in_this_process_is_no_server() {
+        let server = ServerInfo::library("SQLite", "3.53.4", 3, 53, 4);
+
+        assert_eq!(
+            identity(server),
+            Some(ServerIdentity {
+                product: "SQLite".to_owned(),
+                version: Some("3.53.4".to_owned()),
+                report: None,
+                kind: ServerKind::Library,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_did_not_say_its_version_shows_the_product_alone() {
+        let server = ServerInfo::new("MongoDB", "", 0, 0, 0);
+
+        let shown = identity(server).unwrap();
+
+        assert_eq!(
+            (shown.product.as_str(), shown.version, shown.report),
+            ("MongoDB", None, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_has_no_server() {
+        let (session, tasks) = started(ConnectionScript::default());
+        let session = DatabaseSession::new(session, tasks);
+
+        session.close().await.unwrap();
+
+        assert_eq!(session.server(), None);
     }
 }

@@ -103,6 +103,35 @@ nonisolated struct MSSQLExportCatalog: Sendable {
         return definition
     }
 
+    func fetchRoutineDDLForExport(_ routine: PluginRoutineInfo) async throws -> String {
+        MSSQLModuleHeader.qualifyingNames(
+            in: try await fetchRoutineDDL(routine), schema: effectiveSchema(routine.schema), name: routine.name
+        )
+    }
+
+    func routineCall(for routine: PluginRoutineInfo) async throws -> MSSQLRoutineCall {
+        let schema = effectiveSchema(routine.schema)
+        let rows = try await textRows(MSSQLObjectQueries.routineParameters(schema: schema, name: routine.name))
+        guard let first = rows.first else { throw PluginRoutineRunError.notFound(routine: routine.name) }
+        guard let form = MSSQLRoutineCall.Form(objectType: (first[safe: 0] ?? nil) ?? "") else {
+            throw PluginRoutineRunError.notCallable(routine: routine.name)
+        }
+        let parameters = rows.compactMap { row -> MSSQLRoutineCall.Parameter? in
+            guard let name = row[safe: 1] ?? nil, let typeName = row[safe: 3] ?? nil else { return nil }
+            return MSSQLRoutineCall.Parameter(
+                name: name,
+                isOutput: row[safe: 2] == "1",
+                typeName: typeName,
+                baseTypeName: (row[safe: 4] ?? nil) ?? typeName,
+                isTabular: row[safe: 5] == "1"
+            )
+        }
+        if let tabular = parameters.first(where: \.isTabular) {
+            throw PluginRoutineRunError.unsupportedParameter(name: tabular.name, typeName: tabular.typeName)
+        }
+        return MSSQLRoutineCall(schema: schema, name: routine.name, form: form, parameters: parameters)
+    }
+
     // SQL Server routines do not overload, so the signature only says whether a function is a CLR aggregate.
     func generateDropRoutineSQL(name: String, signature: String?, schema: String?, isFunction: Bool) -> String? {
         MSSQLDropStatements.routine(
@@ -132,6 +161,15 @@ nonisolated struct MSSQLExportCatalog: Sendable {
             throw PluginObjectSourceError.insufficientPrivilege(trigger.name)
         }
         return definition
+    }
+
+    func fetchTriggerDDLForExport(_ trigger: PluginTriggerInfo) async throws -> String {
+        MSSQLModuleHeader.qualifyingNames(
+            in: try await fetchTriggerDDL(trigger),
+            schema: effectiveSchema(trigger.schema),
+            name: trigger.name,
+            triggerTable: trigger.table
+        )
     }
 
     func generateDropTriggerSQL(name: String, table: String, schema: String?) -> String? {
@@ -225,6 +263,12 @@ nonisolated struct MSSQLExportCatalog: Sendable {
         let resolvedSchema = effectiveSchema(schema)
         let module = try await storedModule(schema: resolvedSchema, name: view)
         return try MSSQLObjectQueries.viewSource(row: module, schema: resolvedSchema, name: view)
+    }
+
+    func fetchViewDefinitionForExport(view: String, schema: String?) async throws -> String {
+        MSSQLModuleHeader.qualifyingNames(
+            in: try await fetchViewDefinition(view: view, schema: schema), schema: effectiveSchema(schema), name: view
+        )
     }
 
     // Key and UNIQUE indexes come with `fetchTableDDL`; this also re-enables checks the source enforced unchecked.
@@ -612,9 +656,26 @@ nonisolated extension MSSQLColumnRow {
             defaultValue: defaultValue,
             extra: isIdentity ? "IDENTITY" : nil,
             collation: collation,
+            comment: comment,
             identityKind: isIdentity ? .always : nil,
-            isGenerated: isGenerated
+            isGenerated: isGenerated,
+            generationExpression: isComputed ? computedDefinition.map(MSSQLDefinitionText.unwrappedExpression) : nil,
+            // Set without an expression where the formula could not be read: the writer refuses such a column.
+            generationKind: isComputed ? (isPersisted ? .stored : .virtual) : nil,
+            ddlSpelling: nil,
+            ddlDefault: nil,
+            ddlGenerationExpression: nil,
+            ddlCollation: nil,
+            classificationTypeName: nil,
+            columnCheck: nil,
+            identity: identityOptions
         )
+    }
+
+    // Empty text where the catalog gave none: the writer refuses it, and nil would copy the column as IDENTITY(1,1).
+    private var identityOptions: PluginIdentityOptions? {
+        guard isIdentity else { return nil }
+        return PluginIdentityOptions(seed: identitySeed ?? "", increment: identityIncrement ?? "")
     }
 }
 

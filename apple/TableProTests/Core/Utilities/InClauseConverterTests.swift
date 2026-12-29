@@ -24,8 +24,8 @@ struct InClauseConverterTests {
         )
     }
 
-    /// An `IN` list pasted into a query on a SQL Server database with a non-Unicode collation
-    /// matched the rows whose text the server had already damaged, never the rows copied.
+    // An `IN` list pasted into a query on a SQL Server database with a non-Unicode collation
+    // matched the rows whose text the server had already damaged, never the rows copied.
     @Test("A text value carries the engine's literal prefix, and a number does not")
     func textValuesCarryThePrefix() {
         let converter = makeConverter(
@@ -157,10 +157,28 @@ struct InClauseConverterTests {
         #expect(converter.generateInClause(rows: [[.bytes(Data([0x41]))]]) == "(decode('41', 'hex'))")
     }
 
+    // DM8 reads `X'4142'` as an integer and a bare `0x` as a syntax error.
+    @Test("A Dameng IN list writes 0x constants, and an empty value as an empty string")
+    func damengBinaryValues() {
+        var converter = makeConverter(columnIndex: 0, columnTypes: [.blob(rawType: "VARBINARY(16)")])
+        converter.databaseType = .dameng
+        let rows: [[PluginCellValue]] = [[.bytes(Data([0x41, 0x42]))], [.bytes(Data())], [.null]]
+        #expect(converter.generateInClause(rows: rows) == "(0x4142, '')")
+    }
+
     // SQLite keeps text in a BLOB column, and text never equals a blob there.
     @Test("Text in a binary column stays text, and with no engine bytes take the standard literal")
     func binaryColumnTextWithoutEngine() {
         let converter = makeConverter(columnIndex: 0, columnTypes: [.blob(rawType: "blob")])
         #expect(converter.generateInClause(rows: [["AB"], [.bytes(Data([0xFF]))]]) == "('AB', X'FF')")
+    }
+
+    @Test("The driver writes the values of a type it knows, and any it does not stay text")
+    func typedValues() {
+        let converter = InClauseConverter(
+            columnIndex: 0, columnTypes: [.timestamp(rawType: "TIMESTAMP(0)")], escapeStringLiteral: nil,
+            typedLiteral: { value, type in value.asText == "x" ? nil : "\(type)<\(value.asText ?? "")>" }
+        )
+        #expect(converter.generateInClause(rows: [["2020"], [nil], ["x"]]) == "(TIMESTAMP(0)<2020>, 'x')")
     }
 }

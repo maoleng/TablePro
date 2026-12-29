@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using TablePro.DataGrid.Model;
 using TablePro.Interop;
+using GridCopy = TablePro.Interop.GridCopy;
 
 namespace TablePro.App.Model.Tests;
 
@@ -91,6 +92,14 @@ internal sealed class FakeSession : ITabSession
     // A filtered read the core built ends this way, as when the server refuses a raw SQL condition or Stop is pressed.
     public QueryOutcome? FilteredReadEnds { get; set; }
 
+    // The rows a page holds when the byte limit cuts it.
+    public long? CutAfter { get; set; }
+
+    // The rows a read brings before it is stopped.
+    public long? StopsAfter { get; set; }
+
+    public QueryOutcome StoppedAs { get; set; } = new QueryOutcome.Cancelled();
+
     public FilterChoices Choices { get; set; } = new(
         [
             new FilterColumn(
@@ -169,9 +178,17 @@ internal sealed class FakeSession : ITabSession
 
     public bool IsReadOnly { get; set; }
 
+    public bool SpeaksSql { get; set; } = true;
+
+    // A result no editor holds is a real set a fake cannot read, so a test of that copy goes through the interop tests.
+    public GridCopy CopyInClause(ResultSet rows, IReadOnlyList<long> places, int column) =>
+        throw new NotSupportedException();
+
     public DatabaseLayout Layout { get; set; } = DatabaseLayout.OneDatabase;
 
     public string? Database { get; set; }
+
+    public ServerIdentity? Server { get; set; } = new("SQLite", "3.53.4", null, ServerKind.Library);
 
     // What GetDatabasesAsync lists.
     public List<SchemaEntry> ServerDatabases { get; } = [];
@@ -243,6 +260,20 @@ internal sealed class FakeSession : ITabSession
             var ended = FakeRun.Ending(ending);
             Pages.Add(ended);
             return new TablePageRead(ended, 2, CanSeek: true, ViewSql);
+        }
+
+        if (CutAfter is { } kept)
+        {
+            var cut = FakeRun.CutForSize(kept);
+            Pages.Add(cut);
+            return new TablePageRead(cut, 2, CanSeek: true, ViewSql);
+        }
+
+        if (StopsAfter is { } arrived)
+        {
+            var stopped = FakeRun.Partial(arrived, StoppedAs);
+            Pages.Add(stopped);
+            return new TablePageRead(stopped, 2, CanSeek: true, ViewSql);
         }
 
         var page = FakeRun.Rows(Math.Clamp(RowsPicked(filter) - offset, 0, limit));
@@ -325,6 +356,12 @@ internal sealed class FakeSession : ITabSession
     public Task<ObjectSource?> GetObjectDefinitionAsync(ObjectEntry entry, CancellationToken cancellationToken) =>
         Task.FromResult(Definition);
 
+    public Task<SchemaDiagram> ReadDiagramAsync(
+        string? schema,
+        IProgress<DiagramReadProgress>? progress,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException();
+
     public RunGate GateRun(string sql)
     {
         GateRuns++;
@@ -332,6 +369,26 @@ internal sealed class FakeSession : ITabSession
     }
 
     public Range? StatementAt(string sql, int caret) => Statement(sql, caret);
+
+    // The default plans the whole text as one batch, as a single statement plans.
+    public Func<string, ScriptPlan> Plan { get; set; } = sql => new ScriptPlan(
+        [new PlannedBatch(new ScriptBatch(sql.Trim()), 0, sql.Length)],
+        BatchErrorPolicy.StopScript,
+        [],
+        false,
+        []);
+
+    public int Plans { get; private set; }
+
+    public ScriptPlan PlanScript(string sql)
+    {
+        Plans++;
+        return Plan(sql);
+    }
+
+    // The events a script run gives for its batches; the default reports each as a command that completes.
+    public Func<IReadOnlyList<ScriptBatch>, BatchErrorPolicy, FakeScriptRun> Scripted { get; set; } =
+        (batches, _) => FakeScriptRun.Commands(batches.Count);
 
     public string? SortedQuery(string sql, IReadOnlyList<string> columns, int column, bool ascending) =>
         Sorted(sql, columns, column, ascending);
@@ -366,6 +423,20 @@ internal sealed class FakeSession : ITabSession
             ? Task.FromException<ITableEditor>(new TableProException(failure))
             : Task.FromResult<ITableEditor>(ResultEditor);
     }
+
+    // The designer each open hands out, the table's own while it is set.
+    public FakeTableDesigner? Designer { get; set; }
+
+    public Task<ITableDesigner> OpenTableDesignerAsync(
+        TableName? table,
+        string? schema,
+        CancellationToken cancellationToken) =>
+        Designer is { } designer
+            ? Task.FromResult<ITableDesigner>(designer.Open())
+            : Task.FromException<ITableDesigner>(new NotSupportedException());
+
+    public Task<IReadOnlyList<ObjectEntry>> GetObjectsAsync(ObjectScope scope, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<ObjectEntry>>([]);
 
     public Task<ITableKeys> ReadTableKeysAsync(TableName table, CancellationToken cancellationToken)
     {
@@ -432,7 +503,9 @@ internal sealed class FakeEditor(FakeSession session) : ITabEditor
 
     public List<FakeRun> Started { get; } = [];
 
-    public bool IsLost { get; set; }
+    public IReadOnlyList<SessionStateKind> Held { get; set; } = [];
+
+    public SessionLoss? Loss { get; set; }
 
     public Gate? Disposing { get; set; }
 
@@ -451,6 +524,22 @@ internal sealed class FakeEditor(FakeSession session) : ITabEditor
         Runs.Add(sql);
         var run = session.Script(sql);
         Started.Add(run);
+        return run;
+    }
+
+    public List<(IReadOnlyList<ScriptBatch> Batches, BatchErrorPolicy Policy)> Scripts { get; } = [];
+
+    public List<FakeScriptRun> ScriptsStarted { get; } = [];
+
+    public ITabScriptRun RunScript(
+        IReadOnlyList<ScriptBatch> batches,
+        BatchErrorPolicy policy,
+        QueryOptions options,
+        CancellationToken cancellationToken)
+    {
+        Scripts.Add((batches, policy));
+        var run = session.Scripted(batches, policy);
+        ScriptsStarted.Add(run);
         return run;
     }
 
@@ -501,6 +590,21 @@ internal sealed class FakeRun(IReadOnlyList<QueryEvent> events) : ITabRun
     public static FakeRun Ending(QueryOutcome outcome) => new(
     [
         new QueryEvent.Finished(outcome, TransactionState.Idle),
+    ]);
+
+    public static FakeRun Partial(long rows, QueryOutcome outcome) => new(
+    [
+        new QueryEvent.ResultSetStarted(0, Columns),
+        new QueryEvent.ResultSetFinished(0, rows, null, Truncation.Complete),
+        new QueryEvent.Finished(outcome, TransactionState.Idle),
+    ]);
+
+    public static FakeRun CutForSize(long rows) => new(
+    [
+        new QueryEvent.ResultSetStarted(0, Columns),
+        new QueryEvent.ByteLimitReached(0, rows, 256_000_000),
+        new QueryEvent.ResultSetFinished(0, rows, null, Truncation.Complete),
+        new QueryEvent.Finished(new QueryOutcome.Completed(TimeSpan.FromMilliseconds(12)), TransactionState.Idle),
     ]);
 
     public static FakeRun Script() => new(
@@ -563,6 +667,8 @@ internal sealed class FakeResults : IResultsView
 
     public ResultSet? ShownSet => null;
 
+    public long? SizeLimit { get; private set; }
+
     public bool SortsHeldRows { get; set; } = true;
 
     public event EventHandler? ShownSetChanged;
@@ -578,6 +684,7 @@ internal sealed class FakeResults : IResultsView
         ResultSetCount = 0;
         Outcome = null;
         RowsAffected = null;
+        SizeLimit = null;
         long? rows = null;
         await foreach (var queryEvent in run.ReadEventsAsync(cancellationToken))
         {
@@ -589,6 +696,9 @@ internal sealed class FakeResults : IResultsView
                     break;
                 case QueryEvent.ResultSetFinished ended:
                     rows ??= ended.RowCount;
+                    break;
+                case QueryEvent.ByteLimitReached bytes:
+                    SizeLimit ??= bytes.LimitBytes;
                     break;
                 case QueryEvent.CommandCompleted { RowsAffected: { } affected }:
                     RowsAffected = (RowsAffected ?? 0) + affected;
@@ -604,7 +714,36 @@ internal sealed class FakeResults : IResultsView
         }
     }
 
-    public Task<bool> SortHeldRowsAsync(GridSort sort)
+    public ScriptLog? Log { get; private set; }
+
+    // As the pane does: the log takes each event, the limit's sets go back to the run, and the counts follow the log.
+    public async Task ShowScriptAsync(ITabScriptRun run, ScriptLog log, CancellationToken cancellationToken)
+    {
+        Shown.Add("script");
+        Log = log;
+        ResultSetCount = 0;
+        Outcome = null;
+        RowsAffected = null;
+        await foreach (var scriptEvent in run.ReadEventsAsync(cancellationToken))
+        {
+            log.Apply(scriptEvent, out var released);
+            foreach (var set in released)
+            {
+                run.ReleaseSet(set);
+            }
+
+            if (scriptEvent is ScriptEvent.Finished)
+            {
+                ResultSetCount = log.ResultSetCount;
+                RowCount = log.RowCount;
+                Transaction = log.Transaction;
+                RowsAffected = log.RowsAffected;
+                Outcome = log.Outcome;
+            }
+        }
+    }
+
+    public Task<bool> SortHeldRowsAsync(GridSort sort, CancellationToken cancellationToken)
     {
         Shown.Add("sort held");
         if (SortsHeldRows)
@@ -658,7 +797,15 @@ internal sealed class FakeQueryView : IQueryTabView
 
     public void ShowRefused() => Shown.Add("refused");
 
-    public void ShowTransactionLost() => Shown.Add("transaction lost");
+    public void ShowSessionLost(SessionLoss loss) => Shown.Add("stopped, lost " + Words(loss));
+
+    public void ShowSessionLeft(string database, IReadOnlyList<SessionStateKind> kinds) =>
+        Shown.Add($"stopped, moves to {database} without {string.Join(' ', kinds)}");
+
+    public void ShowRunLost(CoreError failure, SessionLoss loss) => Shown.Add($"{failure.Code}, lost {Words(loss)}");
+
+    private static string Words(SessionLoss loss) =>
+        string.Join(' ', loss.Kinds.Select(kind => kind.ToString()).Prepend(loss.InTransaction ? "transaction" : "no transaction"));
 
     public void ShowSortedHeld(long rows) => Shown.Add($"sorted held {rows}");
 
@@ -684,6 +831,20 @@ internal sealed class FakeQueryView : IQueryTabView
 internal sealed class FakeTableView : ITableTabView
 {
     public TableTab? Tab { get; set; }
+
+    public SaveBeforeClose RowsAnswer { get; set; } = SaveBeforeClose.Cancel;
+
+    public int RowsAsked { get; private set; }
+
+    public Task<SaveBeforeClose> AskSaveRowsBeforeStructureAsync(string tab)
+    {
+        RowsAsked++;
+        return Task.FromResult(RowsAnswer);
+    }
+
+    public int FiltersFollowed { get; private set; }
+
+    public void ShowFilterFollowed() => FiltersFollowed++;
 
     // The page each pager update drew.
     public List<TablePage> Pagers { get; } = [];
@@ -731,7 +892,10 @@ internal sealed class FakeTableView : ITableTabView
 
     public bool? OffersSave { get; private set; }
 
-    public bool DiscardsForReload { get; set; } = true;
+    public SaveBeforeClose ReloadAnswer { get; set; } = SaveBeforeClose.DontSave;
+
+    // Whether each question before a reload offered Save.
+    public List<bool> ReloadsOfferSave { get; } = [];
 
     public bool Discards { get; set; } = true;
 
@@ -740,6 +904,16 @@ internal sealed class FakeTableView : ITableTabView
     public bool ConfirmsDelete { get; set; } = true;
 
     public bool ConfirmsSave { get; set; } = true;
+
+    public bool ConfirmsPaste { get; set; } = true;
+
+    public List<long> PastesAsked { get; } = [];
+
+    public Task<bool> ConfirmPasteAsync(long rows)
+    {
+        PastesAsked.Add(rows);
+        return Task.FromResult(ConfirmsPaste);
+    }
 
     public int EditsShown { get; private set; }
 
@@ -785,10 +959,11 @@ internal sealed class FakeTableView : ITableTabView
 
     public void FocusRow(int row) => Focused.Add(row);
 
-    public Task<bool> ConfirmDiscardForReloadAsync(ReloadReason reason)
+    public Task<SaveBeforeClose> AskSaveBeforeReloadAsync(ReloadReason reason, string table, bool offerSave)
     {
         ReloadsAsked.Add(reason);
-        return Task.FromResult(DiscardsForReload);
+        ReloadsOfferSave.Add(offerSave);
+        return Task.FromResult(ReloadAnswer);
     }
 
     public Task<bool> ConfirmDiscardAsync() => Task.FromResult(Discards);
@@ -804,9 +979,13 @@ internal sealed class FakeTableView : ITableTabView
         return Task.FromResult(CloseAnswer);
     }
 
+    // What happens while the question is up, as a close from elsewhere.
+    public Action? OnDeleteAsked { get; set; }
+
     public Task<bool> ConfirmDeleteAsync(string table, int rows)
     {
         DeletesAsked.Add((table, rows));
+        OnDeleteAsked?.Invoke();
         return Task.FromResult(ConfirmsDelete);
     }
 
@@ -831,6 +1010,11 @@ internal sealed class FakeTableView : ITableTabView
     public void ShowStructureFailed(CoreError failure) => StructureFailures.Add(failure);
 
     public void ShowFilterChoicesFailed(CoreError failure) => ChoicesFailures.Add(failure);
+
+    // What the last failed read offered.
+    public Func<Task>? ReadAgain { get; set; }
+
+    public void OfferReadAgain(Func<Task> readAgain) => ReadAgain = readAgain;
 
     public List<CoreError> InfoFailures { get; } = [];
 
@@ -891,9 +1075,22 @@ internal sealed class FakeTableEditor : ITableEditor
     // The core leaves out cells edited back to their value, so a plan can be empty with changes pending.
     public bool PlansNothing { get; set; }
 
-    public List<IReadOnlyList<RowEdit>> Plans { get; } = [];
+    // The data rows the page shows; a row at or past it is a new row this fake tracks by its place after them.
+    public long DataRows { get; set; } = 3;
 
-    public List<FakeRowSave> Saves { get; } = [];
+    // A spy over the core editor's surface: records the edits it is told by place (the real tracker's PK keying,
+    // undo, touch order and no-change dropping are the core's, tested in core::edits and the ffi tests), and answers
+    // the overlay, preview and save the test configures.
+    private readonly Dictionary<(long Row, int Column), CellEdit> _cells = [];
+    private readonly HashSet<long> _deleted = [];
+    private readonly List<Dictionary<int, CellEdit>> _drafts = [];
+    private bool _outcomeUnknown;
+
+    // Each save asked of the core, with the answer it was given and whether Safe Mode's question was answered.
+    public List<FakeSave> Saves { get; } = [];
+
+    // Each preview the save flow asked for.
+    public List<SavePreview> Previews { get; } = [];
 
     public int Disposals { get; private set; }
 
@@ -905,6 +1102,9 @@ internal sealed class FakeTableEditor : ITableEditor
 
     public Func<long, bool> Copies { get; set; } = _ => true;
 
+    // Why a data row's key cannot be read back exactly, which refuses every row picked with it, as the core does.
+    public Func<long, CoreError?> KeyFailure { get; set; } = _ => null;
+
     public bool CopiesExactly(ResultSet? rows, long row) => Copies(row);
 
     public IReadOnlyList<StoredValue> GetStoredValues(ResultSet? rows, int column, long firstRow, int rowCount) =>
@@ -912,61 +1112,283 @@ internal sealed class FakeTableEditor : ITableEditor
 
     public CoreError? Check(int column, CellEdit edit, bool newRow) => Checker(column, edit, newRow);
 
-    public IRowSave Plan(ResultSet? rows, IReadOnlyList<RowEdit> edits)
+    public EditSummary SetCell(ResultSet? rows, long row, int column, CellEdit edit)
     {
-        Plans.Add(edits);
+        var newRow = row >= DataRows;
+        if (Checker(column, edit, newRow) is { } failure)
+        {
+            throw new TableProException(failure);
+        }
+
+        if (newRow)
+        {
+            var index = (int)(row - DataRows);
+            if (index >= 0 && index < _drafts.Count)
+            {
+                _drafts[index][column] = edit;
+            }
+        }
+        else if (edit is CellEdit.Text text && text.Value == Stored(row, column))
+        {
+            // An edit back to the stored value is no change, as the core tracker drops it.
+            _cells.Remove((row, column));
+        }
+        else
+        {
+            _cells[(row, column)] = edit;
+        }
+
+        return Summary();
+    }
+
+    public EditSummary InsertRow()
+    {
+        _drafts.Add(NewDraft());
+        return Summary();
+    }
+
+    public EditSummary DuplicateRows(ResultSet? rows, IReadOnlyList<long> places)
+    {
+        CheckKeys(places);
+        if (places.Any(place => place < DataRows && !Copies(place)))
+        {
+            throw new TableProException(new CoreError("edit.not_copyable", ["edit.not_copyable"], "not copyable", null, null));
+        }
+
+        foreach (var place in places.Distinct().OrderBy(place => place))
+        {
+            var draft = NewDraft();
+            for (var column = 0; column < Columns.Count; column++)
+            {
+                if (!Columns[column].PrimaryKey && Columns[column].EditableInNewRow)
+                {
+                    draft[column] = new CellEdit.Text(Stored(place, column));
+                }
+            }
+
+            _drafts.Add(draft);
+        }
+
+        return Summary();
+    }
+
+    private void CheckKeys(IReadOnlyList<long> places)
+    {
+        if (places.Where(place => place < DataRows).Select(KeyFailure).FirstOrDefault(failure => failure is not null) is { } failure)
+        {
+            throw new TableProException(failure);
+        }
+    }
+
+    // A new row starts as each column's NewRow value, as the core editor makes it.
+    private Dictionary<int, CellEdit> NewDraft() =>
+        Enumerable.Range(0, Columns.Count).ToDictionary(column => column, column => Columns[column].NewRow);
+
+    public EditSummary DeleteRows(ResultSet? rows, IReadOnlyList<long> places)
+    {
+        CheckKeys(places);
+        foreach (var place in places)
+        {
+            if (place >= DataRows)
+            {
+                var index = (int)(place - DataRows);
+                if (index >= 0 && index < _drafts.Count)
+                {
+                    _drafts.RemoveAt(index);
+                }
+            }
+            else
+            {
+                _deleted.Add(place);
+                _cells.Keys.Where(key => key.Row == place).ToList().ForEach(key => _cells.Remove(key));
+            }
+        }
+
+        return Summary();
+    }
+
+    public EditSummary RestoreRows(ResultSet? rows, IReadOnlyList<long> places)
+    {
+        foreach (var place in places)
+        {
+            _deleted.Remove(place);
+        }
+
+        return Summary();
+    }
+
+    public EditSummary Undo() => Summary();
+
+    public EditSummary Redo() => Summary();
+
+    public EditSummary Discard()
+    {
+        _cells.Clear();
+        _deleted.Clear();
+        _drafts.Clear();
+        _outcomeUnknown = false;
+        return Summary();
+    }
+
+    public EditSummary Pending => Summary();
+
+    public PendingOverlay Overlay(ResultSet? rows)
+    {
+        var cells = _cells
+            .Select(pair => new OverlayCell(pair.Key.Row, pair.Key.Column, Mark(pair.Value)))
+            .ToList();
+        var modified = _cells.Keys.Select(key => key.Row).Distinct().ToList();
+        var drafts = _drafts
+            .Select(draft => (IReadOnlyList<TablePro.Interop.PendingCell>)[.. Columns.Select((_, column) =>
+                Mark(draft.GetValueOrDefault(column) ?? CellEdit.ServerDefault.Instance))])
+            .ToList();
+        return new PendingOverlay(cells, modified, [.. _deleted], drafts);
+    }
+
+    public SavePreview Preview()
+    {
         if (PlanFailure is { } failure)
         {
             throw new TableProException(failure);
         }
 
-        var statements = PlansNothing ? new List<PlannedStatement>() : edits.Select(Statement).ToList();
-        var save = new FakeRowSave(statements, Verdict, Outcome, Saving);
-        Saves.Add(save);
-        return save;
+        var statements = new List<PlannedStatement>();
+        if (!PlansNothing)
+        {
+            statements.AddRange(_cells.Keys.Select(key => key.Row).Distinct().OrderBy(row => row)
+                .Select(_ => new PlannedStatement("UPDATE", [])));
+            statements.AddRange(_deleted.OrderBy(row => row).Select(_ => new PlannedStatement("DELETE", [])));
+            statements.AddRange(_drafts.Select(_ => new PlannedStatement("INSERT", [])));
+        }
+
+        var preview = new SavePreview(statements, Verdict, _deleted.Count, statements.Count == 0);
+        Previews.Add(preview);
+        return preview;
     }
 
-    public void Dispose() => Disposals++;
-
-    private static PlannedStatement Statement(RowEdit edit) => edit switch
+    public async Task<RowSaveOutcome> SaveAsync(ResultSet? rows, bool confirmed, CancellationToken cancellationToken)
     {
-        RowEdit.Delete => new PlannedStatement("DELETE", []),
-        RowEdit.Update => new PlannedStatement("UPDATE", []),
-        _ => new PlannedStatement("INSERT", []),
-    };
-}
-
-internal sealed class FakeRowSave(
-    List<PlannedStatement> statements,
-    SaveGate verdict,
-    Func<RowSaveOutcome> outcome,
-    Gate? saving) : IRowSave
-{
-    public IReadOnlyList<PlannedStatement> Statements => statements;
-
-    public bool IsEmpty => statements.Count == 0;
-
-    public SaveGate Gate => verdict;
-
-    public int Runs { get; private set; }
-
-    public int Disposals { get; private set; }
-
-    public bool Confirmed { get; private set; }
-
-    public async Task<RowSaveOutcome> RunAsync(bool confirmed, CancellationToken cancellationToken)
-    {
-        Runs++;
-        Confirmed = confirmed;
-        if (saving is { } wait)
+        var record = new FakeSave(confirmed);
+        Saves.Add(record);
+        if (Saving is { } wait)
         {
             await wait.PassAsync(cancellationToken);
         }
 
-        return outcome();
+        var outcome = Outcome();
+        switch (outcome)
+        {
+            case RowSaveOutcome.Saved:
+                _cells.Clear();
+                _deleted.Clear();
+                _drafts.Clear();
+                break;
+            case RowSaveOutcome.Unknown:
+                _outcomeUnknown = true;
+                break;
+        }
+
+        return outcome;
+    }
+
+    public bool CopiesInserts { get; set; } = true;
+
+    // Each copy asked of the core: the format (null for INSERT and IN), the places and the columns.
+    public List<(GridCopyFormat? Format, long[] Places, int[] Columns)> CopiesAsked { get; } = [];
+
+    public GridCopy Copy(ResultSet? rows, IReadOnlyList<long> places, IReadOnlyList<int> columns, GridCopyFormat format)
+    {
+        CopiesAsked.Add((format, [.. places], [.. columns]));
+        return new GridCopy(format.ToString(), "{\"rows\":[]}", null, places.Count, 0);
+    }
+
+    public GridCopy CopyAsInsert(ResultSet? rows, IReadOnlyList<long> places, IReadOnlyList<int> columns)
+    {
+        CopiesAsked.Add((null, [.. places], [.. columns]));
+        return new GridCopy("INSERT", null, "application/sql", places.Count, 0);
+    }
+
+    public GridCopy CopyInClause(ResultSet? rows, IReadOnlyList<long> places, int column)
+    {
+        CopiesAsked.Add((null, [.. places], [column]));
+        return new GridCopy("IN", null, "application/sql", places.Count, 0);
+    }
+
+    // What the next paste reads, whatever the clipboard held.
+    public Func<PasteSource, IReadOnlyList<int>, bool, PasteRead> Pastes { get; set; } = (_, _, _) => PasteRead.Empty.Instance;
+
+    public List<(PasteSource Source, int[] InOrder, bool AtCell)> PasteReads { get; } = [];
+
+    public PasteRead ReadPaste(PasteSource source, IReadOnlyList<int> inOrder, bool atCell)
+    {
+        PasteReads.Add((source, [.. inOrder], atCell));
+        return Pastes(source, inOrder, atCell);
+    }
+
+    // Each pasted row a new row holding its name in the name column, as the core inserts them.
+    public EditSummary InsertPasted(IPastedRows rows)
+    {
+        if (rows is not FakePastedRows pasted || pasted.Inserted)
+        {
+            throw new TableProException(new CoreError("edit.paste_changed", ["edit.paste_changed"], "changed", null, null));
+        }
+
+        pasted.Inserted = true;
+        foreach (var name in pasted.Names)
+        {
+            var draft = NewDraft();
+            draft[1] = new CellEdit.Text(name);
+            _drafts.Add(draft);
+        }
+
+        return Summary();
     }
 
     public void Dispose() => Disposals++;
+
+    private EditSummary Summary()
+    {
+        var count = _cells.Count + _deleted.Count + _drafts.Count;
+        return new EditSummary(count, _drafts.Count, count > 0, false, false, _outcomeUnknown, false);
+    }
+
+    private static TablePro.Interop.PendingCell Mark(CellEdit edit) => edit switch
+    {
+        CellEdit.Text text => new TablePro.Interop.PendingCell(TablePro.Interop.PendingKind.Value, text.Value),
+        CellEdit.Float number =>
+            new TablePro.Interop.PendingCell(TablePro.Interop.PendingKind.Value, number.Value, Float: true),
+        CellEdit.Toggle flag => new TablePro.Interop.PendingCell(
+            TablePro.Interop.PendingKind.Value, flag.Value ? "true" : "false", Toggle: true),
+        CellEdit.Null => new TablePro.Interop.PendingCell(TablePro.Interop.PendingKind.Null, string.Empty),
+        _ => new TablePro.Interop.PendingCell(TablePro.Interop.PendingKind.Default, string.Empty),
+    };
+}
+
+// Rows a paste read, each one name; the core's reading is tested in core::import and the ffi tests.
+internal sealed class FakePastedRows(params string[] names) : IPastedRows
+{
+    public IReadOnlyList<string> Names => names;
+
+    public long Count => names.Length;
+
+    public long Skipped { get; init; }
+
+    public bool AsksFirst { get; init; }
+
+    public bool Inserted { get; set; }
+
+    public bool Disposed { get; private set; }
+
+    public void Dispose() => Disposed = true;
+}
+
+// One save asked of the core editor, with whether Safe Mode's question was answered.
+internal sealed class FakeSave(bool confirmed)
+{
+    public bool Confirmed => confirmed;
+
+    // Kept for tests that counted a save's runs; one SaveAsync is one run.
+    public int Runs { get; } = 1;
 }
 
 // A query tab's result view, which answers each question as the test set it and keeps what it was asked.
@@ -995,7 +1417,10 @@ internal sealed class FakeResultEditView : IResultEditView
     // What keeping the open editor's text does, as the grid raises CellEditCommitting.
     public Action? OnCommit { get; set; }
 
-    public bool DiscardsForReplace { get; set; } = true;
+    public SaveBeforeClose ReplaceAnswer { get; set; } = SaveBeforeClose.DontSave;
+
+    // The table each question before a replacement named, and whether it offered Save.
+    public List<(string Table, bool OffersSave)> ReplacesNamed { get; } = [];
 
     public bool Discards { get; set; } = true;
 
@@ -1008,6 +1433,16 @@ internal sealed class FakeResultEditView : IResultEditView
     public bool ConfirmsDelete { get; set; } = true;
 
     public bool ConfirmsSave { get; set; } = true;
+
+    public bool ConfirmsPaste { get; set; } = true;
+
+    public List<long> PastesAsked { get; } = [];
+
+    public Task<bool> ConfirmPasteAsync(long rows)
+    {
+        PastesAsked.Add(rows);
+        return Task.FromResult(ConfirmsPaste);
+    }
 
     public int EditsShown { get; private set; }
 
@@ -1033,10 +1468,11 @@ internal sealed class FakeResultEditView : IResultEditView
 
     public void FocusRow(int row) => Focused.Add(row);
 
-    public Task<bool> ConfirmDiscardForReplaceAsync(ResultReplacement reason)
+    public Task<SaveBeforeClose> AskSaveBeforeReplaceAsync(ResultReplacement reason, string table, bool offerSave)
     {
         ReplacesAsked.Add(reason);
-        return Task.FromResult(DiscardsForReplace);
+        ReplacesNamed.Add((table, offerSave));
+        return Task.FromResult(ReplaceAnswer);
     }
 
     public Task<bool> ConfirmDiscardAsync() => Task.FromResult(Discards);
@@ -1048,9 +1484,13 @@ internal sealed class FakeResultEditView : IResultEditView
         return Task.FromResult(CloseAnswer);
     }
 
+    // What happens while the question is up, as a close from elsewhere.
+    public Action? OnDeleteAsked { get; set; }
+
     public Task<bool> ConfirmDeleteAsync(string table, int rows)
     {
         DeletesAsked.Add(rows);
+        OnDeleteAsked?.Invoke();
         return Task.FromResult(ConfirmsDelete);
     }
 
@@ -1077,4 +1517,61 @@ internal static class Errors
 {
     public static CoreError Of(string code, SecretKind? secret = null, HostKeyFailure? hostKey = null) =>
         new(code, [code], code, null, null, secret, hostKey);
+
+    // An encrypted file opened with no key, then with a wrong one.
+    public static CoreError FileKeyRequired(string path) => FileKey("driver.file_key_required", path);
+
+    public static CoreError FileKeyRefused(string path) => FileKey("driver.file_key_refused", path);
+
+    private static CoreError FileKey(string code, string path) => new(code, [code], code, null, path);
+}
+
+internal sealed class FakeScriptRun(IReadOnlyList<ScriptEvent> events) : ITabScriptRun
+{
+    // Waited at before the last event, as a run waits for the server.
+    public Gate? Reading { get; set; }
+
+    public int Cancels { get; private set; }
+
+    public int Disposals { get; private set; }
+
+    public List<int> Released { get; } = [];
+
+    public static ScriptEvent.Batch Batch(int index, BatchVerdict verdict, params ScriptEntry[] entries) =>
+        new(index, entries, verdict, TransactionState.Idle, Lost: false, TimeSpan.FromMilliseconds(5));
+
+    public static ScriptEvent.Finished Finished(TransactionState transaction = TransactionState.Idle) =>
+        new(transaction, Lost: false, LossTold: false);
+
+    public static ScriptEntry.ResultSet Rows(int setIndex, long rows) =>
+        new(setIndex, rows, null, Truncation.Complete, null, null);
+
+    public static FakeScriptRun Commands(int batches) => new(
+    [
+        .. Enumerable.Range(0, batches).Select(index => Batch(index, BatchVerdict.Completed, new ScriptEntry.Command(1))),
+        Finished(),
+    ]);
+
+    public async IAsyncEnumerable<ScriptEvent> ReadEventsAsync(
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        for (var index = 0; index < events.Count; index++)
+        {
+            if (index == events.Count - 1 && Reading is { } reading)
+            {
+                await reading.PassAsync(cancellationToken);
+            }
+
+            yield return events[index];
+        }
+    }
+
+    // A fake run's sets live in no core.
+    public ResultSet? GetResultSet(int setIndex) => null;
+
+    public void ReleaseSet(int setIndex) => Released.Add(setIndex);
+
+    public void Cancel() => Cancels++;
+
+    public void Dispose() => Disposals++;
 }

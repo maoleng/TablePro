@@ -79,9 +79,11 @@ fn build_registry() -> DriverRegistry {
     r.register(Arc::new(tablepro_driver_cassandra::CassandraDriver));
     r.register(Arc::new(tablepro_driver_clickhouse::ClickhouseDriver));
     r.register(Arc::new(tablepro_driver_duckdb::DuckDbDriver));
+    r.register(Arc::new(tablepro_driver_libsql::LibsqlDriver));
     r.register(Arc::new(tablepro_driver_mongodb::MongoDriver));
     r.register(Arc::new(tablepro_driver_mssql::MssqlDriver));
     r.register(Arc::new(tablepro_driver_mysql::MysqlDriver));
+    r.register(Arc::new(tablepro_driver_oracle::OracleDriver));
     r.register(Arc::new(tablepro_driver_postgres::PgDriver));
     r.register(Arc::new(tablepro_driver_redis::RedisDriver));
     r.register(Arc::new(tablepro_driver_sqlite::SqliteDriver));
@@ -195,7 +197,8 @@ mod tests {
         adw::init().expect("libadwaita initialises under the test backend");
         register_test_resources();
 
-        let builder = gtk4::Builder::from_resource(&format!("{}/shortcuts-dialog.ui", config::RESOURCE_BASE_PATH));
+        let builder =
+            gtk4::Builder::from_resource(&format!("{}/builder/shortcuts-dialog.ui", config::RESOURCE_BASE_PATH));
         let dialog = builder
             .object::<adw::ShortcutsDialog>("shortcuts_dialog")
             .expect("shortcuts_dialog is an AdwShortcutsDialog");

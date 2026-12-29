@@ -43,8 +43,29 @@ internal sealed class FakeConnector : IConnector<FakeDatabase>
         return await OpenAsync(cancellationToken);
     }
 
-    public Task<FakeDatabase> OpenFileAsync(string path, string? engineId, CancellationToken cancellationToken) =>
-        OpenAsync(cancellationToken);
+    // The key each open of a file was given.
+    public List<string?> FileKeys { get; } = [];
+
+    public Task<FakeDatabase> OpenFileAsync(
+        string path, string? engineId, string? key, CancellationToken cancellationToken)
+    {
+        FileKeys.Add(key);
+        return OpenAsync(cancellationToken);
+    }
+
+    // Each team row connect, by the copy's name, with the secrets it logged in with.
+    public List<(string Name, ConnectionSecrets Secrets)> SharedRows { get; } = [];
+
+    public async Task<FakeDatabase> ConnectSharedRowAsync(
+        TeamConnectionCopy copy,
+        string? database,
+        ConnectionSecrets secrets,
+        CancellationToken cancellationToken)
+    {
+        Databases.Add(database);
+        SharedRows.Add((copy.Connection.Name, secrets));
+        return await OpenAsync(cancellationToken);
+    }
 
     private async Task<FakeDatabase> OpenAsync(CancellationToken cancellationToken)
     {
@@ -104,10 +125,37 @@ internal sealed class FakeConnectionView : IConnectionView<FakeDatabase>
         return Task.FromResult(Answer(kind));
     }
 
+    // The answers to the questions about a file's key, in turn; none left closes the question.
+    public Queue<SecretAnswer> FileKeyAnswers { get; } = new();
+
+    public Task<SecretAnswer?> AskFileKeyAsync(PromptPurpose.FileKey question, CancellationToken cancellationToken)
+    {
+        Shown.Add($"asked key of {question.Path}, {question.Reason}");
+        return Task.FromResult(FileKeyAnswers.TryDequeue(out var answer) ? answer : null);
+    }
+
     public Task<bool> RecoverHostKeyAsync(Guid id, HostKeyFailure failure, CancellationToken cancellationToken)
     {
         Shown.Add("host key " + failure.Host);
         return Task.FromResult(ForgetsHostKey);
+    }
+
+    public Task<bool> RecoverHostKeyAsync(SavedConnection copy, HostKeyFailure failure, CancellationToken cancellationToken)
+    {
+        Shown.Add("host key " + failure.Host + " of " + copy.Name);
+        return Task.FromResult(ForgetsHostKey);
+    }
+
+    // What the local use question answers, and each question asked, by the uses it named.
+    public LocalUseAnswer LocalUseAnswer { get; set; } = LocalUseAnswer.Connect;
+
+    public List<IReadOnlyList<LocalUse>> LocalUseQuestions { get; } = [];
+
+    public Task<LocalUseAnswer> AskLocalUseAsync(LocalUseQuestion question, CancellationToken cancellationToken)
+    {
+        LocalUseQuestions.Add(question.Uses);
+        Shown.Add("asked local use");
+        return Task.FromResult(LocalUseAnswer);
     }
 
     public void CancelRecovery() => RecoveriesCancelled++;

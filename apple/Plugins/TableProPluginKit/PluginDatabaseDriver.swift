@@ -59,6 +59,8 @@ public struct PluginRowChange: Sendable {
     public let rowIndex: Int
     public let type: ChangeType
     public let cellChanges: [(columnIndex: Int, columnName: String, oldValue: PluginCellValue, newValue: PluginCellValue)]
+    // An insert made by duplicating or pasting carries the row it was filled from, as the grid had read it. A value
+    // edited since is only in `insertedRowData`, which is what a driver writes.
     public let originalRow: [PluginCellValue]?
 
     /// The columns the row has no field for once the change is applied: a field an update removes,
@@ -75,6 +77,10 @@ public struct PluginRowChange: Sendable {
     // row's `insertedRowData` cells. Such a cell still holds the text `__DEFAULT__`, which a driver built before this
     // field reads as the default. Every other cell is a value, that text included.
     public var defaultColumns: Set<Int>?
+
+    // The new values that have a type of their own to keep, by column index: a copied row's cells, or an edit's that puts
+    // an old value back. See `PluginQueryResult.valueTypes`.
+    public var valueTypes: [Int: String]?
 
     public init(
         rowIndex: Int,
@@ -118,6 +124,23 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
         context: PluginStatementContext
     ) async throws -> PluginQueryResult
 
+    /// Whether this driver fills a column-batch sink itself (the #4523 sink). The host writes a read straight into the
+    /// core store through the sink only when this is true; the default is false, and the driver keeps the frozen
+    /// `[[PluginCellValue]]` path unchanged.
+    var providesColumnBatchSink: Bool { get }
+
+    /// Runs a user query and writes each row's cells straight into `sink` (the column-batch sink of #4523), returning
+    /// the result's shape and run without its rows. The host calls this only when ``providesColumnBatchSink`` is true.
+    /// The default replays the frozen `[[PluginCellValue]]` path into the sink, so a driver built before this keeps
+    /// loading.
+    func executeUserQuery(
+        query: String,
+        rowCap: Int?,
+        parameters: [PluginCellValue]?,
+        context: PluginStatementContext,
+        into sink: PluginColumnBatchSink
+    ) async throws -> PluginSinkedResult
+
     /// Runs a read and stops once `rowCap` rows are known to be exceeded, instead of materializing
     /// the whole result and discarding the tail. Optional: return nil when the driver cannot bound
     /// the fetch at its source.
@@ -144,6 +167,15 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     /// Only a failure to run the batch at all throws. A server error inside it is part of the answer, because the
     /// statements after it may still have run and returned results.
     func executeBatch(query: String, rowCap: Int?, parameters: [PluginCellValue]?) async throws -> PluginBatchResult?
+
+    // As above. Past `resultByteLimit`, counted over every result set, the batch keeps no more rows and still runs to
+    // its end.
+    func executeBatch(
+        query: String,
+        rowCap: Int?,
+        parameters: [PluginCellValue]?,
+        context: PluginStatementContext
+    ) async throws -> PluginBatchResult?
 
     // In order, in one exchange, stopping at the first failure: nothing after it reaches the server. One outcome per
     // statement that ran, a failure last. Nil when this batch cannot be held to that, and the host sends each alone.
@@ -186,9 +218,10 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     func fetchIndexes(table: String, schema: String?) async throws -> [PluginIndexInfo]
 
     /// The `CREATE INDEX` statements this table needs that `fetchTableDDL` does not already
-    /// declare, ready to run. A dump replays them after the data, which is where every engine's
-    /// own tool puts them, so a bulk load is not paying to maintain an index it is about to have
-    /// rebuilt anyway.
+    /// declare, ready to run, followed by whatever else the engine's own dump tool writes after the
+    /// rows (PostgreSQL: a `NOT VALID` check, row-level security, rules). A dump replays them after
+    /// the data, so a bulk load is not paying to maintain an index it is about to have rebuilt
+    /// anyway, and a check is not run against the rows it was added to skip.
     ///
     /// This is DDL text rather than `PluginIndexInfo` because that struct cannot carry an
     /// expression key, an operator class, an `INCLUDE` list, a storage parameter or a per-column
@@ -213,6 +246,11 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     /// inline. A driver that answers here must not also declare the same comments in
     /// `fetchTableDDL`, or the dump sets each one twice.
     func fetchCommentDDL(table: String, schema: String?) async throws -> [String]
+
+    // What one table's DDL shown on its own needs beyond its CREATE, comments and indexes: the sequences and types it
+    // reads, created before it, and what a dump adds after every table's rows (foreign keys, a sequence's OWNED BY).
+    // Nil keeps the host's own preamble of `fetchDependentSequences` and `fetchDependentTypes`. A dump never reads it.
+    func fetchStandaloneTableDDL(table: String, schema: String?) async throws -> PluginStandaloneTableDDL?
 
     // A driver whose fetchTableMetadata reads rows answers this from the catalog alone.
     func fetchObjectComment(table: String, schema: String?) async throws -> String?
@@ -255,6 +293,10 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     /// carrying its own schema. Nil means the host asks each schema in turn.
     func fetchUserDefinedTypes(inSchemas schemas: [String]) async throws -> [PluginUserDefinedTypeInfo]?
 
+    /// The side kinds of a catalog load in as few round trips as the engine allows, one answer per kind asked.
+    /// The default asks each kind in turn.
+    func fetchCatalogSideObjects(_ request: PluginCatalogSideRequest) async -> PluginCatalogSideObjects
+
     /// Reads one type again, definition included. The type must be one this driver listed,
     /// because its `identity` is the driver's own key for finding it.
     func fetchUserDefinedType(_ type: PluginUserDefinedTypeInfo) async throws -> PluginUserDefinedTypeInfo
@@ -283,6 +325,13 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     /// What the session is holding, so a caller does not open, commit or roll back a transaction
     /// over one the user already has open. A driver that cannot ask keeps the `.unknown` default.
     func sessionTransactionState() async -> PluginSessionTransactionState
+
+    /// What the session holds beyond what the host reads from the statements it sent. Empty by default.
+    var sessionHeldState: PluginSessionHeldState { get }
+
+    /// The host ran the connection's startup commands, which it runs again on every session that replaces this one, so
+    /// what they left is no loss. Does nothing by default.
+    func startupCommandsFinished()
 
     /// Reads and consumes what the session printed since the last read, which the app asks for after each statement
     /// the editor runs, on the same session. A driver whose engine prints nothing keeps the empty default.
@@ -325,6 +374,9 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     // file outside `folder`, because the folder's SQL is untrusted. Nothing runs on this connection.
     func importExportedDatabase(from folder: URL, into file: URL) async throws
     var serverVersion: String? { get }
+    // What the inspector, the connection test and the assistant show. Read on the main thread, so it returns what
+    // `connect()` already read and never asks the server.
+    var serverIdentity: PluginServerIdentity? { get }
     /// The warning the server sent with a login that succeeded, in the server's own words, such as an Oracle
     /// password in its grace period, or `nil` when there was none. The app reads it once `connect()` returns.
     var connectionWarning: String? { get }
@@ -368,6 +420,23 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     func fetchAllCommentDDL(schema: String?) async throws -> [String: [String]]
     func fetchAllDependentSequences(schema: String?) async throws -> [String: [PluginSequenceInfo]]
     func fetchAllDependentTypes(schema: String?) async throws -> [String: [PluginEnumTypeInfo]]
+    // The plain read of the same name, in text that names the object's own schema wherever the session sits.
+    func fetchDependentSequencesForExport(table: String, schema: String?) async throws -> [PluginSequenceInfo]
+    func fetchDependentTypesForExport(table: String, schema: String?) async throws -> [PluginEnumTypeInfo]
+    func fetchViewDefinitionForExport(view: String, schema: String?) async throws -> String
+    func fetchRoutineDDLForExport(_ routine: PluginRoutineInfo) async throws -> String
+    func fetchTriggerDDLForExport(_ trigger: PluginTriggerInfo) async throws -> String
+    // The statements that add the table's foreign keys, each in the state it is in, for after every table's rows. Nil
+    // where `fetchForeignKeys` says all there is.
+    func fetchForeignKeyDDL(table: String, schema: String?) async throws -> [String]?
+    // `fetchTableDDL` for the tables of the schema it can answer from one snapshot, keyed by table name, each the text
+    // the per-table read gives. A table it leaves out is read alone.
+    func fetchAllTableDDL(schema: String?) async throws -> [String: String]
+    // Each table of the schema that table inheritance ties to another, by name. Empty where the engine has none.
+    func fetchAllTableInheritance(schema: String?) async throws -> [String: PluginTableInheritance]
+    // A read of `qualifiedName` without the rows these descendants hold, which a dump writes into their own tables;
+    // nil leaves out every descendant. Names are qualified and quoted. Nil where the engine has no table inheritance.
+    func rowSource(of qualifiedName: String, excludingDescendants descendants: [String]?) -> PluginRowSource?
     func fetchAllTableMetadata(schema: String?) async throws -> [String: PluginTableMetadata]
     var providesBulkTableMetadataFetch: Bool { get }
     func fetchAllDatabaseMetadata() async throws -> [PluginDatabaseMetadata]
@@ -428,6 +497,9 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     func buildBrowseQuery(table: String, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String], limit: Int, offset: Int) -> String?
     func buildFilteredQuery(table: String, filters: [(column: String, op: String, value: String)], logicMode: String, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String], limit: Int, offset: Int) -> String?
     func buildBrowseQuery(table: String, schema: String?, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String], limit: Int, offset: Int) -> String?
+    // The same page for one tab of the grid: `browse` is that tab's, the same for each page it reads and another for every
+    // other tab, so a driver that keeps a window across pages keeps one per tab. The default asks the requirement above.
+    func buildBrowseQuery(table: String, schema: String?, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String], limit: Int, offset: Int, browse: UUID) -> String?
     func buildFilteredQuery(table: String, schema: String?, filters: [(column: String, op: String, value: String)], logicMode: String, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String], limit: Int, offset: Int) -> String?
     func buildFilteredQuery(table: String, schema: String?, filters: [(column: String, op: String, value: String)], logicMode: String, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String], limit: Int, offset: Int, columnKinds: [String: PluginColumnKind]) -> String?
     func buildFilteredQuery(table: String, schema: String?, queryFilters: [PluginQueryFilter], logicMode: String, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String], limit: Int, offset: Int, columnKinds: [String: PluginColumnKind]) -> String?
@@ -510,6 +582,8 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     func generateDropColumnSQL(table: String, schema: String?, columnName: String) -> String?
     func generateAddIndexSQL(table: String, schema: String?, index: PluginIndexDefinition) -> String?
     func generateDropIndexSQL(table: String, schema: String?, indexName: String) -> String?
+    // The index as `fetchIndexes` read it, for a driver whose statement depends on what owns it.
+    func generateDropIndexSQL(table: String, schema: String?, index: PluginIndexDefinition) -> String?
     func generateModifyIndexSQL(table: String, schema: String?, oldIndexName: String, newIndex: PluginIndexDefinition) -> String?
     func generateAddForeignKeySQL(table: String, schema: String?, fk: PluginForeignKeyDefinition) -> String?
     func generateDropForeignKeySQL(table: String, schema: String?, constraintName: String) -> String?
@@ -517,6 +591,11 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     func generateDropCheckConstraintSQL(table: String, schema: String?, constraintName: String) -> String?
     func generateRenameCheckConstraintSQL(table: String, schema: String?, from oldName: String, to newName: String) -> String?
     func generateModifyPrimaryKeySQL(table: String, schema: String?, oldColumns: [String], newColumns: [String], constraintName: String?) -> [String]?
+
+    // What the host calls. One entry per request, for a server that refuses a second statement in the same one. The
+    // defaults send the single text of the requirements above as one entry.
+    func generateAddColumnStatements(table: String, schema: String?, column: PluginColumnDefinition) -> [String]?
+    func generateModifyColumnStatements(table: String, schema: String?, oldColumn: PluginColumnDefinition, newColumn: PluginColumnDefinition) -> [String]?
 
     /// The statements that put `table`'s columns into `desiredOrder`, or nil where the engine
     /// cannot reorder them.
@@ -739,6 +818,10 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     // Nil where the engine does not check, so its views stay read-only.
     func fetchViewRowEditing(view: String, schema: String?) async throws -> PluginViewRowEditing?
 
+    // False where a read of the table can return two rows with one primary key: a PostgreSQL inheritance parent reads
+    // its children's rows, which its own key does not cover. The default is true.
+    func primaryKeyNamesOneRow(table: String, schema: String?) async throws -> Bool
+
     // Nil where the engine has no sequences, which keeps the sequence commands off the menu.
     func fetchSequenceDetails(sequence: String, schema: String?) async throws -> PluginSequenceDetails?
 
@@ -774,6 +857,9 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
 
     func injectRowLimit(_ sql: String, limit: Int) -> String?
 
+    // Rows `offset + 1` to `offset + limit` of `statement` in the connected server's spelling, `columns` in order where it must name them; nil keeps the dialect's.
+    func windowedStatement(_ statement: String, columns: [String], limit: Int, offset: Int) -> String?
+
     func quoteIdentifier(_ name: String) -> String
 
     func escapeStringLiteral(_ value: String) -> String
@@ -802,6 +888,11 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     /// left the existing trigger VALID. PostgreSQL does not qualify: it refuses a `CREATE OR REPLACE FUNCTION` whose
     /// return type changed, which a `DROP` first allows. Defaults to false, which keeps the `DROP`.
     var replacesDefinitionsInPlace: Bool { get }
+
+    /// Whether a function and a procedure of one name are one object to this engine. PostgreSQL, SQL Server and
+    /// Oracle keep one namespace for both; MySQL keeps two, so function `calc` and procedure `calc` stand side by
+    /// side. Defaults to true.
+    var routinesShareOneNamespace: Bool { get }
 
     var supportsTransactionalDDL: Bool { get }
 
@@ -844,10 +935,23 @@ public protocol PluginDatabaseDriver: AnyObject, Sendable {
     /// forwards to the requirement above.
     func streamRows(query: String, context: PluginStatementContext) -> AsyncThrowingStream<PluginStreamElement, Error>
     func streamExportRows(query: String, context: PluginStatementContext) -> AsyncThrowingStream<PluginExportStreamElement, Error>
+
+    // A SQL literal that stores `value` as the type `PluginQueryResult.valueTypes` gave for it, or as its column's type.
+    // Nil when that type does not hold the value whole or needs no literal of its own, and the host then writes the
+    // value as any other.
+    func literal(for value: PluginCellValue, valueType: String) -> String?
+
+    // A select item that reads, for each row, the type a value of `column` holds, as `PluginQueryResult.valueTypes`
+    // spells it. Nil for a column whose own type says it.
+    func valueTypeExpression(forColumn column: String, typeName: String) -> String?
 }
 
 public extension PluginDatabaseDriver {
     var capabilities: PluginCapabilities { [] }
+
+    func literal(for value: PluginCellValue, valueType: String) -> String? { nil }
+
+    func valueTypeExpression(forColumn column: String, typeName: String) -> String? { nil }
 
     /// A driver that cannot see inside its own connect keeps the plain path. The app still
     /// reports the stages either side of this call, so the window is never blank.
@@ -938,6 +1042,10 @@ public extension PluginDatabaseDriver {
 
     func fetchUserDefinedTypes(inSchemas schemas: [String]) async throws -> [PluginUserDefinedTypeInfo]? { nil }
 
+    func fetchCatalogSideObjects(_ request: PluginCatalogSideRequest) async -> PluginCatalogSideObjects {
+        await fetchCatalogSideObjectsOneByOne(request)
+    }
+
     func fetchUserDefinedType(_ type: PluginUserDefinedTypeInfo) async throws -> PluginUserDefinedTypeInfo {
         guard let definition = type.definition, !definition.isEmpty else {
             throw PluginObjectSourceError.unsupported(type.name)
@@ -1025,6 +1133,7 @@ public extension PluginDatabaseDriver {
     func generateDropRelationSQL(name: String, kind: PluginExportObjectKind, schema: String?) -> String? { nil }
     var triggerEditUsesReplace: Bool { false }
     var replacesDefinitionsInPlace: Bool { false }
+    var routinesShareOneNamespace: Bool { true }
     var supportsTransactionalDDL: Bool { false }
 
     var supportsSchemas: Bool { false }
@@ -1064,10 +1173,6 @@ public extension PluginDatabaseDriver {
         _ = try await execute(query: "ROLLBACK")
     }
 
-    func sessionTransactionState() async -> PluginSessionTransactionState { .unknown }
-
-    func fetchServerOutput() async throws -> PluginServerOutput { .none }
-
     func cancelQuery() throws {}
 
     func applyQueryTimeout(_ seconds: Int) async throws {}
@@ -1085,6 +1190,8 @@ public extension PluginDatabaseDriver {
     }
 
     var serverVersion: String? { nil }
+
+    var serverIdentity: PluginServerIdentity? { nil }
 
     var connectionWarning: String? { nil }
 
@@ -1173,6 +1280,8 @@ public extension PluginDatabaseDriver {
     /// statements from `fetchTableDDL` in the same change.
     func fetchCommentDDL(table: String, schema: String?) async throws -> [String] { [] }
 
+    func fetchStandaloneTableDDL(table: String, schema: String?) async throws -> PluginStandaloneTableDDL? { nil }
+
     func fetchObjectComment(table: String, schema: String?) async throws -> String? {
         try await fetchTableMetadata(table: table, schema: schema).comment
     }
@@ -1198,6 +1307,9 @@ public extension PluginDatabaseDriver {
     func fetchAllCommentDDL(schema: String?) async throws -> [String: [String]] { [:] }
     func fetchAllDependentSequences(schema: String?) async throws -> [String: [PluginSequenceInfo]] { [:] }
     func fetchAllDependentTypes(schema: String?) async throws -> [String: [PluginEnumTypeInfo]] { [:] }
+    func fetchAllTableDDL(schema: String?) async throws -> [String: String] { [:] }
+    func fetchAllTableInheritance(schema: String?) async throws -> [String: PluginTableInheritance] { [:] }
+    func rowSource(of qualifiedName: String, excludingDescendants descendants: [String]?) -> PluginRowSource? { nil }
 
     // One read per table. A driver with a schema-wide query overrides it.
     func fetchAllIndexes(schema: String?) async throws -> [String: [PluginIndexInfo]] {
@@ -1310,9 +1422,6 @@ public extension PluginDatabaseDriver {
 
     func buildBrowseQuery(table: String, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String], limit: Int, offset: Int) -> String? { nil }
     func buildFilteredQuery(table: String, filters: [(column: String, op: String, value: String)], logicMode: String, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String], limit: Int, offset: Int) -> String? { nil }
-    func buildBrowseQuery(table: String, schema: String?, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String], limit: Int, offset: Int) -> String? {
-        buildBrowseQuery(table: table, sortColumns: sortColumns, columns: columns, limit: limit, offset: offset)
-    }
     func buildFilteredQuery(table: String, schema: String?, filters: [(column: String, op: String, value: String)], logicMode: String, sortColumns: [(columnIndex: Int, ascending: Bool)], columns: [String], limit: Int, offset: Int) -> String? {
         buildFilteredQuery(table: table, filters: filters, logicMode: logicMode, sortColumns: sortColumns, columns: columns, limit: limit, offset: offset)
     }
@@ -1416,19 +1525,6 @@ public extension PluginDatabaseDriver {
     func generateModifyPrimaryKeySQL(table: String, oldColumns: [String], newColumns: [String], constraintName: String?) -> [String]? { nil }
     func generateMoveColumnSQL(table: String, column: PluginColumnDefinition, afterColumn: String?) -> String? { nil }
 
-    func generateAddColumnSQL(table: String, schema: String?, column: PluginColumnDefinition) -> String? {
-        generateAddColumnSQL(table: table, column: column)
-    }
-
-    func generateModifyColumnSQL(
-        table: String,
-        schema: String?,
-        oldColumn: PluginColumnDefinition,
-        newColumn: PluginColumnDefinition
-    ) -> String? {
-        generateModifyColumnSQL(table: table, oldColumn: oldColumn, newColumn: newColumn)
-    }
-
     func generateDropColumnSQL(table: String, schema: String?, columnName: String) -> String? {
         generateDropColumnSQL(table: table, columnName: columnName)
     }
@@ -1439,6 +1535,10 @@ public extension PluginDatabaseDriver {
 
     func generateDropIndexSQL(table: String, schema: String?, indexName: String) -> String? {
         generateDropIndexSQL(table: table, indexName: indexName)
+    }
+
+    func generateDropIndexSQL(table: String, schema: String?, index: PluginIndexDefinition) -> String? {
+        generateDropIndexSQL(table: table, schema: schema, indexName: index.name)
     }
 
     func generateModifyIndexSQL(
@@ -1589,6 +1689,8 @@ public extension PluginDatabaseDriver {
 
     func fetchViewRowEditing(view: String, schema: String?) async throws -> PluginViewRowEditing? { nil }
 
+    func primaryKeyNamesOneRow(table: String, schema: String?) async throws -> Bool { true }
+
     func fetchSequenceDetails(sequence: String, schema: String?) async throws -> PluginSequenceDetails? { nil }
 
     func sequenceNextValueStatement(
@@ -1623,6 +1725,8 @@ public extension PluginDatabaseDriver {
 
     func injectRowLimit(_ sql: String, limit: Int) -> String? { nil }
 
+    func windowedStatement(_ statement: String, columns: [String], limit: Int, offset: Int) -> String? { nil }
+
     func createViewTemplate() -> String? { nil }
     func editViewFallbackTemplate(viewName: String) -> String? { nil }
     func createSequenceTemplate() -> String? { nil }
@@ -1654,6 +1758,15 @@ public extension PluginDatabaseDriver {
         nil
     }
 
+    func executeBatch(
+        query: String,
+        rowCap: Int?,
+        parameters: [PluginCellValue]?,
+        context: PluginStatementContext
+    ) async throws -> PluginBatchResult? {
+        try await executeBatch(query: query, rowCap: rowCap, parameters: parameters)
+    }
+
     func executeStatements(_ statements: [PluginBatchStatement]) async throws -> [PluginBatchStatementOutcome]? {
         nil
     }
@@ -1683,6 +1796,20 @@ public extension PluginDatabaseDriver {
         )
     }
 
+    // Needs the same of `streamRows(query:context:)`.
+    func boundedQueryFromStream(
+        query: String,
+        rowCap: Int?,
+        context: PluginStatementContext
+    ) async throws -> PluginQueryResult {
+        try await PluginBoundedStream.collect(
+            streamRows(query: query, context: context),
+            rowCap: rowCap,
+            byteLimit: context.resultByteLimit,
+            startedAt: Date()
+        )
+    }
+
     func execute(query: String, context: PluginStatementContext) async throws -> PluginQueryResult {
         try await execute(query: query)
     }
@@ -1696,6 +1823,20 @@ public extension PluginDatabaseDriver {
         try await PluginParameterBinder.withHostContext(context) {
             try await executeUserQuery(query: query, rowCap: rowCap, parameters: parameters)
         }
+    }
+
+    var providesColumnBatchSink: Bool { false }
+
+    func executeUserQuery(
+        query: String,
+        rowCap: Int?,
+        parameters: [PluginCellValue]?,
+        context: PluginStatementContext,
+        into sink: PluginColumnBatchSink
+    ) async throws -> PluginSinkedResult {
+        let result = try await executeUserQuery(query: query, rowCap: rowCap, parameters: parameters, context: context)
+        sink.append(result: result)
+        return PluginSinkedResult(from: result)
     }
 
     func executeParameterized(
@@ -1831,15 +1972,7 @@ public extension PluginDatabaseDriver {
         guard let cap = rowCap, cap > 0, raw.rows.count > cap else {
             return raw
         }
-        return PluginQueryResult(
-            columns: raw.columns,
-            columnTypeNames: raw.columnTypeNames,
-            rows: Array(raw.rows.prefix(cap)),
-            rowsAffected: raw.rowsAffected,
-            executionTime: raw.executionTime,
-            isTruncated: true,
-            statusMessage: raw.statusMessage
-        )
+        return PluginBoundedStream.trimmed(raw, rowCap: cap, byteLimit: nil)
     }
 }
 

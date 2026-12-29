@@ -25,7 +25,7 @@ private final class PagedScanChannel: RedisCommandChannel, @unchecked Sendable {
     func connect(reportingStage report: @escaping ConnectionStageReporter) async throws {}
     func disconnect() {}
     func cancelCurrentQuery() {}
-    func serverVersion() -> String? { "8.0.0" }
+    func serverRelease() -> RedisServerRelease? { RedisServerRelease(product: "Redis", version: "8.0.0", redisVersion: "8.0.0") }
     func currentDatabase() -> Int { 0 }
     func reportedDatabaseCount() async throws -> Int? { 16 }
     func keyCountsByDatabase() async throws -> [Int: Int]? { nil }
@@ -71,6 +71,15 @@ struct RedisExactCountTests {
             ["SCAN", "0", "MATCH", "user:*", "COUNT", "1000", "TYPE", "hash"],
             ["SCAN", "17", "MATCH", "user:*", "COUNT", "1000", "TYPE", "hash"]
         ])
+    }
+
+    @Test("Two keys whose names differ only in Unicode form count as two")
+    func unicodeSpellingsCountApart() async throws {
+        let channel = StubRedisChannel([
+            .array([.string("0"), .array([.string("caf\u{E9}"), .string("cafe\u{301}"), .string("caf\u{E9}")])])
+        ])
+
+        #expect(try await channel.countKeys(pattern: nil, type: nil) == 2)
     }
 
     @Test("The count reads the filters the way the browse does")

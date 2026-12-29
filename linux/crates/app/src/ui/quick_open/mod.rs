@@ -1,4 +1,3 @@
-mod matching;
 mod past_source;
 #[cfg(test)]
 mod past_tests;
@@ -161,9 +160,7 @@ impl QuickOpen {
             .vexpand(true)
             .child(&list)
             .build();
-        let status = adw::StatusPage::builder()
-            .title(gettext("Loading Tables and Views"))
-            .build();
+        let status = crate::ui::loading_page::loading_page(&gettext("Loading Tables and Views"));
         status.add_css_class("compact");
         let stack = gtk::Stack::new();
         stack.set_vexpand(true);
@@ -171,7 +168,7 @@ impl QuickOpen {
         stack.add_named(&status, Some("status"));
         stack.set_visible_child_name("status");
         let entry = gtk::SearchEntry::builder()
-            .placeholder_text(gettext("Search tables and views"))
+            .placeholder_text(gettext("Search tables and views…"))
             .hexpand(true)
             .margin_top(12)
             .margin_bottom(6)
@@ -181,7 +178,7 @@ impl QuickOpen {
         entry.update_property(&[gtk::accessible::Property::Label(&gettext("Search tables and views"))]);
         let banner = adw::Banner::builder()
             .title(gettext("Could not load tables and views."))
-            .button_label(gettext("Retry"))
+            .button_label(gettext("_Try Again"))
             .revealed(false)
             .build();
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -428,10 +425,11 @@ impl QuickOpen {
         self.refresh_notice();
         if snapshot.generation == 0 {
             if snapshot.last_error.is_some() {
+                crate::ui::loading_page::show_spinner(&widgets.status, false);
                 widgets.status.set_title(&gettext("Could Not Load Tables and Views"));
                 widgets
                     .status
-                    .set_description(Some(&gettext("Use Retry to try again.")));
+                    .set_description(Some(&gettext("Use Try Again to load them.")));
             }
             return;
         }
@@ -558,9 +556,8 @@ impl QuickOpen {
             u32::try_from(selected).unwrap_or(0)
         });
         if items.is_empty() {
-            let loading = imp.requests.borrow().is_pending(Request::Queries)
-                || imp.requests.borrow().is_pending(Request::Past)
-                || (imp.generation.get().is_none() && !imp.catalog_error.get());
+            let loading = self.loading();
+            crate::ui::loading_page::show_spinner(&widgets.status, loading);
             widgets.status.set_title(&if loading {
                 gettext("Loading Results")
             } else {
@@ -592,6 +589,13 @@ impl QuickOpen {
             .is_some_and(|widgets| imp.rendered.borrow().as_deref() == Some(widgets.entry.text().as_str()))
             && !imp.requests.borrow().is_pending(Request::Index)
             && !imp.requests.borrow().is_pending(Request::Search)
+    }
+
+    fn loading(&self) -> bool {
+        let imp = self.imp();
+        imp.requests.borrow().is_pending(Request::Queries)
+            || imp.requests.borrow().is_pending(Request::Past)
+            || (imp.generation.get().is_none() && !imp.catalog_error.get())
     }
 
     fn activate(&self, structure: bool) {
@@ -700,7 +704,7 @@ fn factory() -> gtk::SignalListItemFactory {
                     object.schema.as_deref().unwrap_or_default().to_owned(),
                 ),
             },
-            Candidate::SavedQuery { .. } => ("document-edit-symbolic", gettext("Saved Query"), gettext("Saved Query")),
+            Candidate::SavedQuery { .. } => (icons::SAVED_QUERY, gettext("Saved Query"), gettext("Saved Query")),
             Candidate::PastQuery { .. } => (
                 "document-open-recent-symbolic",
                 gettext("Past Query"),

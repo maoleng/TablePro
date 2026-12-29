@@ -7,8 +7,11 @@ import SwiftUI
 
 struct ConnectionGroupPicker: View {
     @Binding var selectedGroupId: UUID?
+    // The connection the form edits, nil for a new one.
+    var connectionId: UUID?
+    // The editor steps aside for New Group and comes back with the group chosen: one sheet at a time.
+    var onNewGroup: (() -> Void)?
     @State private var allGroups: [ConnectionGroup] = []
-    @State private var showingCreateSheet = false
 
     private let groupStorage = GroupStorage.shared
 
@@ -16,41 +19,43 @@ struct ConnectionGroupPicker: View {
     /// for free. Hand-drawn checkmarks reported nothing to VoiceOver, and a SwiftUI `Picker`
     /// lowers every option to a plain `NSMenuItem`, discarding the depth the option carried.
     var body: some View {
-        HStack(spacing: 6) {
-            GroupPopUpButton(
-                entries: GroupMenuEntries.forConnection(
-                    groups: allGroups,
-                    noneTitle: String(localized: "None")
-                ),
-                selection: $selectedGroupId,
-                accessibilityLabel: String(localized: "Group")
-            )
-            .fixedSize()
+        GroupPopUpButton(
+            entries: GroupMenuEntries.forConnection(
+                groups: allGroups,
+                noneTitle: String(localized: "None")
+            ),
+            selection: $selectedGroupId,
+            accessibilityLabel: String(localized: "Group"),
+            onNewGroup: onNewGroup
+        )
+        .fixedSize()
+        .task { reload() }
+        .onReceive(ConnectionScope.shared.scopedSetChanged) { _ in reload() }
+        .onChange(of: selectedGroupId) { _ in reload() }
+    }
 
-            Button {
-                showingCreateSheet = true
-            } label: {
-                Label("Create New Group…", systemImage: "plus.circle")
-                    .labelStyle(.iconOnly)
-            }
-            .buttonStyle(.borderless)
-            .help(Text("Create New Group…"))
-            .accessibilityLabel(Text("Create New Group…"))
+    private func reload() {
+        allGroups = Self.choices(
+            forConnection: connectionId,
+            selected: selectedGroupId,
+            scope: .shared,
+            groupStorage: groupStorage
+        )
+    }
+
+    // A group chosen before the scope changed stays on show, or the pop-up would read None over it.
+    @MainActor
+    internal static func choices(
+        forConnection connectionId: UUID?,
+        selected selectedGroupId: UUID?,
+        scope: ConnectionScope,
+        groupStorage: GroupStorage
+    ) -> [ConnectionGroup] {
+        let choices = scope.groupChoices(forConnection: connectionId)
+        if let selectedGroupId, !choices.contains(where: { $0.id == selectedGroupId }) {
+            return groupStorage.loadGroups()
         }
-        .task { allGroups = groupStorage.loadGroups() }
-        .sheet(isPresented: $showingCreateSheet) {
-            GroupEditorSheet(mode: .create(parentId: nil), groups: allGroups) { draft in
-                let group = ConnectionGroup(
-                    name: draft.name,
-                    color: draft.color,
-                    iconName: draft.iconName,
-                    parentId: draft.parentId
-                )
-                try groupStorage.addGroup(group)
-                selectedGroupId = group.id
-                allGroups = groupStorage.loadGroups()
-            }
-        }
+        return choices
     }
 }
 

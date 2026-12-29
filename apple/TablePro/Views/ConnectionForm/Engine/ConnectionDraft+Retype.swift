@@ -34,7 +34,7 @@ extension ConnectionDraft {
 
         let keepsNetworkValues = oldTraits.connectionMode == .network && newTraits.connectionMode == .network
         keepEndpoint(into: &next, keepsNetworkValues: keepsNetworkValues, newTraits: newTraits, oldTraits: oldTraits)
-        keepCredentials(into: &next, newTraits: newTraits)
+        keepCredentials(into: &next, newTraits: newTraits, oldTraits: oldTraits)
         next.fieldValues.merge(carriedFieldValues(newTraits: newTraits, oldTraits: oldTraits)) { _, carried in carried }
         if let hostList = newTraits.fields.endpointHostList, oldTraits.field(hostList.id) == nil {
             next.fieldValues[hostList.id] = HostListEndpoint.parse(
@@ -80,15 +80,21 @@ extension ConnectionDraft {
         }
     }
 
-    private func keepCredentials(into next: inout ConnectionDraft, newTraits: ConnectionTypeTraits) {
-        next.credentials.passwordSource = credentials.passwordSource
+    private func keepCredentials(
+        into next: inout ConnectionDraft,
+        newTraits: ConnectionTypeTraits,
+        oldTraits: ConnectionTypeTraits
+    ) {
         next.credentials.storedPasswordState = credentials.storedPasswordState
+        // A server's password is no file's key either, and a file's form has no row for the source it comes from.
         guard newTraits.connectionMode != .fileBased else { return }
+        next.credentials.passwordSource = credentials.passwordSource
         next.credentials.mode = credentials.mode
         if newTraits.connectionMode == .network {
             next.credentials.username = credentials.username
         }
-        if !newTraits.hidesBuiltInPassword {
+        // A file's key is no server's password, and a server would be sent it.
+        if !newTraits.hidesBuiltInPassword, !oldTraits.takesFileEncryptionKey {
             next.credentials.password = credentials.password
             next.credentials.promptsForPassword = credentials.promptsForPassword
         }
@@ -111,7 +117,8 @@ extension ConnectionDraft {
     private func keepTransport(into next: inout ConnectionDraft, newTraits: ConnectionTypeTraits) {
         // A path only Remote File reads would otherwise ride into the saved SSH configuration.
         next.ssh.remoteFilePath = ""
-        guard let transport, ConnectionEditorEngine.availableTransports(next, newTraits).contains(transport) else { return }
+        // What the new type can dial; the store's commit narrows it to what its window offers.
+        guard let transport, ConnectionEditorEngine.availableTransports(next, newTraits, EditorContext()).contains(transport) else { return }
         next.transport = transport
         if transport == .ssh, newTraits.socketForwardApplies {
             next.sshForwardUnixSocketPath = sshForwardUnixSocketPath
@@ -128,8 +135,8 @@ extension ConnectionDraft {
         } else {
             next.reconcileSSLWithPort(traits: newTraits)
         }
-        guard newTraits.ssl.supportsPerConnectionCertificatePaths else { return }
         next.ssl.caCertPath = ssl.caCertPath
+        guard newTraits.ssl.supportsClientCertificates else { return }
         next.ssl.clientCertPath = ssl.clientCertPath
         next.ssl.clientKeyPath = ssl.clientKeyPath
         next.ssl.clientKeyPassphrase = ssl.clientKeyPassphrase
@@ -152,6 +159,10 @@ extension ConnectionDraft {
         note(
             String(localized: "Ask for the password every time"),
             when: credentials.promptsForPassword && !next.credentials.promptsForPassword
+        )
+        note(
+            String(localized: "Password Source"),
+            when: credentials.passwordSource != nil && next.credentials.passwordSource == nil
         )
         note(String(localized: "Credential Profile"), when: credentials.usesProfile && !next.credentials.usesProfile)
         if let transport, next.transport != transport {

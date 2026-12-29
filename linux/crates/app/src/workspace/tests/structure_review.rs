@@ -14,8 +14,8 @@ use tablepro_test_support::{CallCounters, ConnectionScript, FakeReply};
 use super::super::dialog_response::{answer, visible_alert};
 use super::super::test_workspace::{WAIT, Workspace, edited_table, window};
 use super::super::{PendingState, SaveOutcome, SaveRejection, SaveStart};
-use crate::services::pending_structure::PendingStructure;
 use crate::test_support::wait_until;
+use tablepro_core::ddl::PendingStructure;
 
 fn without_n(draft: &mut TableDraft) {
     draft.columns.retain(|column| column.name != "n");
@@ -61,7 +61,7 @@ fn drop_column_save_presents_review_with_sql_child() {
     let starts = workspace.start_on(&window);
     let review = review_on(&window);
 
-    assert_eq!(review.heading().as_deref(), Some("Apply 1 Change to “t”?"));
+    assert_eq!(review.heading().as_deref(), Some("Save 1 Change to “t”?"));
     assert_eq!(review.body(), "Drops column “n” and the data in it.");
     assert_eq!(review_sql(&review), "ALTER TABLE \"t\" DROP COLUMN \"n\";");
     assert!(
@@ -135,7 +135,7 @@ fn a_rebuild_save_says_it_rebuilds_the_table() {
     assert_eq!(
         review.body(),
         "Rebuilds the table: copies its rows into a new table and drops the old one.\nChanges column “n” from \
-         INTEGER to TEXT. A value the new type can't hold is converted or refused."
+         INTEGER to TEXT. A value the new type can’t hold is converted or refused."
     );
     assert!(
         review_sql(&review).contains("DROP TABLE \"t\";"),

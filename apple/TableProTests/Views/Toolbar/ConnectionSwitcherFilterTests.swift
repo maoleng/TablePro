@@ -49,6 +49,60 @@ struct ConnectionSwitcherFilterTests {
     }
 }
 
+struct ConnectionSwitcherFilterFieldTests {
+    private let tag = ConnectionTag(name: "production", color: .red)
+    private let clients = ConnectionGroup(name: "Clients")
+
+    private func context(_ groups: [ConnectionGroup]) -> ConnectionSwitcherFilter.Context {
+        ConnectionSwitcherFilter.Context(tags: [tag], groups: groups)
+    }
+
+    @Test("A connection is found by its tag, as the Welcome search finds it")
+    func tagMatch() {
+        var connection = TestFixtures.makeConnection(name: "Primary", database: "app")
+        connection.tagIds = [tag.id]
+
+        #expect(ConnectionSwitcherFilter.matches(connection, query: "production", context: context([])))
+        #expect(ConnectionSwitcherFilter.matches(connection, query: "prdn", context: context([])))
+        #expect(!ConnectionSwitcherFilter.matches(connection, query: "production"))
+    }
+
+    @Test("A connection is found by its username and its engine name")
+    func usernameAndTypeMatch() {
+        var connection = TestFixtures.makeConnection(name: "Primary", database: "app", type: .postgresql)
+        connection.username = "reporting"
+
+        #expect(ConnectionSwitcherFilter.matches(connection, query: "reporting", context: context([])))
+        #expect(ConnectionSwitcherFilter.matches(connection, query: "postgres", context: context([])))
+    }
+
+    @Test("A connection is found by any group on its path")
+    func groupPathMatch() {
+        let acme = ConnectionGroup(name: "Acme", parentId: clients.id)
+        var connection = TestFixtures.makeConnection(name: "Primary", database: "app")
+        connection.groupId = acme.id
+        let context = context([clients, acme])
+
+        #expect(ConnectionSwitcherFilter.matches(connection, query: "acme", context: context))
+        #expect(ConnectionSwitcherFilter.matches(connection, query: "clients", context: context))
+        #expect(ConnectionSwitcherFilter.matches(connection, query: "clients acme", context: context))
+        #expect(!ConnectionSwitcherFilter.matches(connection, query: "zzz", context: context))
+    }
+
+    @Test("A name match still outranks a match through a tag")
+    func nameOutranksATag() throws {
+        var tagged = TestFixtures.makeConnection(name: "Replica", database: "app")
+        tagged.tagIds = [tag.id]
+        let named = TestFixtures.makeConnection(name: "production", database: "app")
+        let context = context([])
+
+        let tagScore = try #require(ConnectionSwitcherFilter.score(tagged, query: "production", context: context))
+        let nameScore = try #require(ConnectionSwitcherFilter.score(named, query: "production", context: context))
+
+        #expect(nameScore > tagScore)
+    }
+}
+
 struct ConnectionSwitcherSelectionTests {
     @Test("Empty list yields no selection")
     func emptyList() {
@@ -177,7 +231,7 @@ struct ConnectionSwitcherSectionsTests {
             active: [], saved: saved, groups: [acme], isFiltering: false
         )
 
-        #expect(titles(sections) == ["ACTIVE CONNECTIONS", "ACME", "UNGROUPED"])
+        #expect(titles(sections) == ["Active Connections", "Acme", "Ungrouped"])
         #expect(names(sections) == [[], ["acme-local", "acme-prod"], ["scratch"]])
     }
 
@@ -243,7 +297,7 @@ struct ConnectionSwitcherSectionsTests {
             active: [], saved: [connection("scratch")], groups: [], isFiltering: false
         )
 
-        #expect(titles(sections) == ["ACTIVE CONNECTIONS", "SAVED CONNECTIONS"])
+        #expect(titles(sections) == ["Active Connections", "Saved Connections"])
     }
 
     /// The group draws no header once its only connection is open, so the connections beside it
@@ -260,7 +314,7 @@ struct ConnectionSwitcherSectionsTests {
             isFiltering: false
         )
 
-        #expect(titles(sections) == ["ACTIVE CONNECTIONS", "SAVED CONNECTIONS"])
+        #expect(titles(sections) == ["Active Connections", "Saved Connections"])
     }
 
     @Test("A nested group names its whole path, under the parent that has connections of its own")
@@ -276,7 +330,7 @@ struct ConnectionSwitcherSectionsTests {
             active: [], saved: saved, groups: [acme, europe], isFiltering: false
         )
 
-        #expect(titles(sections) == ["ACTIVE CONNECTIONS", "ACME", "ACME / EUROPE"])
+        #expect(titles(sections) == ["Active Connections", "Acme", "Acme / Europe"])
         #expect(names(sections).last == ["eu-prod"])
     }
 
@@ -291,7 +345,7 @@ struct ConnectionSwitcherSectionsTests {
             active: [], saved: saved, groups: [acme, europe], isFiltering: false
         )
 
-        #expect(titles(sections) == ["ACTIVE CONNECTIONS", "ACME / EUROPE"])
+        #expect(titles(sections) == ["Active Connections", "Acme / Europe"])
     }
 
     @Test("Favorites and recent connections come before the groups and are not repeated in them")
@@ -310,7 +364,7 @@ struct ConnectionSwitcherSectionsTests {
             recent: [recent]
         )
 
-        #expect(titles(sections) == ["ACTIVE CONNECTIONS", "FAVORITES", "RECENT", "ACME"])
+        #expect(titles(sections) == ["Active Connections", "Favorites", "Recent", "Acme"])
         #expect(names(sections) == [[], ["acme-prod"], ["acme-staging"], ["acme-local"]])
     }
 
@@ -337,7 +391,7 @@ struct ConnectionSwitcherSectionsTests {
             isFiltering: false
         )
 
-        #expect(titles(sections) == ["ACTIVE CONNECTIONS", "FAVORITES", "RECENT", "ACME"])
+        #expect(titles(sections) == ["Active Connections", "Favorites", "Recent", "Acme"])
         #expect(names(sections) == [[], ["acme-prod"], ["acme-qa", "acme-staging"], ["acme-local"]])
     }
 
@@ -358,7 +412,7 @@ struct ConnectionSwitcherSectionsTests {
             isFiltering: false
         )
 
-        #expect(titles(sections) == ["ACTIVE CONNECTIONS", "ACME"])
+        #expect(titles(sections) == ["Active Connections", "Acme"])
         #expect(names(sections) == [[], ["acme-staging", "acme-local"]])
     }
 
@@ -377,7 +431,7 @@ struct ConnectionSwitcherSectionsTests {
             isFiltering: false
         )
 
-        #expect(titles(sections).last == "ONE / TWO / THREE / FOUR / FIVE")
+        #expect(titles(sections).last == "One / Two / Three / Four / Five")
     }
 
     /// A search is a lookup rather than a browse: one match in each of eight groups would otherwise
@@ -391,7 +445,7 @@ struct ConnectionSwitcherSectionsTests {
             active: [], saved: saved, groups: [acme], isFiltering: true
         )
 
-        #expect(titles(sections) == ["ACTIVE CONNECTIONS", "SAVED CONNECTIONS"])
+        #expect(titles(sections) == ["Active Connections", "Saved Connections"])
         #expect(names(sections).last == ["acme-prod", "scratch"])
     }
 
@@ -450,7 +504,7 @@ struct ConnectionSwitcherSectionsTests {
             excluding: source.id
         )
 
-        #expect(!titles(sections).contains("FAVORITES"))
+        #expect(!titles(sections).contains("Favorites"))
         #expect(ids(sections) == [other.id])
     }
 
@@ -471,7 +525,7 @@ struct ConnectionSwitcherSectionsTests {
             active: [], library: request, isFiltering: false, excluding: source.id
         )
 
-        let recent = sections.first { $0.title == "RECENT" }?.items.map(\.id)
+        let recent = sections.first { $0.title == "Recent" }?.items.map(\.id)
         #expect(recent == [older.id])
         #expect(!ids(sections).contains(source.id))
     }
@@ -487,7 +541,7 @@ struct ConnectionSwitcherSectionsTests {
             active: [], saved: [source, sibling], groups: [acme, solo], isFiltering: false, excluding: source.id
         )
 
-        #expect(titles(sections) == ["ACTIVE CONNECTIONS", "ACME"])
+        #expect(titles(sections) == ["Active Connections", "Acme"])
         #expect(ids(sections) == [sibling.id])
     }
 
@@ -512,7 +566,7 @@ struct ConnectionSwitcherSectionsTests {
             active: [openEntry(source)], saved: [other], groups: [], isFiltering: true, excluding: source.id
         )
 
-        #expect(titles(sections) == ["ACTIVE CONNECTIONS", "SAVED CONNECTIONS"])
+        #expect(titles(sections) == ["Active Connections", "Saved Connections"])
         #expect(ids(sections) == [other.id])
     }
 

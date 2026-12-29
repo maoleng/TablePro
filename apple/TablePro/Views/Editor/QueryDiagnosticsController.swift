@@ -91,7 +91,7 @@ final class QueryDiagnosticsController {
     private func apply(_ produced: [QueryDiagnostic], in controller: TextViewController) {
         guard let manager = controller.textView.emphasisManager else { return }
 
-        let length = (controller.textView.string as NSString).length
+        let length = controller.textView.textStorage.length
         let emphases = produced.compactMap { diagnostic -> Emphasis? in
             guard diagnostic.range.location >= 0,
                   NSMaxRange(diagnostic.range) <= length else { return nil }
@@ -108,8 +108,8 @@ final class QueryDiagnosticsController {
 
     private func color(for severity: QueryDiagnostic.Severity) -> NSColor {
         switch severity {
-        case .error: return .systemRed
-        case .warning: return .systemOrange
+        case .error: return NoticeSeverity.error.nsTint
+        case .warning: return NoticeSeverity.warning.nsTint
         }
     }
 }

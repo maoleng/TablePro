@@ -5,25 +5,32 @@ import TableProModels
 // opens with the import sheet over it.
 struct DataImportConnectionChooser: View {
     let fileURL: URL
-    let connections: [DatabaseConnection]
+    let objects: SceneObjects
     let choose: (UUID) -> Void
 
+    @State private var isAddingConnection = false
+    @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
 
-    init(fileURL: URL, connections: [DatabaseConnection], choose: @escaping (UUID) -> Void) {
+    init(fileURL: URL, objects: SceneObjects, choose: @escaping (UUID) -> Void) {
         self.fileURL = fileURL
-        self.connections = connections
+        self.objects = objects
         self.choose = choose
     }
 
     var body: some View {
+        let connections = ConnectionListSelection.openable(in: appState.scopedConnections)
         NavigationStack {
             Group {
                 if connections.isEmpty {
                     ContentUnavailableView {
                         Label("No Connections", systemImage: "cylinder.split.1x2")
                     } description: {
-                        Text("Add a connection, then open the file again.")
+                        Text("Add a connection to import this file into.")
+                    } actions: {
+                        Button("New Connection…") { isAddingConnection = true }
+                            .mainActionButton()
+                            .disabled(!appState.isLibraryWritable)
                     }
                 } else {
                     List {
@@ -44,6 +51,7 @@ struct DataImportConnectionChooser: View {
                                         }
                                     }
                                 }
+                                .tint(.primary)
                             }
                         } header: {
                             Text(verbatim: fileURL.lastPathComponent)
@@ -56,10 +64,16 @@ struct DataImportConnectionChooser: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    CancelButton {
                         discardInboxCopy()
                         dismiss()
                     }
+                }
+            }
+            // The new connection joins the list here, so the file is still waiting for it.
+            .sheet(isPresented: $isAddingConnection) {
+                ConnectionFormSheet(connection: nil, objects: objects) { _ in
+                    isAddingConnection = false
                 }
             }
         }

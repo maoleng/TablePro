@@ -6,19 +6,21 @@
 import SwiftUI
 import TableProConnectionLibrary
 import TableProImport
+import TableProSSHConfig
 
 struct DeeplinkImportSheet: View {
     let bundle: ConnectionBundle
+    let onCancel: () -> Void
     let onFinished: (ImportOutcome) -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @State private var editableName: String
     @State private var analyzedRow: ConnectionRow?
     @State private var libraryError: String?
     @State private var isImporting = false
 
-    init(bundle: ConnectionBundle, onFinished: @escaping (ImportOutcome) -> Void) {
+    init(bundle: ConnectionBundle, onCancel: @escaping () -> Void, onFinished: @escaping (ImportOutcome) -> Void) {
         self.bundle = bundle
+        self.onCancel = onCancel
         self.onFinished = onFinished
         _editableName = State(initialValue: bundle.connections.first?.settings.name ?? "")
     }
@@ -31,28 +33,31 @@ struct DeeplinkImportSheet: View {
         editableName.trimmingCharacters(in: .whitespaces)
     }
 
+    // What runs and where it connects come first: a link is someone else's text, so it is read before it is added.
     var body: some View {
-        VStack(spacing: 0) {
+        DialogScaffold(
+            String(localized: "Add Connection from Link?"),
+            lead: String(
+                format: String(localized: "A link asks to add “%@”. Check where it connects before you add it."),
+                LoadableExtensionPrompt.singleLine(entry?.settings.name ?? "")
+            )
+        ) {
             if let entry {
                 form(for: entry)
             }
-
-            Divider()
-
-            DialogFooter {
-                Button(String(localized: "Cancel")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(isImporting)
-                Button(analyzedRow?.duplicate == nil ? String(localized: "Add Connection") : String(localized: "Add as Copy")) {
-                    isImporting = true
+        } actions: {
+            DialogButtons(
+                primary: DialogAction(
+                    analyzedRow?.duplicate == nil ? String(localized: "Add Connection") : String(localized: "Add as Copy"),
+                    isEnabled: entry != nil && !trimmedName.isEmpty && libraryError == nil && !isImporting,
+                    identifier: "deeplink-import-add"
+                ) { isImporting = true },
+                cancel: DialogAction(String(localized: "Cancel"), isEnabled: !isImporting, identifier: "deeplink-import-cancel") {
+                    onCancel()
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(entry == nil || trimmedName.isEmpty || libraryError != nil || isImporting)
-            }
-            .padding()
+            )
         }
-        .frame(width: 420)
-        .frame(maxHeight: 560)
+        .fittedSheet(minWidth: 420, idealWidth: 480, minHeight: 360, idealHeight: 560)
         .task { await analyze() }
         .task(id: isImporting) {
             guard isImporting else { return }
@@ -64,21 +69,13 @@ struct DeeplinkImportSheet: View {
     private func form(for entry: BundleConnection) -> some View {
         let connection = entry.settings
         return Form {
-            Section {
-                HStack(spacing: 10) {
-                    ConnectionTile(
-                        type: DatabaseType(rawValue: connection.type),
-                        iconName: connection.iconName,
-                        identityColor: Self.displayColor(connection.color),
-                        size: 28
-                    )
-                    Text(DatabaseType(rawValue: connection.type).displayName)
-                        .font(.headline)
-                }
-            }
-
             Section(String(localized: "Connection")) {
                 TextField(String(localized: "Name"), text: $editableName)
+
+                LabeledContent(String(localized: "Type")) {
+                    Text(DatabaseType(rawValue: connection.type).displayName)
+                        .foregroundStyle(.secondary)
+                }
 
                 if let socketPath = Self.socketPath(connection) {
                     LabeledContent(String(localized: "Socket")) {
@@ -108,6 +105,8 @@ struct DeeplinkImportSheet: View {
                 }
             }
 
+            startupCommandsSection(connection)
+
             if let ssh = connection.sshConfig {
                 sshSection(ssh)
             }
@@ -122,8 +121,6 @@ struct DeeplinkImportSheet: View {
             }
 
             metadataSection(entry)
-
-            startupCommandsSection(connection)
 
             optionsSection(connection)
 
@@ -162,25 +159,24 @@ struct DeeplinkImportSheet: View {
             .joined(separator: ", ")
     }
 
+    // In the connection editor's words, and with the method the import would save.
+    static func sshRows(_ ssh: ExportableSSHConfig) -> [(label: String, value: String)] {
+        var rows = [(label: String(localized: "Host"), value: formatSSHHost(ssh))]
+        if !ssh.username.isEmpty {
+            rows.append((String(localized: "Username"), ssh.username))
+        }
+        rows.append((String(localized: "Authentication"), SSHAuthMethod(carrying: ssh.authMethod).displayName))
+        if let jumpHosts = formatJumpHosts(ssh) {
+            rows.append((String(localized: "Jump Hosts"), jumpHosts))
+        }
+        return rows
+    }
+
     private func sshSection(_ ssh: ExportableSSHConfig) -> some View {
         Section("SSH") {
-            LabeledContent(String(localized: "Host")) {
-                Text(Self.formatSSHHost(ssh))
-                    .foregroundStyle(.secondary)
-            }
-            if !ssh.username.isEmpty {
-                LabeledContent(String(localized: "User")) {
-                    Text(ssh.username)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            LabeledContent(String(localized: "Auth")) {
-                Text(ssh.authMethod)
-                    .foregroundStyle(.secondary)
-            }
-            if let jumpHosts = Self.formatJumpHosts(ssh) {
-                LabeledContent(String(localized: "Jump Hosts")) {
-                    Text(jumpHosts)
+            ForEach(Self.sshRows(ssh), id: \.label) { row in
+                LabeledContent(row.label) {
+                    Text(row.value)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -195,7 +191,7 @@ struct DeeplinkImportSheet: View {
                 NoticeLabel(String(localized: "This connection runs SQL every time it connects, using your credentials."))
                     .font(.callout)
 
-                CodeWell(startupCommands, font: .system(.caption, design: .monospaced))
+                CodeWell(startupCommands, textStyle: .caption1)
             } header: {
                 Text("Startup SQL")
             }
@@ -207,9 +203,11 @@ struct DeeplinkImportSheet: View {
         let shownAsSocket = Self.socketPath(connection) != nil
         let fields = (connection.additionalFields ?? [:]).filter { !shownAsSocket || $0.key != MySQLLocalSocket.fieldKey }
         if !fields.isEmpty {
+            // In the words the connection form uses, as the Team Library approval names them.
+            let traits = SyncApprovalLookup.live.traits(connection.type)
             Section(String(localized: "Driver Options")) {
                 ForEach(fields.keys.sorted(), id: \.self) { key in
-                    LabeledContent(key) {
+                    LabeledContent(SyncApprovalPresentation.driverLabel(key, traits: traits)) {
                         Text(fields[key] ?? "")
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)

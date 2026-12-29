@@ -35,6 +35,7 @@ struct PrivilegeScopeOutlineView: NSViewRepresentable {
         outlineView.autosaveTableColumns = outlineView.autosaveName != nil
         outlineView.autosaveExpandedItems = false
         outlineView.setAccessibilityIdentifier("usersroles-scope-tree")
+        outlineView.setAccessibilityLabel(String(localized: "Objects"))
 
         coordinator.configureColumns(on: outlineView)
         outlineView.outlineTableColumn = outlineView.tableColumns.first
@@ -78,6 +79,20 @@ internal final class PrivilegeScopeOutline: NSOutlineView {
 
     internal var isRebuildingRows: Bool {
         themeChrome?.isRebuildingRows ?? false
+    }
+
+    override internal func keyDown(with event: NSEvent) {
+        guard !interpretPageKey(event) else { return }
+        super.keyDown(with: event)
+    }
+
+    // NSResponder implements neither, so neither calls super.
+    override internal func scrollPageUp(_ sender: Any?) {
+        enclosingScrollView?.pageUp(sender)
+    }
+
+    override internal func scrollPageDown(_ sender: Any?) {
+        enclosingScrollView?.pageDown(sender)
     }
 }
 

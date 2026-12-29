@@ -5,17 +5,19 @@
 
 import SwiftUI
 
-// The trailing part of a "Team Library" header: a spinner while it syncs, a warning when the last sync failed, and a
-// button that opens the conflicts a publish left.
+// The trailing part of a "Team Library" header: a spinner while it syncs, a warning when the last sync failed, the
+// edits not uploaded yet, and a button that opens the conflicts a publish left.
 internal struct TeamLibrarySyncStatusView: View {
-    @ObservedObject var sync: TeamLibrarySync
+    @ObservedObject var library: TeamLibrary
+    @ObservedObject var conflicts: TeamLibraryConflictsModel
     let resolveConflicts: () -> Void
 
     var body: some View {
         TeamLibrarySyncStatusContent(
-            status: sync.status,
-            conflictCount: sync.conflicts.count,
-            resolveConflicts: resolveConflicts
+            status: library.status,
+            conflictCount: conflicts.conflicts.count,
+            resolveConflicts: resolveConflicts,
+            notUploadedCount: library.notUploadedCount
         )
     }
 }
@@ -24,6 +26,7 @@ internal struct TeamLibrarySyncStatusContent: View {
     let status: TeamLibrarySyncStatus
     let conflictCount: Int
     let resolveConflicts: () -> Void
+    var notUploadedCount = 0
 
     var body: some View {
         HStack(spacing: 6) {
@@ -42,14 +45,25 @@ internal struct TeamLibrarySyncStatusContent: View {
             case .idle, .synced:
                 EmptyView()
             }
+            if notUploadedCount > 0 {
+                Label(TeamLibrarySyncDescription.notUploaded(notUploadedCount), systemImage: "icloud.slash")
+                    .labelStyle(.titleAndIcon)
+                    .foregroundStyle(.secondary)
+                    .help(String(localized: "Kept on this Mac and uploaded when the team library takes them. Signing out asks first."))
+                    .accessibilityIdentifier("team-library-not-uploaded")
+            }
             if conflictCount > 0 {
                 Button(action: resolveConflicts) {
-                    Label(TeamLibrarySyncDescription.conflicts(conflictCount), systemImage: "exclamationmark.triangle.fill")
-                        .labelStyle(.titleAndIcon)
+                    Label {
+                        Text(TeamLibrarySyncDescription.conflicts(conflictCount))
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(NoticeSeverity.warning.tint)
+                    }
+                    .labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(.borderless)
                 .controlSize(.small)
-                .foregroundStyle(.orange)
                 .help(String(localized: "Choose which version the team library keeps"))
                 .accessibilityIdentifier("team-library-resolve-conflicts")
             }
@@ -65,13 +79,34 @@ internal enum TeamLibrarySyncDescription {
             : String(format: String(localized: "%d Conflicts"), count)
     }
 
+    // The Sync pane's status and the Welcome window, beside the changes that wait for approval. Two keys rather than
+    // inflection markup, which reads verbatim when a catalog lacks it.
+    static func waitingConflicts(_ count: Int) -> String {
+        count == 1
+            ? String(localized: "1 Team Library conflict")
+            : String(format: String(localized: "%lld Team Library conflicts"), Int64(count))
+    }
+
+    static func notUploaded(_ count: Int) -> String {
+        count == 1
+            ? String(localized: "1 Not Uploaded")
+            : String(format: String(localized: "%d Not Uploaded"), count)
+    }
+
     static func failure(_ failure: TeamLibraryFailure) -> String {
         switch failure {
         case .offline, .rateLimited, .server:
             return String(format: String(localized: "%@ TablePro tries again shortly."), TeamLibraryPublishing.failureText(failure))
-        case .signedOut, .unreadable, .writeForbidden, .cursorRefused, .refused:
+        case .signedOut, .licenseKeySignIn, .unreadable, .writeForbidden, .licenseExpired, .refused, .deletePending,
+             .stateUnreadable, .encryptionOff, .noTeamKey, .keysNotCreated, .notConfirmed, .approvalNeeded, .rotationDue,
+             .keyStopped, .keyEnded, .updateNeeded, .sealingUndone, .serverTooOld, .unavailable:
             return TeamLibraryPublishing.failureText(failure)
         }
+    }
+
+    // Short enough for a sidebar, where the button leaves the title little room.
+    static var failureTitle: String {
+        String(localized: "Couldn't Sync", comment: "Title over the reason the team library's last sync failed")
     }
 
     // The header's tooltip, so the time of the last sync is a hover away without taking room in the sidebar.
@@ -95,7 +130,7 @@ internal struct TeamLibraryHeader: View {
     let title: String
     let font: Font
     let resolveConflicts: () -> Void
-    @ObservedObject private var sync = TeamLibrarySync.shared
+    @ObservedObject private var library = TeamLibrary.shared
 
     init(title: String, font: Font, resolveConflicts: @escaping () -> Void) {
         self.title = title
@@ -110,9 +145,49 @@ internal struct TeamLibraryHeader: View {
                 .foregroundStyle(.secondary)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 4)
-            TeamLibrarySyncStatusView(sync: sync, resolveConflicts: resolveConflicts)
+            TeamLibrarySyncStatusView(library: library, conflicts: library.conflicts, resolveConflicts: resolveConflicts)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .help(TeamLibrarySyncDescription.help(for: sync.status) ?? "")
+        .help(TeamLibrarySyncDescription.help(for: library.status) ?? "")
+    }
+}
+
+// A failed sync over the saved queries, with its message and a way to run it again.
+internal struct TeamLibraryFailureNoticeBar: View {
+    @ObservedObject private var library = TeamLibrary.shared
+
+    var body: some View {
+        if case .failed(let failure) = library.status {
+            NoticeBar(
+                severity: .warning,
+                message: TeamLibrarySyncDescription.failureTitle,
+                detail: TeamLibrarySyncDescription.failure(failure),
+                actions: [
+                    PaneAction(String(localized: "Try Again"), identifier: "team-library-sync-retry") {
+                        Task { await TeamLibrary.shared.sync() }
+                    }
+                ],
+                detailLineLimit: 6
+            )
+            .accessibilityIdentifier("team-library-sync-failed")
+        }
+    }
+}
+
+// The last publish's note over the saved queries, where a note has room; the header rows have a fixed height.
+internal struct TeamLibraryPublishNoticeBar: View {
+    @ObservedObject private var notice = TeamLibraryPublishNotice.shared
+
+    var body: some View {
+        if let message = notice.message {
+            NoticeBar(
+                severity: .info,
+                message: message.title,
+                detail: message.text,
+                detailLineLimit: 4,
+                onDismiss: { notice.message = nil }
+            )
+            .accessibilityIdentifier("team-library-publish-notice")
+        }
     }
 }

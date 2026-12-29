@@ -6,26 +6,24 @@ struct AdvancedFacetView: View {
     @ObservedObject var store: ConnectionEditorStore
 
     var body: some View {
-        Form {
-            ForEach(sections) { section in
-                Section {
-                    ForEach(section.rows, id: \.self) { row in
-                        rowView(row)
-                            .id(row)
-                    }
-                } header: {
-                    if let title = section.title {
-                        Text(verbatim: title)
-                    }
-                } footer: {
+        ForEach(sections) { section in
+            Section {
+                ForEach(section.rows, id: \.self) { row in
+                    rowView(row)
+                        .id(row)
+                }
+            } header: {
+                if let title = section.title {
+                    Text(verbatim: title)
+                }
+            } footer: {
+                FormFooter {
                     if let footer = footer(for: section) {
                         Text(verbatim: footer)
                     }
                 }
             }
         }
-        .formStyle(.grouped)
-        .scrollsToEditorFocus(.advanced, store: store)
     }
 
     private var sections: [SectionLayout] {
@@ -50,7 +48,7 @@ struct AdvancedFacetView: View {
             AdvancedQueryTimeoutRow(row: row, store: store, generalSettings: store.services.appSettings.generalSlice)
         case .builtIn(.binaryInlineLimit):
             EditorOptionalNumberRow(
-                String(localized: "Binary Value Limit"),
+                String(localized: "Large Value Limit"),
                 value: store.binding(\.options.binaryInlineLimitKilobytes),
                 defaultValue: UnloadedValuePlan.defaultInlineByteLimit / 1_024,
                 range: DatabaseConnection.binaryInlineLimitKilobytesRange,
@@ -76,6 +74,7 @@ struct AdvancedFacetView: View {
             .editorRowFocus(row, store: store)
         case .plugin(let fieldID):
             PluginFieldRow(fieldID: fieldID, store: store)
+                .disabled(store.isDisabled(row))
         default:
             EmptyView()
         }

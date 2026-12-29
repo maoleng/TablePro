@@ -20,9 +20,9 @@ use tablepro_core::sql_syntax::mongo::access_of;
 use tablepro_core::statement::Statement;
 use tablepro_core::{
     CallOptions, CommitResolution, CommitToken, Connection, DriverError, EditorSession, EditorSessionOptions,
-    ErrorCategory, ForeignKeyInfo, LinkState, LinkWatch, LossPhase, OwnedCalls, QueryResult, ReadOnlyRefusal,
-    ReadStatement, ResultSink, RowLimit, ServerInfo, StopRequest, StreamSummary, TimeoutPhase, WorkspaceSettings,
-    WriteAtomicity, WriteBatch, WriteLedger, WriteReport,
+    ForeignKeyInfo, LinkState, LinkWatch, LoginTimeout, LossPhase, OwnedCalls, ReadOnlyRefusal, ReadStatement,
+    ResultSink, RowLimit, ServerInfo, StopRequest, StreamSummary, TimeoutPhase, WorkspaceSettings, WriteAtomicity,
+    WriteBatch, WriteLedger, WriteReport,
 };
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -31,11 +31,12 @@ use crate::call::{ClientCall, KillState, ReadStop, SessionKill, generated, relea
 use crate::catalog::{CollectionType, KnownFields, Reader};
 use crate::dialect::MongoDialect;
 use crate::editor_session::MongoEditorSession;
-use crate::endpoint::MongoEndpoint;
+use crate::endpoint::{ClientEnd, MongoEndpoint};
 use crate::execute::{Source, start};
-use crate::rows::collect;
+use crate::rows::emit_page;
 use crate::stream_read::ExportScope;
 use crate::write_batch::{WritePlan, perform, precheck};
+use tablepro_core::bridged_sink;
 
 /// A workspace call's work, which borrows the call's session.
 type Work<'s, T> = Pin<Box<dyn Future<Output = Result<T, DriverError>> + Send + 's>>;
@@ -160,7 +161,7 @@ impl MongoConnection {
             KillState::NotSent => self
                 .check(self.endpoint.cancel_grace())
                 .await
-                .is_err_and(|failure| means_link_lost(&failure)),
+                .is_err_and(|failure| failure.means_link_lost()),
         };
         if !lost {
             return Err(error);
@@ -200,23 +201,10 @@ impl MongoConnection {
     }
 }
 
-/// A failure that may mean the route is gone rather than one call.
+/// A save's outcome is taken as it is, not for what stopped it, so a
+/// save the link cut short is left to the next call or probe.
 fn suspects_link(error: &DriverError) -> bool {
-    match error {
-        DriverError::ConnectionLost { .. } | DriverError::Transport(_) => true,
-        DriverError::Timeout {
-            server_cancelled: false,
-            phase,
-        } => matches!(phase, TimeoutPhase::Statement | TimeoutPhase::Probe),
-        _ => false,
-    }
-}
-
-fn means_link_lost(error: &DriverError) -> bool {
-    matches!(
-        error.category(),
-        ErrorCategory::Network | ErrorCategory::ConnectionLost | ErrorCategory::Timeout
-    )
+    error.suspects_link(LoginTimeout::SaysNothing)
 }
 
 #[async_trait]
@@ -231,6 +219,10 @@ impl Connection for MongoConnection {
 
     fn read_only(&self) -> bool {
         self.settings.read_only
+    }
+
+    fn default_database(&self) -> Option<&str> {
+        Some(&self.database)
     }
 
     fn link_state(&self) -> LinkState {
@@ -252,7 +244,7 @@ impl Connection for MongoConnection {
             outcome = self.check(bound) => outcome,
         };
         if let Err(error) = &outcome
-            && means_link_lost(error)
+            && error.means_link_lost()
         {
             self.link.mark_lost();
         }
@@ -409,6 +401,7 @@ impl Connection for MongoConnection {
                     inbound_foreign_keys: Vec::new(),
                     source: None,
                     options: None,
+                    partitioning: None,
                 })
             })
         })
@@ -453,23 +446,26 @@ impl Connection for MongoConnection {
         .await
     }
 
-    async fn query_bound(
+    async fn stream_bound(
         &self,
         statement: &Statement,
         limit: RowLimit,
+        sink: &mut dyn ResultSink,
         options: CallOptions,
-    ) -> Result<QueryResult, DriverError> {
+    ) -> Result<(), DriverError> {
         let mut planned = self.generated_read(statement)?;
         let (known_fields, deadline) = (self.known_fields.clone(), options.deadline());
-        self.read(options, move |context, session| {
-            Box::pin(async move {
-                let known = known_fields.of(&planned, &mut reader(&context, session)).await?;
-                planned.show_as_json(&known);
-                // After the census, which the page's deadline also bounds.
-                planned.limit_time(remaining_millis(deadline));
-                context.stop.before_command().await?;
-                let source = start(&context.endpoint, &context.client, session, planned).await?;
-                collect(&context.endpoint, source, session, limit, &context.stop).await
+        bridged_sink(sink, |mut relay| {
+            self.read(options, move |context, session| {
+                Box::pin(async move {
+                    let known = known_fields.of(&planned, &mut reader(&context, session)).await?;
+                    planned.show_as_json(&known);
+                    // After the census, which the page's deadline also bounds.
+                    planned.limit_time(remaining_millis(deadline));
+                    context.stop.before_command().await?;
+                    let source = start(&context.endpoint, &context.client, session, planned).await?;
+                    emit_page(&context.endpoint, source, session, limit, &context.stop, relay.as_mut()).await
+                })
             })
         })
         .await
@@ -593,8 +589,8 @@ impl Connection for MongoConnection {
         self.calls.shutdown().await;
         let bound = self.endpoint.liveness().close_timeout;
         let closing = async {
-            self.client.clone().shutdown().immediate(true).await;
-            self.probe.clone().shutdown().immediate(true).await;
+            self.endpoint.end(self.client.clone(), ClientEnd::Immediate).await;
+            self.endpoint.end(self.probe.clone(), ClientEnd::Immediate).await;
         };
         let _ = tokio::time::timeout(bound, closing).await;
         Ok(())
@@ -608,5 +604,45 @@ fn reader<'a>(context: &'a CallContext, session: &'a mut ClientSession) -> Reade
         session,
         max_time: context.max_time,
         stop: &context.stop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_route_failures_are_suspected() {
+        assert!(suspects_link(&DriverError::ConnectionLost {
+            during: LossPhase::Statement
+        }));
+        assert!(suspects_link(&DriverError::Timeout {
+            phase: TimeoutPhase::Statement,
+            server_cancelled: false
+        }));
+        assert!(!suspects_link(&DriverError::Timeout {
+            phase: TimeoutPhase::Statement,
+            server_cancelled: true
+        }));
+        assert!(!suspects_link(&DriverError::Cancelled));
+        assert!(!suspects_link(&DriverError::server("refused")));
+    }
+
+    #[test]
+    fn a_login_timeout_does_not_suspect_the_link() {
+        assert!(!suspects_link(&DriverError::Timeout {
+            phase: TimeoutPhase::Login,
+            server_cancelled: false
+        }));
+    }
+
+    #[test]
+    fn a_save_the_link_cut_short_does_not_suspect_it() {
+        assert!(!suspects_link(&DriverError::RolledBack {
+            statement_index: 0,
+            source: Box::new(DriverError::ConnectionLost {
+                during: LossPhase::Statement
+            }),
+        }));
     }
 }

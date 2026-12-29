@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 
 // The one answer to "would closing or quitting destroy something the user cannot get back", for close and quit alike.
@@ -6,6 +7,7 @@ extension MainContentCoordinator {
     var hasPendingDestructiveTableOps: Bool {
         guard let session = DatabaseManager.shared.session(for: connectionId) else { return false }
         return !session.pendingTruncates.isEmpty || !session.pendingDeletes.isEmpty
+            || !session.pendingObjectOperations.isEmpty
     }
 
     var hasSidebarEdits: Bool {
@@ -35,12 +37,13 @@ extension MainContentCoordinator {
         case nothingAtRisk
         // Reachable without the tab on screen: its file, and the ALTERs staged in its own session.
         case saveable
-        // Only the tab's own editors can save it: grid edits, staged principals, a table draft.
+        // Only the tab's own editors can save it: grid edits, a value window's draft, staged principals, a table draft.
         case mountedOnly
     }
 
     // Unreachable kinds first: answering `.saveable` for a dirty file would let a close drop the grid edits beside it.
     func savability(of tab: QueryTab) -> TabWorkSavability {
+        guard !holdsUnstagedDraft(inTab: tab.id) else { return .mountedOnly }
         guard isSelectedTab(tab) else {
             switch tab.tabType {
             case .usersRoles:
@@ -54,6 +57,10 @@ extension MainContentCoordinator {
             return fileSavability(of: tab)
         }
         return liveUnsavedWork(in: tab) ? .saveable : fileSavability(of: tab)
+    }
+
+    func holdsUnstagedDraft(inTab id: UUID) -> Bool {
+        existingGridModel(forTab: id)?.holdsUnstagedDraft ?? false
     }
 
     private func fileSavability(of tab: QueryTab) -> TabWorkSavability {
@@ -100,6 +107,7 @@ extension MainContentCoordinator {
 
     // For changes that bypass the editor's text binding, which pushes the dot on every keystroke itself.
     func refreshUnsavedIndicator() {
+        unsavedWorkChanged.send()
         guard let tab = tabManager.selectedTab, let window = contentWindow else { return }
         let showsIndicator = showsUnsavedIndicator(for: tab)
         Task { @MainActor in
@@ -112,6 +120,20 @@ extension MainContentCoordinator {
             || hasSidebarEdits
             || toolbarState.hasCreateTablePending
             || tabManager.tabs.contains { hasUnsavedWork(in: $0) }
+    }
+
+    // False, with the editor left open, when its text would be lost: a close can still be cancelled.
+    @discardableResult
+    func commitStageableEdit() -> Bool {
+        if let tab = tabManager.selectedTab, existingGridModel(forTab: tab.id)?.holdsRefusedDraft == true { return false }
+        commitActiveGridEdit()
+        return true
+    }
+
+    // For a close, a disconnect or a quit: a cell still in its field editor is in no change manager yet, so it lands first.
+    func commitsEditThenHasUnsavedWork() -> Bool {
+        commitStageableEdit()
+        return hasAnyUnsavedWork()
     }
 
     // Resolved against live view state (cursor, sort column names) so a reopened tab comes back where it was left.

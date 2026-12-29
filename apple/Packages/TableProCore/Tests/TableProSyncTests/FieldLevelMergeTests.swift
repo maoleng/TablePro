@@ -167,8 +167,8 @@ struct FieldLevelMergeTests {
     }
 
     @Test(
-        "A rename keeps a Safe Mode level the Mac set and this platform cannot name",
-        arguments: ["silent", "alert", "alertFull", "safeMode", "safeModeFull"]
+        "A rename keeps the Safe Mode level the Mac wrote",
+        arguments: ["silent", "alert", "alertFull", "safeMode", "safeModeFull", "off", "confirmWrites"]
     )
     func renameKeepsMacSafeModeLevel(_ macLevel: String) throws {
         let serverRecord = try macServerRecord(safeModeLevel: macLevel)
@@ -182,7 +182,7 @@ struct FieldLevelMergeTests {
     }
 
     @Test(
-        "A reorder keeps a Safe Mode level the Mac set and this platform cannot name",
+        "A reorder keeps the Safe Mode level the Mac wrote",
         arguments: ["alert", "alertFull", "safeMode", "safeModeFull"]
     )
     func reorderKeepsMacSafeModeLevel(_ macLevel: String) throws {
@@ -206,7 +206,7 @@ struct FieldLevelMergeTests {
         connection.safeModeLevel = .off
         SyncRecordMapper.updateRecord(serverRecord, with: connection)
 
-        #expect(serverRecord["safeModeLevel"] as? String == "off")
+        #expect(serverRecord["safeModeLevel"] as? String == "silent")
         #expect(SyncRecordMapper.toConnection(serverRecord)?.safeModeLevel == .off)
     }
 
@@ -230,7 +230,19 @@ struct FieldLevelMergeTests {
         connection.safeModeLevel = .confirmWrites
         SyncRecordMapper.updateRecord(serverRecord, with: connection)
 
-        #expect(serverRecord["safeModeLevel"] as? String == "confirmWrites")
+        #expect(serverRecord["safeModeLevel"] as? String == "alert")
+    }
+
+    @Test("Moving between two of the Mac's asking levels here writes the new one")
+    func changingBetweenAskingLevelsReplacesMacLevel() throws {
+        let serverRecord = try macServerRecord(safeModeLevel: "alert")
+        var connection = try #require(SyncRecordMapper.toConnection(serverRecord))
+
+        connection.safeModeLevel = .confirmAllWithProof
+        SyncRecordMapper.updateRecord(serverRecord, with: connection)
+
+        #expect(serverRecord["safeModeLevel"] as? String == "safeModeFull")
+        #expect(SyncRecordMapper.toConnection(serverRecord)?.safeModeLevel == .confirmAllWithProof)
     }
 }
 
@@ -277,6 +289,46 @@ struct SyncRecordCacheTests {
         #expect(cache.record(for: record.recordID)?["name"] as? String == "Production")
     }
 
+    @Test("Replacing the whole cache keeps exactly the records handed in, rewriting only what changed")
+    func replaceAllKeepsOnlyTheRecordsHandedIn() throws {
+        let cache = try makeCache()
+        let kept = makeRecord("Connection_Kept")
+        let dropped = makeRecord("Connection_Dropped")
+        cache.store([kept, dropped])
+        let edited = makeRecord("Connection_Kept")
+        edited["name"] = "Staging" as CKRecordValue
+        let added = makeRecord("Connection_Added")
+
+        #expect(cache.replaceAll(with: [edited, added]))
+
+        #expect(cache.record(named: "Connection_Kept")?["name"] as? String == "Staging")
+        #expect(cache.record(named: "Connection_Added") != nil)
+        #expect(cache.record(named: "Connection_Dropped") == nil)
+        #expect(cache.allRecords().map(\.recordID.recordName).sorted() == ["Connection_Added", "Connection_Kept"])
+    }
+
+    @Test("A cache whose folder cannot be listed reports a replace as failed instead of empty")
+    func replaceAllFailsWhenTheFolderCannotBeListed() throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("SyncRecordCacheTests/\(UUID().uuidString)", isDirectory: true)
+        let cache = SyncRecordCache(directory: directory, defaults: nil, storageKey: "recordCache")
+        cache.store([makeRecord("Connection_Old")])
+        try FileManager.default.setAttributes([.posixPermissions: 0o333], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path) }
+
+        #expect(!cache.replaceAll(with: []))
+    }
+
+    @Test("Replacing the cache with nothing empties it")
+    func replaceAllWithNothingEmptiesIt() throws {
+        let cache = try makeCache()
+        cache.store([makeRecord("Connection_A")])
+
+        #expect(cache.replaceAll(with: []))
+
+        #expect(cache.allRecords().isEmpty)
+    }
+
     @Test("A removed record is gone")
     func removedRecordIsGone() throws {
         let cache = try makeCache()
@@ -307,6 +359,29 @@ struct SyncRecordCacheTests {
         let restored = cache.record(for: record.recordID)
         #expect(restored?["name"] as? String == "Production")
         #expect(defaults.object(forKey: "recordCache") == nil, "The oversized key must be released")
+    }
+
+    @Test("Every cached record reads back, a pre-file cache's included, for the core engine's import")
+    func allRecordsReadsEveryRecord() throws {
+        let suite = ScratchDefaults.suiteName()
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let legacy = makeRecord("Connection_Legacy")
+        let archived = try NSKeyedArchiver.archivedData(withRootObject: legacy, requiringSecureCoding: true)
+        defaults.set(["Connection_Legacy": archived], forKey: "recordCache")
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("SyncRecordCacheTests/\(UUID().uuidString)", isDirectory: true)
+        let cache = SyncRecordCache(directory: directory, defaults: defaults, storageKey: "recordCache")
+        #expect(cache.allRecords().map(\.recordID.recordName) == ["Connection_Legacy"])
+
+        cache.store([makeRecord("Connection_A")])
+
+        #expect(Set(cache.allRecords().map(\.recordID.recordName)) == ["Connection_Legacy", "Connection_A"])
+    }
+
+    @Test("An empty cache reads back no record")
+    func allRecordsOfAnEmptyCache() throws {
+        #expect(try makeCache().allRecords().isEmpty)
     }
 
     @Test("Removing everything forgets every record, and storing works again afterwards")

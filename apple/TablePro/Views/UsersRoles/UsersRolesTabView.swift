@@ -1,6 +1,7 @@
 import Combine
 import SwiftUI
 import TableProPluginKit
+import TableProUIModels
 
 struct UsersRolesTabView: View {
     @ObservedObject var viewModel: UsersRolesViewModel
@@ -10,40 +11,74 @@ struct UsersRolesTabView: View {
     @State private var actions = UsersRolesActionHandler()
 
     var body: some View {
-        VStack(spacing: 0) {
-            AutosavingSplitView(
-                autosaveName: "com.TablePro.usersRoles.mainSplit",
-                primaryMinimum: UsersRolesLayoutMetrics.principalListMinimumWidth,
-                primaryMaximum: UsersRolesLayoutMetrics.principalListMaximumWidth,
-                secondaryMinimum: UsersRolesLayoutMetrics.principalDetailMinimumWidth,
-                collapsesPrimaryWhenTight: true
+        ToolScaffold(
+            refresh: ToolRefresh(
+                isRefreshing: viewModel.isLoading,
+                lastUpdated: viewModel.lastLoadedAt,
+                identifier: "usersroles-refresh"
             ) {
-                PrincipalListPane(viewModel: viewModel)
-            } secondary: {
-                PrincipalDetailPane(viewModel: viewModel)
+                Task { await viewModel.load(forceReload: true) }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ) {
+            UsersRolesPaneControls(viewModel: viewModel)
+        } content: {
+            VStack(spacing: 0) {
+                if let error = viewModel.refreshError {
+                    NoticeBar(
+                        severity: .error,
+                        message: String(localized: "Couldn't Refresh Users and Roles"),
+                        detail: error,
+                        actions: [
+                            PaneAction(String(localized: "Try Again"), identifier: "usersroles-refresh-retry") {
+                                Task { await viewModel.load(forceReload: true) }
+                            },
+                        ]
+                    )
+                    .accessibilityIdentifier("usersroles-refresh-error")
+                    Divider()
+                }
+                AutosavingSplitView(
+                    autosaveName: "com.TablePro.usersRoles.mainSplit",
+                    primaryMinimum: UsersRolesLayoutMetrics.principalListMinimumWidth,
+                    primaryMaximum: UsersRolesLayoutMetrics.principalListMaximumWidth,
+                    secondaryMinimum: UsersRolesLayoutMetrics.principalDetailMinimumWidth,
+                    collapsesPrimaryWhenTight: true
+                ) {
+                    PrincipalListPane(viewModel: viewModel, onDrop: confirmDrop)
+                } secondary: {
+                    PrincipalDetailPane(viewModel: viewModel)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            Divider()
-            PendingChangesBar(viewModel: viewModel)
+                if viewModel.hasChanges {
+                    Divider()
+                    PendingChangesBar(
+                        summary: viewModel.changeManager.changeSummary,
+                        isCommitting: viewModel.isPreparingReview,
+                        onDiscard: { viewModel.discardChanges() },
+                        onCommit: { requestApply() }
+                    )
+                }
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task { await viewModel.load() }
+        .task {
+            await viewModel.load()
+            // A tab already loaded skips the load, and a request made while it was off screen waits for this.
+            viewModel.revealRequestedPrincipal()
+        }
         .onReceive(AppCommands.shared.refreshPrincipals) { connectionId in
             guard connectionId == viewModel.connectionId else { return }
             Task { await viewModel.load(forceReload: true) }
         }
+        .onReceive(UsersRolesRevealRequests.shared.posted) { connectionId in
+            guard connectionId == viewModel.connectionId else { return }
+            viewModel.revealRequestedPrincipal()
+        }
         .sheet(item: $viewModel.activeSheet) { sheet in
             sheetContent(sheet)
         }
-        .alert(
-            String(localized: "Action Failed"),
-            isPresented: actionErrorBinding,
-            presenting: viewModel.actionError
-        ) { _ in
-            Button(String(localized: "OK"), role: .cancel) { viewModel.actionError = nil }
-        } message: { message in
-            Text(verbatim: RevealedText(message).plainText)
+        .errorAlert($viewModel.actionError) { message in
+            ErrorPresentation(title: String(localized: "Couldn't Complete the Action"), message: message)
         }
         .onAppear { install() }
         .onDisappear { teardown() }
@@ -57,6 +92,9 @@ struct UsersRolesTabView: View {
         switch sheet {
         case .create:
             CreatePrincipalSheet(viewModel: viewModel)
+
+        case .createRole:
+            CreatePrincipalSheet(viewModel: viewModel, startsAsRole: true)
 
         case let .changePassword(ref):
             ChangePasswordSheet(viewModel: viewModel, principal: ref)
@@ -76,10 +114,10 @@ struct UsersRolesTabView: View {
                 statements: viewModel.previewSQL,
                 databaseType: viewModel.databaseType,
                 subtitle: viewModel.openInEditorPasswordNotice,
-                warning: viewModel.lockoutWarning,
+                warning: viewModel.reviewWarning,
                 failure: viewModel.applyFailure,
                 primaryAction: SQLReviewSheet.PrimaryAction(
-                    title: String(localized: "Execute"),
+                    title: String(localized: "Save Changes"),
                     isDestructive: viewModel.hasDestructiveStatements
                 ) {
                     await viewModel.executePendingChanges()
@@ -89,38 +127,40 @@ struct UsersRolesTabView: View {
                     viewModel.activeSheet = nil
                 }
             )
+
+        case let .issuedSecrets(secrets, failure):
+            IssuedSecretsSheet(secrets: secrets, failure: failure) { viewModel.activeSheet = nil }
         }
     }
 
     private var reviewBinding: Binding<Bool> {
         Binding(
-            get: { viewModel.activeSheet?.id == "review" },
-            set: { if !$0 { viewModel.activeSheet = nil } }
+            get: { viewModel.isReviewOpen },
+            set: { if !$0, viewModel.isReviewOpen { viewModel.activeSheet = nil } }
         )
     }
 
-    private var actionErrorBinding: Binding<Bool> {
-        Binding(
-            get: { viewModel.actionError != nil },
-            set: { if !$0 { viewModel.actionError = nil } }
-        )
+    private func requestApply() {
+        Task { await viewModel.requestApply() }
     }
 
     private func install() {
         actions.hasChanges = { viewModel.hasChanges }
+        actions.canDropSelection = { !viewModel.selectedRefs.isEmpty && viewModel.canStartDrop }
         actions.canUndo = { viewModel.canUndo }
         actions.canRedo = { viewModel.canRedo }
         actions.undoMenuTitle = { viewModel.undoMenuTitle }
         actions.redoMenuTitle = { viewModel.redoMenuTitle }
         actions.undo = { viewModel.undo() }
         actions.redo = { viewModel.redo() }
-        actions.addPrincipal = { viewModel.activeSheet = .create }
-        actions.dropSelected = {
-            Task { await viewModel.requestDrop(viewModel.selectedRefs) }
+        actions.addPrincipal = {
+            guard !viewModel.showsIssuedSecrets else { return }
+            viewModel.activeSheet = .create
         }
+        actions.dropSelected = { confirmDrop(viewModel.selectedRefs) }
         actions.discard = { viewModel.discardChanges() }
-        actions.reviewAndApply = { viewModel.requestApply() }
-        actions.previewSQL = { viewModel.requestApply() }
+        actions.reviewAndApply = { requestApply() }
+        actions.previewSQL = { requestApply() }
         actions.refresh = {
             Task { await viewModel.load(forceReload: true) }
         }
@@ -128,10 +168,7 @@ struct UsersRolesTabView: View {
         publishChangeState()
     }
 
-    /// The toolbar flag describes the tab on screen, so deselecting clears it. The per-tab record
-    /// must not follow it down: this view goes away on deselect but `UsersRolesViewModel` is cached
-    /// by tab id and keeps the staged principals, so clearing here would report a tab that still
-    /// holds real work as clean and let it close without asking.
+    // Clears only the toolbar flag: the cached view model keeps staged principals, so the tab record must not read clean.
     private func publishChangeState() {
         guard let coordinator else { return }
         coordinator.toolbarState.hasPrincipalChanges = viewModel.hasChanges
@@ -139,6 +176,35 @@ struct UsersRolesTabView: View {
             coordinator.tabsWithStagedPrincipals.insert(tabID)
         } else {
             coordinator.tabsWithStagedPrincipals.remove(tabID)
+        }
+    }
+
+    // A principal that exists only as a staged create is unstaged without asking: nothing on the server changes.
+    private func confirmDrop(_ refs: Set<PluginPrincipalRef>) {
+        let existing = viewModel.principalRows.filter { refs.contains($0.ref) && $0.stage != .created }
+        guard !existing.isEmpty else {
+            Task { await viewModel.requestDrop(refs) }
+            return
+        }
+        let title: String
+        if existing.count == 1, let row = existing.first {
+            title = String(
+                format: row.info.isRole ? String(localized: "Drop Role “%@”?") : String(localized: "Drop User “%@”?"),
+                row.ref.displayName
+            )
+        } else {
+            title = String(format: String(localized: "Drop %lld Users and Roles?"), Int64(existing.count))
+        }
+        let viewModel = viewModel
+        Task { @MainActor in
+            let confirmed = await AlertHelper.confirm(
+                title: title,
+                message: String(localized: "The drop happens when you save changes."),
+                confirmButton: String(localized: "Drop"),
+                window: coordinator?.contentWindow
+            )
+            guard confirmed else { return }
+            await viewModel.requestDrop(refs)
         }
     }
 

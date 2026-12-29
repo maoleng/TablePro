@@ -7,6 +7,7 @@ import Combine
 import Foundation
 import PostHog
 @testable import TablePro
+import TableProFFI
 import TableProTestSupport
 import Testing
 
@@ -121,21 +122,22 @@ final class TelemetryFixture {
             sshProfileStorage: live.sshProfileStorage,
             credentialProfileStorage: live.credentialProfileStorage,
             featureAccess: live.featureAccess,
-            syncMetadataStorage: live.syncMetadataStorage,
             favoritesExpansionState: live.favoritesExpansionState,
             linkedFolderWatcher: live.linkedFolderWatcher,
             queryHistoryManager: live.queryHistoryManager,
             dateFormattingService: live.dateFormattingService,
             copilotService: live.copilotService,
             mcpServerManager: live.mcpServerManager,
-            syncTracker: live.syncTracker,
+            syncJournal: live.syncJournal,
             welcomeRouter: live.welcomeRouter,
             telemetry: telemetry
         )
     }
 
+    // As AppDelegate launches: telemetry first, then the account publishes what the core restored.
     func start() {
         telemetry.start(sharesUsageData: sharesUsageData.eraseToAnyPublisher(), account: account.services)
+        account.services.loadStoredState()
     }
 
     // Past the launch delay, so the first app_opened check has run.
@@ -159,7 +161,7 @@ struct TelemetryTests {
             fixture.telemetry.connectionAttempted(databaseType: "PostgreSQL")
             fixture.telemetry.queryExecuted(databaseType: "PostgreSQL")
             fixture.telemetry.featureGateShown(.resultCharts, access: .signedOut)
-            fixture.telemetry.upgradeClicked(from: .licenseSettings)
+            fixture.telemetry.upgradeClicked(from: .settings)
             fixture.telemetry.supportAskShown()
             fixture.telemetry.supportAskAnswered(.buy)
             fixture.clock.advance(by: .seconds(48 * 60 * 60))
@@ -208,6 +210,40 @@ struct TelemetryTests {
         #expect(fixture.client?.calls == [.optIn, .identify("acct_test", TelemetryFixture.person)])
     }
 
+    @Test("A session the core restores after telemetry starts keeps its identity; one it does not find resets")
+    func restoreDecidesTheIdentity() async throws {
+        for keepsSession in [true, false] {
+            let fixture = try TelemetryFixture()
+            try await fixture.account.signIn()
+            fixture.start()
+            let kept = keepsSession ? fixture.account.backend.status() : AccountSnapshot()
+            fixture.account.backend.restoreLater(kept)
+            fixture.account.services.loadStoredState()
+            fixture.relaunch()
+            fixture.start()
+
+            fixture.account.backend.finishRestore()
+
+            let client = try #require(fixture.client)
+            let expected: [RecordingTelemetryClient.Call] = keepsSession
+                ? [.optIn, .identify("acct_test", TelemetryFixture.person)]
+                : [.optIn, .reset]
+            #expect(client.calls == expected, "keeps the session: \(keepsSession)")
+        }
+    }
+
+    @Test("An account on a company server is that company's record and never a PostHog person")
+    func companyServerAccountIsAnonymous() async throws {
+        let fixture = try TelemetryFixture()
+        try await fixture.account.services.chooseServer(URL(string: "https://tablepro.example.com")!)
+        fixture.start()
+
+        try await fixture.account.signIn()
+
+        #expect(fixture.client?.calls == [.optIn, .capture("signed_in", ["method": "interactive"])])
+        #expect(fixture.storage.defaults.string(forKey: Telemetry.Keys.identifiedAccount) == nil)
+    }
+
     @Test("app_opened goes once per day with the database types and connection count")
     func appOpenedOncePerDay() async throws {
         let fixture = try TelemetryFixture()
@@ -254,7 +290,7 @@ struct TelemetryTests {
         fixture.start()
         await fixture.account.server.set { $0.refusesRefresh = true }
 
-        _ = try? await fixture.account.services.session.refreshNow()
+        await fixture.account.services.refreshEntitlement()
 
         let client = try #require(fixture.client)
         try await waitUntil { client.calls.last == .reset }
@@ -277,7 +313,7 @@ struct TelemetryTests {
 
     @Test("Opted out, a sign-out, a refused refresh token or a revoked device resets only at the next opt-in")
     func optedOutSignOutResetsOnOptIn() async throws {
-        for cause in [AccountEvent.SignOutCause.user, .refreshRefused, .deviceRevoked] {
+        for cause in [AccountSignOutCause.user, .refreshRefused, .deviceRevoked] {
             let fixture = try TelemetryFixture()
             try await fixture.account.signIn()
             fixture.start()
@@ -289,11 +325,13 @@ struct TelemetryTests {
                 await fixture.account.services.signOut()
             case .refreshRefused:
                 await fixture.account.server.set { $0.refusesRefresh = true }
-                _ = try? await fixture.account.services.session.refreshNow()
+                await fixture.account.services.refreshEntitlement()
                 try await waitUntil { !fixture.account.access.state.isSignedIn }
             case .deviceRevoked:
                 await fixture.account.server.set { $0.deviceRevoked = true }
                 await fixture.account.services.refreshEntitlement()
+            case .serverChanged:
+                Issue.record("The app changes the server only signed out")
             }
 
             #expect(!fixture.account.access.state.isSignedIn, "\(cause)")
@@ -333,16 +371,18 @@ struct TelemetryTests {
         #expect(fixture.storage.defaults.string(forKey: Telemetry.Keys.identifiedAccount) == nil)
     }
 
-    @Test("Use License Key with another account's key resets, then identifies as that account")
+    @Test("Another account's key after a sign-out resets, then identifies as that account")
     func licenseKeySwitchesAccount() async throws {
         let fixture = try TelemetryFixture()
         try await fixture.account.signIn()
         fixture.start()
         await fixture.account.server.set { $0.accountID = "acct_other" }
 
+        await fixture.account.services.signOut()
         _ = try await fixture.account.services.useLicenseKey(FakeAccountServer.validKey)
 
         #expect(Array(fixture.client?.calls.dropFirst(2) ?? []) == [
+            .capture("signed_out", [:]),
             .reset,
             .identify("acct_other", TelemetryFixture.person),
             .capture("signed_in", ["method": "license_key"])
@@ -352,7 +392,7 @@ struct TelemetryTests {
     @Test("A stored key's migration sends signed_in as a migration")
     func migrationSignsIn() async throws {
         let fixture = try TelemetryFixture()
-        try fixture.account.storeLegacyLicense(key: FakeAccountServer.validKey)
+        fixture.account.storeLegacyLicense(key: FakeAccountServer.validKey)
         fixture.start()
 
         #expect(await fixture.account.services.migrateLegacyKeyIfNeeded() == .migrated)
@@ -462,7 +502,7 @@ struct TelemetryTests {
         fixture.telemetry.featureGateShown(.resultCharts, access: .signedOut)
         fixture.telemetry.featureGateShown(.resultCharts, access: .signedOut)
         fixture.telemetry.featureGateShown(.compareSync, access: .notIncluded)
-        fixture.telemetry.upgradeClicked(from: .featureGate(.compareSync))
+        fixture.telemetry.upgradeClicked(from: .gate(feature: ProFeature.compareSync.rawValue))
 
         #expect(Array(fixture.client?.calls.dropFirst() ?? []) == [
             .capture("feature_gate_shown", ["feature": "result_charts", "reason": "signed_out"]),
@@ -471,22 +511,42 @@ struct TelemetryTests {
         ])
     }
 
-    @Test("The license ask sends support_ask_shown with no properties, and each answer in snake case")
+    @Test("The license ask sends support_ask_shown with no properties, and each answer as the core names it")
     func supportAsk() throws {
         let fixture = try TelemetryFixture()
         fixture.start()
 
         fixture.telemetry.supportAskShown()
         fixture.telemetry.supportAskAnswered(.buy)
-        fixture.telemetry.supportAskAnswered(.personal)
         fixture.telemetry.supportAskAnswered(.notNow)
+        fixture.telemetry.supportAskAnswered(.signIn)
 
         #expect(Array(fixture.client?.calls.dropFirst() ?? []) == [
             .capture("support_ask_shown", [:]),
             .capture("support_ask_answered", ["answer": "buy"]),
-            .capture("support_ask_answered", ["answer": "personal"]),
-            .capture("support_ask_answered", ["answer": "not_now"])
+            .capture("support_ask_answered", ["answer": "not_now"]),
+            .capture("support_ask_answered", ["answer": "sign_in"])
         ])
+    }
+
+    @Test("UsageDataAllowed=false keeps usage data off whatever the switch says, and true or absent leaves the switch")
+    func managedUsageDataFollowsThePolicy() {
+        let setting = CurrentValueSubject<Bool, Never>(true)
+        let policy = CurrentValueSubject<ManagedPolicySnapshot, Never>(ManagedPolicySnapshot())
+        var shared: [Bool] = []
+        let subscription = Telemetry.sharesUsageData(
+            setting: setting.eraseToAnyPublisher(),
+            policy: policy.eraseToAnyPublisher()
+        )
+        .sink { shared.append($0) }
+
+        policy.send(ManagedPolicySnapshot(usageDataAllowed: false))
+        setting.send(true)
+        policy.send(ManagedPolicySnapshot(usageDataAllowed: true))
+        setting.send(false)
+        subscription.cancel()
+
+        #expect(shared == [true, false, false, true, false])
     }
 
     @Test("The PostHog client collects nothing on its own and sends each event as it is captured")

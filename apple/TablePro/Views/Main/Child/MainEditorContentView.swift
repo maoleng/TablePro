@@ -17,14 +17,9 @@ internal enum ContainerChangeRerunPolicy {
 struct MainEditorContentView: View {
     @ObservedObject private var featureAccess = FeatureAccess.shared
     @ObservedObject private var keyboard = AppSettingsManager.shared.keyboardSlice
-    // Must clear the nested editor/results split's required minimums, or dragging the drawer asks AppKit for an unreachable height.
-    static let tabContentMinimumHeight = CollapsibleSplitController.combinedMinimumThickness
-
     @ObservedObject var tabManager: QueryTabManager
     @ObservedObject var coordinator: MainContentCoordinator
 
-    // Handed in, not resolved in `body` where nothing would observe it: the drawer state is a per-connection singleton.
-    @ObservedObject var historyState: HistoryPanelState
     @ObservedObject var selectedEdits: SelectedTabEdits
     @ObservedObject var catalogSnapshot: ConnectionCatalogSnapshot
     private var changeManager: DataChangeManager { selectedEdits.manager }
@@ -32,15 +27,13 @@ struct MainEditorContentView: View {
     let windowId: UUID
     let connectionId: UUID
 
-    let onFirstPage: () -> Void
     let onPreviousPage: () -> Void
     let onNextPage: () -> Void
-    let onLastPage: () -> Void
     let onPageSizeChange: (Int) -> Void
     let onShowAll: () -> Void
     let onGoToPage: (Int) -> Void
+    var stagedObjects = StagedObjectNames()
 
-    @State private var queryPlanViewStates = QueryPlanViewStateStore()
     @State private var serverDashboardViewModels: [UUID: ServerDashboardViewModel] = [:]
     @State private var usersRolesViewModels: [UUID: UsersRolesViewModel] = [:]
     @State private var queryInsightsViewModels: [UUID: QueryInsightsViewModel] = [:]
@@ -49,23 +42,13 @@ struct MainEditorContentView: View {
     // Table highlight rules live here, not on the tab; unobserved, Add Rule on a table tab changed nothing on screen.
     @ObservedObject private var highlightRuleStorage = HighlightRuleStorage.shared
 
-    // The tip is answered once history has been on screen, now the trailing pane rather than a drawer under the editor.
+    // The tip is answered once the History navigator has been on screen.
     private var showsHistoryTip: Bool {
-        let historyState = HistoryPanelState.forConnection(connectionId)
-        return !historyState.isVisible && !historyState.isCapturePaused
+        !HistoryPanelState.forConnection(connectionId).isCapturePaused
     }
 
     var body: some View {
-        EditorAreaHost(input: EditorAreaInput(
-            content: editorAreaContent,
-            history: AnyView(HistoryPanelView(coordinator: coordinator)),
-            isHistoryCollapsed: Binding(
-                get: { !historyState.isVisible },
-                set: { historyState.isVisible = !$0 }
-            ),
-            historyAutosaveName: SplitViewAutosaveName.historyDrawer(connectionId: connectionId),
-            contentMinimumHeight: Self.tabContentMinimumHeight
-        ))
+        EditorAreaHost(input: EditorAreaInput(content: editorAreaContent))
         .onAppear {
             if let tabId = selectedQueryTab?.id {
                 coordinator.clearRestoredCursor(for: tabId)
@@ -82,20 +65,6 @@ struct MainEditorContentView: View {
                 for: selectedQueryScope,
                 connection: coordinator.connection
             )
-        }
-        .onAppear {
-            if historyState.isVisible {
-                if #available(macOS 14.0, *) {
-                    FeatureTipSignals.queryHistoryShown()
-                }
-            }
-        }
-        .onChange(of: historyState.isVisible) { isVisible in
-            if isVisible {
-                if #available(macOS 14.0, *) {
-                    FeatureTipSignals.queryHistoryShown()
-                }
-            }
         }
         .sheet(item: Binding(
             get: { coordinator.favoriteDialogQuery },
@@ -136,7 +105,7 @@ struct MainEditorContentView: View {
         .onChange(of: tabManager.tabStructureVersion) { _ in
             let openTabIds = Set(tabManager.tabIds)
             coordinator.cleanupTabCaches(openTabIds: openTabIds)
-            queryPlanViewStates.retainTabs(openTabIds)
+            coordinator.queryPlanViewStates.retainTabs(openTabIds)
             serverDashboardViewModels = serverDashboardViewModels.filter { openTabIds.contains($0.key) }
             usersRolesViewModels = usersRolesViewModels.filter { openTabIds.contains($0.key) }
             queryInsightsViewModels = queryInsightsViewModels.filter { openTabIds.contains($0.key) }
@@ -168,6 +137,18 @@ struct MainEditorContentView: View {
         if tab.tabType == .query {
             return .query(queryTabInput(tab: tab))
         }
+        if tab.tabType == .table {
+            return .tableTab(tableTabInput(tab: tab))
+        }
+        if tab.tabType == .terminal, let session = TerminalSessions.shared.session(forTab: tab.id) {
+            let owner = coordinator
+            let tabId = tab.id
+            return .terminal(TerminalTabInput(
+                session: session,
+                onReopen: { owner.reopenTerminal(tabId: tabId) },
+                onClose: { owner.closeTabsByUser(ids: [tabId]) }
+            ))
+        }
         return .view(AnyView(tabContent(for: tab)))
     }
 
@@ -197,12 +178,47 @@ struct MainEditorContentView: View {
         case .tableListing:
             tableListingContent(tab: tab)
         case .routineDebug:
-            RoutineDebugTabContent(tabId: tab.id, databaseType: connection.type)
-                .id(tab.id)
+            routineDebugContent(tab: tab)
         case .liveMessages:
-            LiveMessageTabContent(tabId: tab.id)
-                .id(tab.id)
+            liveMessagesContent(tab: tab)
+        case .terminal:
+            terminalOpeningContent(tab: tab)
         }
+    }
+
+    // A terminal tab with no program yet. With no launch either, the module went off under the tab, which then closes.
+    @ViewBuilder
+    private func terminalOpeningContent(tab: QueryTab) -> some View {
+        if let opening = TerminalSessions.shared.opening(forTab: tab.id) {
+            let tabId = tab.id
+            StatePane(.loading(PaneState.Loading(
+                title: opening.title,
+                cancel: PaneAction(String(localized: "Cancel"), identifier: "terminal.cancelOpening") {
+                    TerminalSessions.shared.cancelLaunch(tabId: tabId)
+                }
+            )))
+            .id(tabId)
+        }
+    }
+
+    private func routineDebugContent(tab: QueryTab) -> some View {
+        let owner = coordinator
+        let tabId = tab.id
+        return RoutineDebugTabContent(
+            tabId: tabId,
+            databaseType: connection.type,
+            onDebugAgain: { owner.debugAgain(inTab: tabId) },
+            onChooseRoutine: owner.canChooseRoutineToDebug() ? { @MainActor in owner.chooseRoutineToDebug() } : nil
+        )
+        .id(tabId)
+    }
+
+    private func liveMessagesContent(tab: QueryTab) -> some View {
+        let owner = coordinator
+        let tabId = tab.id
+        let listenAgain: @MainActor @Sendable () -> Void = { owner.listenAgain(inTab: tabId) }
+        return LiveMessageTabContent(tabId: tabId, onListenAgain: listenAgain)
+            .id(tabId)
     }
 
     private func tableListingContent(tab: QueryTab) -> some View {
@@ -220,7 +236,16 @@ struct MainEditorContentView: View {
                 )
             )
         }
-        return TableListingTabView(model: model, databaseType: connection.type)
+        let canCreateTable = !coordinator.safeModeLevel.blocksAllWrites
+            && CreateTableEligibility.canCreateTable(with: DatabaseManager.shared.driver(for: connection.id))
+        let database = tab.tableContext.databaseName
+        let schema = tab.tableContext.schemaName
+        let owner = coordinator
+        var newTable: (@MainActor @Sendable () -> Void)?
+        if canCreateTable {
+            newTable = { @MainActor @Sendable in owner.createNewTable(databaseName: database, schemaName: schema) }
+        }
+        return TableListingTabView(model: model, databaseType: connection.type, onNewTable: newTable)
             .id(tab.id)
     }
 
@@ -231,11 +256,9 @@ struct MainEditorContentView: View {
                 tabId: tab.id,
                 subject: subject,
                 databaseType: connection.type,
-                exportFileName: Self.versionHistoryExportName(for: subject, title: tab.title),
-                onOpenInEditor: { content in
-                    coordinator.openVersionInEditor(content)
-                }
+                exportFileName: Self.versionHistoryExportName(for: subject, title: tab.title)
             )
+            .environment(\.shownCodeTabId, tab.id)
             .id(subject)
         } else {
             UnavailableStateView(
@@ -264,10 +287,9 @@ struct MainEditorContentView: View {
                 connectionId: connection.id,
                 databaseType: connection.type,
                 objectRef: objectRef,
-                onOpenInEditor: { source in
-                    coordinator.openObjectSourceInEditor(objectRef, source: source)
-                }
+                coordinator: coordinator
             )
+            .environment(\.shownCodeTabId, tab.id)
             .id(objectRef)
         } else {
             UnavailableStateView(
@@ -397,55 +419,6 @@ struct MainEditorContentView: View {
         }
     }
 
-    private var containerSwitchTarget: ContainerSwitchTarget? {
-        PluginManager.shared.containerSwitchTarget(for: connection.type)
-    }
-
-    private func containerDatabases(for tab: QueryTab) -> [DatabaseMetadata] {
-        switch containerSwitchTarget {
-        case .database:
-            return DatabaseSwitchList.sections(
-                databases: catalogSnapshot.databases,
-                selected: SharedSidebarState.forConnection(connectionId).databaseFilterSelected,
-                activeDatabase: containerName(for: tab)
-            ).all
-        case .schema:
-            return catalogSnapshot.schemas.map { DatabaseMetadata.minimal(name: $0) }
-        case nil:
-            return []
-        }
-    }
-
-    private var isContainerSwitchReadOnly: Bool {
-        guard containerSwitchTarget == .database else { return false }
-        return PluginManager.shared.requiresReconnectForDatabaseSwitch(for: connection.type)
-    }
-
-    private var containerEntityName: String {
-        PluginManager.shared.containerEntityName(for: connection.type)
-    }
-
-    // Read from the tab's own scope, which completion also resolves against, so the two never name different databases.
-    private func containerName(for tab: QueryTab) -> String {
-        if containerSwitchTarget == .schema {
-            return coordinator.scope(for: tab)?.schema ?? tab.tableContext.schemaName ?? ""
-        }
-        if let scoped = coordinator.scope(for: tab)?.database, !scoped.isEmpty { return scoped }
-        let bound = tab.tableContext.databaseName
-        return bound.isEmpty ? coordinator.browseDatabaseName : bound
-    }
-
-    // Only beside a database: where the container is the schema, the picker already names it.
-    private func containerSchemaName(for tab: QueryTab) -> String? {
-        guard containerSwitchTarget == .database else { return nil }
-        return coordinator.scope(for: tab)?.schema
-    }
-
-    // The tab owns the new container for life, so it moves to that entry and the window follows, like selecting its tab.
-    private func changeContainer(for tab: QueryTab, to name: String) {
-        coordinator.changeQueryContainer(of: tab.id, to: name, target: containerSwitchTarget)
-    }
-
     private func dismissDiskChangeBanner(tabId: UUID) {
         coordinator.tabManager.mutate(tabId: tabId) { FileTabBaseline.dismissDiskChange(in: &$0.content) }
     }
@@ -515,14 +488,54 @@ struct MainEditorContentView: View {
         }
     }
 
+    // One notice per cause: while the connection redials, the failure the outage caused is the recovery notice's.
+    private func shownExecutionError(of tab: QueryTab) -> String? {
+        guard let message = tab.execution.errorMessage else { return nil }
+        let recovering = DatabaseManager.shared.session(for: connection.id)?.recovery != nil
+        if recovering, tab.execution.lostConnectionError == message { return nil }
+        return message
+    }
+
+    // Fix with AI is for the statement's own text, and only with somewhere to send it.
+    private func offersFixWithAI(_ failure: QueryFailure, in tab: QueryTab) -> Bool {
+        let availability = coordinator.aiQueryActionAvailability(for: tab)
+        return failure.isStatementError && availability.isVisible && availability.isEnabled
+    }
+
+    private func failureSteps(_ failure: QueryFailure, error: QueryTabError?, in tab: QueryTab) -> QueryFailureSteps {
+        var steps = QueryFailureSteps(showDetails: { showFailureDetails(failure) })
+        switch tab.tabType {
+        case .table:
+            // Structure reads the definition, not the rows, so there is no load for it to try again.
+            guard tab.execution.errorOrigin == .tableLoad, tab.display.resultsViewMode != .structure else { break }
+            steps.tryAgain = { coordinator.commandActions?.retryTableLoad() }
+            if tab.filterState.isFiltering {
+                steps.editFilter = { coordinator.commandActions?.editTableFilter() }
+            }
+        case .query:
+            if let error, offersFixWithAI(failure, in: tab) {
+                steps.fixWithAI = { fixWithAI(error, inTab: tab) }
+            }
+            if let anchor = error?.anchor {
+                steps.showInEditor = {
+                    coordinator.requestStatementJump(StatementJump(anchor: anchor, selectsStatement: true), in: tab.id)
+                }
+            }
+        default:
+            break
+        }
+        return steps
+    }
+
     @ViewBuilder
-    private func executionErrorBanner(tab: QueryTab) -> some View {
+    private func executionErrorBanner(tab: QueryTab, keepsPreviousResult: Bool) -> some View {
         if let error = tab.shownError {
+            let failure = QueryFailure(message: error.message)
             InlineErrorBanner(
-                message: error.message,
-                onFixWithAI: coordinator.aiQueryActionAvailability(for: tab).isVisible
-                    ? { fixWithAI(error, inTab: tab) }
-                    : nil,
+                message: failure.primary,
+                title: failure.title,
+                steps: failureSteps(failure, error: error, in: tab),
+                keepsPreviousResult: keepsPreviousResult,
                 onDismiss: error.isDismissible
                     ? {
                         tabManager.mutate(tabId: tab.id) {
@@ -532,8 +545,59 @@ struct MainEditorContentView: View {
                     }
                     : nil
             )
-            Divider()
+            if let offer = tab.execution.settingOffer {
+                settingOfferNotice(offer, tabId: tab.id)
+            }
         }
+    }
+
+    private func settingOfferNotice(_ offer: ConnectionSettingOffer, tabId: UUID) -> some View {
+        let label = coordinator.settingLabel(for: offer)
+        return NoticeBar(
+            severity: .info,
+            message: String(format: String(localized: "Turning on %@ for this connection lets the statement run."), label),
+            actions: [
+                PaneAction(
+                    String(format: String(localized: "Turn On %@…"), label),
+                    identifier: "query-error-turn-on-setting"
+                ) {
+                    coordinator.turnOnConnectionSetting(offer)
+                },
+            ],
+            onDismiss: {
+                tabManager.mutate(tabId: tabId) { $0.execution.settingOffer = nil }
+            }
+        )
+    }
+
+    // With nothing loaded the failure is the pane: its kind as the title, the server's first line, and its fixes.
+    private func failedResultPane(_ message: String, tab: QueryTab) -> some View {
+        let failure = QueryFailure(message: message)
+        return StatePane(QueryResultStates.failed(failure, steps: failureSteps(failure, error: tab.latestError, in: tab)))
+    }
+
+    private func showFailureDetails(_ failure: QueryFailure) {
+        AlertHelper.showError(failure.presentation, window: coordinator.contentWindow, revealsDetails: failure.details != nil)
+    }
+
+    @ViewBuilder
+    private func readOnlyRefusalNotice(_ refusal: ReadOnlyRefusal, tabId: UUID) -> some View {
+        NoticeBar(
+            severity: .warning,
+            message: ReadOnlyRefusal.message(connectionName: connection.name),
+            detail: refusal.detail,
+            actions: [
+                PaneAction(String(localized: "Change Safe Mode…"), identifier: "read-only-change-safe-mode") {
+                    coordinator.showSafeModeLevels()
+                },
+                PaneAction(String(localized: "Copy Statement"), identifier: "read-only-copy-statement") {
+                    ClipboardService.shared.writeText(refusal.statement)
+                },
+            ],
+            onDismiss: {
+                tabManager.mutate(tabId: tabId) { $0.execution.readOnlyRefusal = nil }
+            }
+        )
     }
 
     // Read at click time: typing does not rebuild this view, so the captured tab's text can be stale.
@@ -578,6 +642,7 @@ struct MainEditorContentView: View {
                     toolbarState: coordinator.toolbarState,
                     coordinator: coordinator
                 )
+                .environment(\.shownCodeTabId, tab.id)
             } else {
                 Color.clear
                     .onAppear {
@@ -611,8 +676,21 @@ struct MainEditorContentView: View {
                 )
             }
 
+            // Nothing until the run outlasts the reveal grace, so a quick rerun moves no rows. Gone with the run, never
+            // kept for a dwell: by then the result under it is the new one.
+            if presentation.showsPreviousResultWhileRunning {
+                LoadingReveal(isActive: true) {
+                    NoticeBar(severity: .info, message: QueryResultStates.previousResult, showsProgress: true)
+                }
+                .id(tab.id)
+            }
+
             if presentation.showsErrorBanner {
-                executionErrorBanner(tab: tab)
+                executionErrorBanner(tab: tab, keepsPreviousResult: presentation.errorKeepsPreviousResult)
+            }
+
+            if let refusal = tab.execution.readOnlyRefusal {
+                readOnlyRefusalNotice(refusal, tabId: tab.id)
             }
 
             if let notice = tab.shownOutdatedPageNotice {
@@ -621,7 +699,6 @@ struct MainEditorContentView: View {
                     onReload: { coordinator.reloadOutdatedPage(tabId: tab.id) },
                     onDismiss: { coordinator.dismissOutdatedPageNotice(tabId: tab.id) }
                 )
-                Divider()
             }
 
             if presentation.showsFilterChrome {
@@ -631,17 +708,44 @@ struct MainEditorContentView: View {
             resultContent(presentation.content, tab: tab, rows: rows)
                 .gridStandInBackground(isActive: presentation.content.standsInForGrid)
 
+            if showsPendingChangesBar(tab: tab) {
+                pendingChangesBar
+            }
+
             if presentation.showsStatusBar {
                 if let model = coordinator.activeGridModel {
-                    DataGridModelReader(model: model) { model in
-                        statusBar(tab: tab, selectedRowCount: model.selection.affectedRows.count)
+                    // The results section is reused across tabs so the grid controller can be (G4b); key the reader to
+                    // the model so a tab switch resubscribes it to the new tab's revisions instead of the old tab's.
+                    StatusBarModelReader(model: model) { selectedRowCount in
+                        statusBar(tab: tab, selectedRowCount: selectedRowCount)
                     }
+                    .id(ObjectIdentifier(model))
                 } else {
                     statusBar(tab: tab, selectedRowCount: 0)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // Above the status bar while Save has rows or sidebar operations to write; a Structure view shows its own.
+    private func showsPendingChangesBar(tab: QueryTab) -> Bool {
+        guard tab.tabType == .table || tab.tabType == .query,
+              tab.display.resultsViewMode != .structure else { return false }
+        return changeManager.hasChanges || !stagedObjects.isEmpty
+    }
+
+    private var pendingChangesBar: some View {
+        let summary = changeManager.pending.summary
+        return PendingChangesBar(
+            summary: summary,
+            message: PendingChangesDescription.message(rows: summary, objects: stagedObjects),
+            isCommitting: coordinator.isSavingSelectedTab,
+            onReview: { coordinator.commandActions?.previewSQL() },
+            onDiscard: { coordinator.commandActions?.discardChanges() },
+            explainsUnsavedEdits: true,
+            onCommit: { coordinator.commandActions?.saveChanges() }
+        )
     }
 
     @ViewBuilder
@@ -652,9 +756,20 @@ struct MainEditorContentView: View {
     ) -> some View {
         switch content {
         case .idle:
-            Color.clear
+            if tab.tabType == .query {
+                StatePane(QueryResultStates.beforeFirstRun(run: idleRunAction(tabId: tab.id)))
+            } else {
+                Color.clear
+            }
         case .executing:
             ExecutingResultPane()
+        case .notLoaded:
+            StatePane(QueryResultStates.notLoaded(
+                tableName: tab.tableContext.tableName,
+                load: PaneAction(String(localized: "Load Table"), identifier: "table-load") {
+                    coordinator.loadDeclinedTable(tabId: tab.id)
+                }
+            ))
         case let .structure(tableName):
             structureContent(tab: tab, tableName: tableName)
         case .queryPlan:
@@ -671,7 +786,9 @@ struct MainEditorContentView: View {
                     tabId: tab.id,
                     resultSetId: resultSet.id,
                     dataRevision: coordinator.tabSessionRegistry.session(for: tab.id)?.dataRevision ?? 0,
-                    isUnlocked: featureAccess.isAvailable(.resultCharts)
+                    isUnlocked: featureAccess.isAvailable(.resultCharts),
+                    options: coordinator.chartOptionsModel(forTab: tab.id),
+                    onShowData: showData
                 )
             }
         case .map:
@@ -693,7 +810,8 @@ struct MainEditorContentView: View {
                             } else {
                                 model.clearSelection()
                             }
-                        }
+                        },
+                        onShowData: showData
                     )
                 }
                 .id(tab.id)
@@ -702,21 +820,23 @@ struct MainEditorContentView: View {
             DataGridModelReader(model: coordinator.gridModel(forTab: tab.id)) { model in
                 ResultsJsonView(
                     tableRows: rows,
-                    selectedRowIDs: Set(model.selectedRowIDs),
+                    selectedRowRuns: model.selectedRowRuns,
+                    selectionRevision: model.selectionRevision,
                     displayIDs: model.displayedRowIDs,
                     deletedRowIDs: changeManager.deletedRowIDs,
                     defaultedCells: changeManager.defaultedCells(in: rows),
                     valueFilter: tab.valueFilter,
                     dataRevision: coordinator.tabSessionRegistry.session(for: tab.id)?.dataRevision ?? 0,
                     displayRevision: coordinator.gridDisplayRevision,
-                    columnLayout: tab.columnLayout
+                    columnLayout: tab.columnLayout,
+                    onShowData: showData
                 )
             }
             .id(tab.id)
         case .grid:
             dataGridView(tab: tab)
         case let .noRows(executionTime):
-            emptyResultView(executionTime: executionTime)
+            StatePane(QueryResultStates.noRows(executionTime: executionTime))
         case let .statementSucceeded(rowsAffected, executionTime, statusMessage, serverOutput):
             ResultSuccessView(
                 rowsAffected: rowsAffected,
@@ -728,17 +848,27 @@ struct MainEditorContentView: View {
             ServerOutputView(output: output)
         case let .unavailable(mode):
             unavailableModeView(mode)
+        case let .failed(message):
+            failedResultPane(message, tab: tab)
+        }
+    }
+
+    // Without a session there is nothing Run could reach, so the pane only explains itself.
+    private func idleRunAction(tabId: UUID) -> PaneAction? {
+        guard MainWindowToolbar.hasLiveSession(coordinator.toolbarState.connectionState) else { return nil }
+        let title = AppSettingsManager.shared.keyboard.shortcutHint(String(localized: "Run"), for: .executeQuery)
+        return PaneAction(title, systemImage: "play.fill", identifier: "results-run") {
+            coordinator.runQuery(onTab: tabId, viewport: .keepPlace)
         }
     }
 
     private func unavailableModeView(_ mode: ResultsViewMode) -> some View {
-        UnavailableStateView(
-            String(localized: "No Data"),
-            systemImage: mode == .map ? "map" : "chart.bar.xaxis",
-            description: Text(mode == .map
-                ? String(localized: "Execute a query to map its loaded rows.")
-                : String(localized: "Execute a query to chart its loaded rows."))
-        )
+        StatePane(ResultViewState.noResult(mode).paneState(showData: nil))
+    }
+
+    // Every view of a result that cannot draw it offers the grid instead.
+    private func showData() {
+        coordinator.commandActions?.setResultsViewMode(.data)
     }
 
     // The one place tab state is read for this decision, so the conditions cannot drift apart again.
@@ -761,7 +891,9 @@ struct MainEditorContentView: View {
         inputs.activeResultErrorMessage = activeResultSet?.errorMessage
         inputs.loadedColumnCount = rows.columns.count
         inputs.loadedRowCount = rows.rows.count
-        inputs.executionErrorMessage = tab.execution.errorMessage
+        inputs.executionErrorMessage = shownExecutionError(of: tab)
+        inputs.executionErrorIsFromRun = tab.execution.errorOrigin != nil
+        inputs.isLoadDeclined = tab.execution.isLoadDeclined
         inputs.executionRowsAffected = tab.execution.rowsAffected
         inputs.executionTime = tab.execution.executionTime
         inputs.executionStatusMessage = tab.execution.statusMessage
@@ -776,19 +908,16 @@ struct MainEditorContentView: View {
         if tab.filterState.isVisible && tab.tabType == .table
             && tab.display.resultsViewMode.showsRowFilters
         {
-            if let descriptor = coordinator.browseFilterDescriptor {
-                KeyPatternSearchBar(coordinator: coordinator, descriptor: descriptor)
-            } else {
-                QueryTabFilterPanel(
-                    coordinator: coordinator,
-                    tabManager: tabManager,
-                    // Hidden columns leave the SELECT, not the table, so a row can still filter on one.
-                    columns: coordinator.columnsForVisibilityPicker(for: tab, resultColumns: rows.columns),
-                    primaryKeyColumn: changeManager.primaryKeyColumn,
-                    databaseType: connection.type,
-                    enumValuesByColumn: rows.filterPickerValues
-                )
-            }
+            TableFilterBar(
+                coordinator: coordinator,
+                tabManager: tabManager,
+                // Hidden columns leave the SELECT, not the table, so a row can still filter on one.
+                columns: coordinator.columnsForVisibilityPicker(for: tab, resultColumns: rows.columns),
+                primaryKeyColumn: changeManager.primaryKeyColumn,
+                textColumns: coordinator.textColumnNames(for: tab),
+                databaseType: connection.type,
+                enumValuesByColumn: rows.filterPickerValues
+            )
             Divider()
         }
     }
@@ -797,35 +926,27 @@ struct MainEditorContentView: View {
     private func queryPlanResultView(for resultSet: ResultSet, in tab: QueryTab) -> some View {
         QueryPlanResultView(
             rawText: resultSet.explainRawText ?? "",
+            databaseType: connection.type,
             executionTime: resultSet.executionTime,
             plan: resultSet.queryPlan,
             planContext: resultSet.explainPlanContext,
             serverOutput: resultSet.serverOutput,
-            tabState: queryPlanViewStates.tabState(forTab: tab.id),
-            planState: queryPlanViewStates.planState(
+            analyze: coordinator.analyzeOption(for: resultSet.explainPlanContext, onTab: tab.id),
+            onAnalyze: { [weak coordinator] _ in
+                guard let context = resultSet.explainPlanContext else { return }
+                coordinator?.analyzePlan(context, onTab: tab.id)
+            },
+            onSelectStep: { [weak coordinator] in
+                coordinator?.trailingPaneProxy?.revealInspectorForSelection()
+            },
+            tabState: coordinator.queryPlanViewStates.tabState(forTab: tab.id),
+            planState: coordinator.queryPlanViewStates.planState(
                 forResultSet: resultSet.id,
                 inTab: tab.id,
                 liveResultSetIds: Set(tab.display.resultSets.map(\.id))
             )
         )
         .id(resultSet.id)
-    }
-
-    // Asked of the resolver so it cannot disagree with what was rendered, as a hand-written copy once did.
-    private func showsGrid(tab: QueryTab, rows: TableRows) -> Bool {
-        resultPresentation(for: tab, rows: rows).content == .grid
-    }
-
-    private func emptyResultView(executionTime: TimeInterval?) -> some View {
-        let description: String? = executionTime.map { String(format: "%.3fs", $0) }
-        return UnavailableStateView {
-            Label(String(localized: "No rows returned"), systemImage: "tray")
-        } description: {
-            if let description {
-                Text(description)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func dataGridView(tab: QueryTab) -> some View {
@@ -870,18 +991,7 @@ struct MainEditorContentView: View {
     }
 
     private func statusBar(tab: QueryTab, selectedRowCount: Int) -> some View {
-        let resolvedRows = resolvedTableRows(for: tab)
-        let isExecuting = coordinator.tabExecution.isBusy(tab.id)
-        let snapshot = StatusBarSnapshot(
-            tab: tab,
-            tableRows: resolvedRows,
-            displayRowCount: coordinator.displayIDs(forTab: tab.id)?.count,
-            isFetching: isExecuting,
-            isQueryPlan: tab.display.activeExplainResult != nil,
-            paginationCapability: coordinator.paginationCapability,
-            hasServerOutput: !(tab.display.activeResultSet?.serverOutput.isEmpty ?? true),
-            activeResultStatusMessage: tab.display.activeResultSet?.statusMessage
-        )
+        let snapshot = coordinator.statusBarSnapshot(for: tab)
         return ResultStatusBar(
             model: ResultStatusModel(
                 snapshot: snapshot,
@@ -889,40 +999,16 @@ struct MainEditorContentView: View {
                 selectedRowCount: selectedRowCount
             ),
             snapshot: snapshot,
-            filterState: tab.filterState,
-            columnState: StatusBarColumnState(
-                hidden: tab.columnLayout.hiddenColumns,
-                columns: coordinator.columnCatalog(for: tab, resultRows: resolvedRows),
-                onToggle: { coordinator.toggleColumnVisibility($0) },
-                onShowAll: { coordinator.showAllColumns() },
-                onHideAll: { coordinator.hideAllColumns($0) },
-                onReset: { coordinator.resetColumns() },
-                onJumpToColumn: !tab.display.isResultsCollapsed
-                    && showsGrid(tab: tab, rows: resolvedRows)
-                    ? { coordinator.showColumnJump(seededWith: $0) }
-                    : nil
-            ),
-            highlightState: StatusBarHighlightState(
-                rules: coordinator.highlightRules(for: tab),
-                columns: resolvedRows.columns,
-                isPersisted: coordinator.highlightRuleScope(for: tab) != nil,
-                presentationRequest: tab.display.highlightRulesPresentationRequest,
-                onChange: { [coordinator, tabId = tab.id] rules in
-                    coordinator.setHighlightRules(rules, forTab: tabId)
-                },
-                onDismiss: { [coordinator] tabId in
-                    coordinator.discardIncompleteHighlightRules(forTab: tabId)
-                }
-            ),
             paginationCallbacks: PaginationCallbacks(
-                onFirst: onFirstPage,
                 onPrevious: onPreviousPage,
                 onNext: onNextPage,
-                onLast: onLastPage,
                 onPageSizeChange: onPageSizeChange,
                 onShowAll: onShowAll,
-                onGoToPage: onGoToPage,
-                onRequestExactCount: { coordinator.paginationCoordinator.requestExactRowCount() }
+                onGoToPage: onGoToPage
+            ),
+            readoutCallbacks: ResultReadoutCallbacks(
+                onCountExactly: { coordinator.paginationCoordinator.requestExactRowCount() },
+                onFetchAll: { coordinator.fetchAllRows() }
             ),
             execution: ExecutionReadout(
                 tabId: tab.id,
@@ -932,19 +1018,10 @@ struct MainEditorContentView: View {
             ),
             selectionSummary: coordinator.selectionSummary,
             isRefreshingSchema: catalogSnapshot.isRefreshing,
-            viewMode: resultsViewModeBinding(for: tab),
             resultSetMenu: resultSetMenuModel(for: tab, placedIn: .statusBar),
-            resultSetActions: resultSetActions(for: tab),
-            onToggleFilters: { coordinator.toggleFilterPanel() },
-            onFetchAll: { coordinator.fetchAllRows() },
-            autoRefresh: StatusBarAutoRefreshState(
-                interval: tab.autoRefreshInterval,
-                pause: tab.autoRefreshPause,
-                onChange: { [coordinator, tabId = tab.id] interval in
-                    coordinator.setAutoRefreshInterval(interval, forTab: tabId)
-                }
-            )
+            resultSetActions: resultSetActions(for: tab)
         )
+        .historyTipAnchor(isEnabled: tab.tabType == .query && showsHistoryTip)
     }
 
     private func resultSetActions(for tab: QueryTab) -> ResultSetActions {
@@ -954,7 +1031,8 @@ struct MainEditorContentView: View {
             togglePin: { coordinator.togglePinResultSet(id: $0) },
             compare: { coordinator.compareResultSet(id: $0) },
             close: { coordinator.closeResultSet(id: $0) },
-            closeOthers: { coordinator.closeOtherResultSets(keeping: $0) }
+            closeOthers: { coordinator.closeOtherResultSets(keeping: $0) },
+            closeAll: { coordinator.clearActiveQueryResults() }
         )
     }
 
@@ -989,97 +1067,10 @@ struct MainEditorContentView: View {
         )
     }
 
-    private func resultsViewModeBinding(for tab: QueryTab) -> Binding<ResultsViewMode> {
-        Binding(
-            get: { tab.display.resultsViewMode },
-            set: { newValue in
-                Task { @MainActor in
-                    if let index = tabManager.selectedTabIndex {
-                        coordinator.commitActiveGridEdit()
-                        tabManager.mutate(at: index) { $0.display.resultsViewMode = newValue }
-                    }
-                }
-            }
-        )
-    }
-
     private var emptyStateView: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "tablecells")
-                .font(.largeTitle)
-                .imageScale(.large)
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(.quaternary)
-
-            Text("No tabs open")
-                .font(.title3.weight(.medium))
-                .foregroundStyle(.secondary)
-
-            VStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Text("⌘T")
-                        .font(.callout.monospaced())
-                        .foregroundStyle(.tertiary)
-                    Text(
-                        "Open \(PluginManager.shared.queryLanguageName(for: connection.type)) Editor"
-                    )
-                    .font(.callout)
-                    .foregroundStyle(.tertiary)
-                }
-
-                HStack(spacing: 6) {
-                    Text("Click a table")
-                        .font(.callout)
-                        .foregroundStyle(.tertiary)
-                    Text("to view data")
-                        .font(.callout)
-                        .foregroundStyle(.quaternary)
-                }
-
-                if PluginManager.shared.supportsContainerSwitching(for: connection.type) {
-                    HStack(spacing: 6) {
-                        Text("⌘K")
-                            .font(.callout.monospaced())
-                            .foregroundStyle(.tertiary)
-                        Text(String(
-                            format: String(localized: "Switch %@"),
-                            PluginManager.shared.containerEntityName(for: connection.type)
-                        ))
-                        .font(.callout)
-                        .foregroundStyle(.tertiary)
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-// The toolbar models, kept out of the view body's type so it stays under the length limit.
-extension MainEditorContentView {
-    private func scopeBarModel(for tab: QueryTab) -> QueryScopeBarModel {
-        QueryScopeBarModel(
-            containers: containerDatabases(for: tab),
-            selectedName: containerName(for: tab),
-            entityName: containerEntityName,
-            isReadOnly: isContainerSwitchReadOnly,
-            schemaName: containerSchemaName(for: tab)
-        )
-    }
-
-    private func commandAvailability(for tab: QueryTab) -> QueryCommandAvailability {
-        QueryCommandAvailability(
-            isConnected: MainWindowToolbar.hasLiveSession(coordinator.toolbarState.connectionState),
-            hasQueryText: tab.hasQueryText,
-            isExecuting: coordinator.tabExecution.isExecuting(tab.id),
-            isStoppable: coordinator.tabExecution.isStoppable(tab.id),
-            hasResults: coordinator.canClearActiveQueryResults,
-            explainVariants: coordinator.connection.type.explainVariants,
-            supportsFormatting: QueryFormatterFactory.supportsFormatting(coordinator.connection.type),
-            aiActions: coordinator.aiQueryActionAvailability(for: tab),
-            shortcutHint: { label, action in
-                keyboard.value.shortcutHint(label, for: action)
-            }
+        NoTabsOpenView(
+            newQueryTab: { coordinator.commandActions?.newTab() },
+            openTable: { coordinator.commandActions?.openQuickSwitcher() }
         )
     }
 }
@@ -1094,9 +1085,7 @@ fileprivate extension MainEditorContentView {
                     model: model,
                     databaseType: connection.type,
                     isReadOnly: coordinator.safeModeLevel.blocksAllWrites,
-                    onOpenInEditor: { source in
-                        coordinator.openObjectSourceInEditor(model.objectRef, source: source)
-                    },
+                    onAttributes: { coordinator.objectInspectors[tab.id]?.adopt(attributes: $0) },
                     onChangeStateChanged: { hasChanges in
                         coordinator.publishUserTypeEditorState(tabId: tab.id, hasChanges: hasChanges)
                     },
@@ -1104,6 +1093,7 @@ fileprivate extension MainEditorContentView {
                     onPreviewSQL: { coordinator.previewUserTypeChanges(tabId: tab.id) },
                     onSave: { coordinator.saveUserTypeChanges(tabId: tab.id) }
                 )
+                .environment(\.shownCodeTabId, tab.id)
             } else {
                 Color.clear
                     .onAppear {
@@ -1120,53 +1110,35 @@ extension MainEditorContentView {
     private func queryTabInput(tab: QueryTab) -> QueryTabInput {
         let claimFocus = coordinator.tabManager.pendingFocusTabId == tab.id
         let queryScope = coordinator.scope(for: tab)
-        let scope = scopeBarModel(for: tab)
-        let commands = commandAvailability(for: tab)
         let isExecuting = coordinator.tabExecution.isExecuting(tab.id)
-        let showsHistoryTip = showsHistoryTip
         let parameters = Self.parameterBinding(for: tab, in: tabManager)
         let isParameterPanelVisible = parameterVisibilityBinding(for: tab)
-        let header: (VimMode?) -> AnyView = { vimMode in
-            AnyView(VStack(alignment: .leading, spacing: 0) {
-                if let change = tab.content.diskChange,
-                   let url = tab.content.sourceFileURL {
-                    SourceFileDiskChangeBanner(
-                        fileName: url.lastPathComponent,
-                        change: change,
-                        onReload: { coordinator.commandActions?.reloadFileFromDisk(tabId: tab.id, url: url) },
-                        onSaveAs: { coordinator.commandActions?.saveFileAs() },
-                        onDismiss: { dismissDiskChangeBanner(tabId: tab.id) }
-                    )
-                    Divider()
-                }
-                QueryEditorBar(
-                    scope: scope,
-                    commands: commands,
-                    isExecuting: isExecuting,
-                    vimMode: vimMode,
-                    showsHistoryTip: showsHistoryTip,
-                    onAIAction: { action in coordinator.runAIQueryAction(action, target: .selectionOrStatementAtCursor) },
-                    onRun: { coordinator.runQuery(onTab: tab.id, viewport: .firstRow) },
-                    onRunAllStatements: { coordinator.runAllStatements(onTab: tab.id) },
-                    onRunWithoutLimit: { coordinator.runQuery(onTab: tab.id, viewport: .firstRow, bypassRowLimit: true) },
-                    onStop: { coordinator.stopExecution(for: tab.id) },
-                    onExplain: { variant in coordinator.runExplain(onTab: tab.id, variant: variant) },
-                    onFormat: { EditorEventRouter.shared.performFormatSQLForKeyWindow() },
-                    onSaveAsFavorite: { coordinator.saveCurrentQueryAsFavorite() },
-                    onClearQuery: { coordinator.commandActions?.clearQuery() },
-                    onClearResults: { coordinator.clearActiveQueryResults() },
-                    onContainerChanged: { name in changeContainer(for: tab, to: name) }
+        var header: AnyView?
+        if let change = tab.content.diskChange, let url = tab.content.sourceFileURL {
+            header = AnyView(VStack(alignment: .leading, spacing: 0) {
+                SourceFileDiskChangeBanner(
+                    fileName: url.lastPathComponent,
+                    change: change,
+                    onReload: { coordinator.commandActions?.reloadFileFromDisk(tabId: tab.id, url: url) },
+                    onSaveAs: { coordinator.commandActions?.saveFileAs() },
+                    onDismiss: { dismissDiskChangeBanner(tabId: tab.id) }
                 )
                 Divider()
-                if isParameterPanelVisible.wrappedValue && !parameters.wrappedValue.isEmpty {
-                    QueryParameterPanelView(
-                        parameters: parameters,
-                        onDismiss: { isParameterPanelVisible.wrappedValue = false }
-                    )
-                    Divider()
-                }
             })
         }
+        var footer: AnyView?
+        if isParameterPanelVisible.wrappedValue && !parameters.wrappedValue.isEmpty {
+            footer = AnyView(VStack(alignment: .leading, spacing: 0) {
+                Divider()
+                QueryParameterPanelView(
+                    parameters: parameters,
+                    onRun: { coordinator.runFromParameterFields(onTab: tab.id) },
+                    onDismiss: { isParameterPanelVisible.wrappedValue = false }
+                )
+            })
+        }
+        let tabId = tab.id
+        let explains = !coordinator.connection.type.explainVariants.isEmpty
         let editor = SQLEditorInput(
             text: queryTextBinding(for: tab),
             cursorPositions: $coordinator.cursorPositions,
@@ -1199,6 +1171,12 @@ extension MainEditorContentView {
             tabCount: { coordinator.tabManager.visibleTabs.count },
             onRunStatement: { sql, offset in coordinator.runStatement(sql, sourceOffset: offset, onTab: tab.id) },
             isExecuting: isExecuting,
+            canRunQuery: {
+                MainWindowToolbar.hasLiveSession(coordinator.toolbarState.connectionState)
+                    && !coordinator.tabExecution.isExecuting(tabId)
+            },
+            onRunTarget: { target in coordinator.runQuery(onTab: tabId, viewport: .firstRow, target: target) },
+            onExplainTarget: explains ? { target in coordinator.runExplain(onTab: tabId, target: target) } : nil,
             currentAIAvailability: { coordinator.aiQueryActionAvailability },
             onAIAction: { action, target in coordinator.runAIQueryAction(action, target: target) },
             onSaveAsFavorite: { text in
@@ -1210,7 +1188,7 @@ extension MainEditorContentView {
             }
         )
         return QueryTabInput(
-            pane: QueryEditorPaneInput(header: header, editor: editor),
+            pane: QueryEditorPaneInput(header: header, footer: footer, editor: editor),
             results: AnyView(resultsSection(tab: tab).frame(maxWidth: .infinity, maxHeight: .infinity)),
             isResultsCollapsed: Binding(
                 get: { tab.display.isResultsCollapsed },
@@ -1219,6 +1197,90 @@ extension MainEditorContentView {
                 }
             ),
             resultsAutosaveName: SplitViewAutosaveName.querySplit(connectionId: connectionId)
+        )
+    }
+}
+
+// The table tab's content as sibling leaves for `TableTabController`, built from the same helpers the query
+// tab's results pane uses, so each bar, the grid and the status bar host on its own instead of in one tree (#4528).
+extension MainEditorContentView {
+    private func tableTabInput(tab: QueryTab) -> TableTabInput {
+        let rows = resolvedTableRows(for: tab)
+        let presentation = resultPresentation(for: tab, rows: rows)
+
+        var featureTip: AnyView?
+        if tab.isPreview, #available(macOS 14.0, *) {
+            featureTip = AnyView(FeatureTipInline(tip: KeepTableOpenTip()))
+        }
+
+        var resultSetBar: AnyView?
+        if presentation.resultSetChooser == .tabRow {
+            resultSetBar = AnyView(ResultSetTabBar(
+                model: resultSetMenuModel(for: tab, placedIn: .tabRow),
+                actions: resultSetActions(for: tab)
+            ))
+        }
+
+        var errorBanner: AnyView?
+        if presentation.showsErrorBanner {
+            errorBanner = AnyView(VStack(spacing: 0) {
+                executionErrorBanner(tab: tab, keepsPreviousResult: presentation.errorKeepsPreviousResult)
+            })
+        }
+
+        var outdatedNotice: AnyView?
+        if let notice = tab.shownOutdatedPageNotice {
+            outdatedNotice = AnyView(VStack(spacing: 0) {
+                OutdatedPageNoticeBar(
+                    tableName: notice.tableName,
+                    onReload: { coordinator.reloadOutdatedPage(tabId: tab.id) },
+                    onDismiss: { coordinator.dismissOutdatedPageNotice(tabId: tab.id) }
+                )
+            })
+        }
+
+        var filterChrome: AnyView?
+        if presentation.showsFilterChrome {
+            filterChrome = AnyView(rowFilterChrome(tab: tab, rows: rows))
+        }
+
+        let content = AnyView(
+            resultContent(presentation.content, tab: tab, rows: rows)
+                .gridStandInBackground(isActive: presentation.content.standsInForGrid)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+
+        var statusBarView: AnyView?
+        if presentation.showsStatusBar {
+            if let model = coordinator.activeGridModel {
+                // Keyed to the model so a tab switch resubscribes the reader to the new tab's revisions, and the
+                // selected-row count stays live without `MainEditorContentView.body` re-running.
+                statusBarView = AnyView(StatusBarModelReader(model: model) { selectedRowCount in
+                    statusBar(tab: tab, selectedRowCount: selectedRowCount)
+                }
+                .id(ObjectIdentifier(model)))
+            } else {
+                statusBarView = AnyView(statusBar(tab: tab, selectedRowCount: 0))
+            }
+        }
+
+        let token = TableTabContentToken(
+            tabId: tab.id,
+            content: presentation.content,
+            gridPresentation: presentation.content == .grid ? coordinator.gridPresentation(for: tab) : nil,
+            standsInForGrid: presentation.content.standsInForGrid
+        )
+
+        return TableTabInput(
+            contentToken: token,
+            featureTip: featureTip,
+            resultSetBar: resultSetBar,
+            errorBanner: errorBanner,
+            outdatedNotice: outdatedNotice,
+            filterChrome: filterChrome,
+            content: content,
+            pendingChanges: showsPendingChangesBar(tab: tab) ? AnyView(pendingChangesBar) : nil,
+            statusBar: statusBarView
         )
     }
 }

@@ -4,30 +4,22 @@
 //
 
 import SwiftUI
+import TableProFFI
 
-/// A standing link to the support screen, shown only to someone who has not bought a license.
-///
-/// It never interrupts, never counts anything down, and cannot be dismissed, because there is
-/// nothing to dismiss: it is a line of text that opens a window when clicked. It disappears on
-/// its own the moment a license is active.
-struct SupportPromptLink: View {
+// A standing line for someone without a license: it never interrupts, and it goes once a license is active.
+internal struct SupportPromptLink: View {
+    // Where the link sits, which the window's purchase link reports, so a sale says which link it came from.
+    let referrer: SupportReferrerArg
+
     @ObservedObject private var featureAccess = FeatureAccess.shared
 
-    @ViewBuilder
     var body: some View {
-        if featureAccess.supportAudience == .prospect {
-            Button {
-                SupportWindowController.present()
-            } label: {
-                Text("Support TablePro")
+        if featureAccess.showsSupportPrompt {
+            Button(String(localized: "Support TablePro")) {
+                SupportWindowController.present(from: referrer)
             }
             .buttonStyle(.link)
             .accessibilityIdentifier("support-prompt-link")
         }
     }
-}
-
-#Preview {
-    SupportPromptLink()
-        .padding()
 }

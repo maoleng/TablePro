@@ -90,7 +90,7 @@ public struct BrowseTableTool: MCPToolImplementation {
             connectionId: connectionId,
             services: services
         )
-        let built: (statement: OperationStatement, limit: Int)
+        let built: (statement: OperationStatement, limit: Int, projection: DatabaseAccessBridge.ResultProjection?)
         do {
             built = try await services.connectionBridge.browseStatement(scope: scope, request: request)
         } catch {
@@ -104,7 +104,7 @@ public struct BrowseTableTool: MCPToolImplementation {
             scope: scope,
             meta: meta,
             allowsDestructive: false,
-            operationLabel: String(format: String(localized: "reading rows from '%@'"), table),
+            operationLabel: String(format: String(localized: "reading rows from “%@”"), table),
             context: context,
             services: services
         )
@@ -114,6 +114,7 @@ public struct BrowseTableTool: MCPToolImplementation {
                 operation,
                 request: request,
                 limit: built.limit,
+                projection: built.projection,
                 timeoutSeconds: timeoutSeconds,
                 cancellation: context.cancellation
             )
@@ -197,7 +198,7 @@ public struct CountRowsTool: MCPToolImplementation {
             scope: scope,
             meta: meta,
             allowsDestructive: false,
-            operationLabel: String(format: String(localized: "counting rows in '%@'"), table),
+            operationLabel: String(format: String(localized: "counting rows in “%@”"), table),
             context: context,
             services: services
         )

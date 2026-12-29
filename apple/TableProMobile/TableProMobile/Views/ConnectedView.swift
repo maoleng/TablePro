@@ -2,438 +2,216 @@ import SwiftUI
 import TableProConnectionLibrary
 import TableProDatabase
 import TableProModels
+import TableProUIModels
 
+// The content column: the open connection's navigators, and its state until it has a session where no detail column
+// sits beside it. Its lifetime is OpenConnectionHost's.
 struct ConnectedView: View {
     @Environment(AppState.self) private var appState
     @Environment(ConnectionCoordinatorStore.self) private var coordinatorStore
     @Environment(ScenePresenter.self) private var presenter
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(SceneMenuState.self) private var menuState: SceneMenuState?
     let connection: DatabaseConnection
+    // Side by side, the detail column shows the connection's state, its status and the transaction bar. Passed in,
+    // because this column's own width class reads compact in a wide window too.
+    let isCollapsed: Bool
+    let disconnect: () -> Void
 
-    @State private var coordinator: ConnectionCoordinator?
-    @State private var menuOwner = UUID()
-    @State private var hapticSuccess = false
-    @State private var hapticError = false
-    @State private var showDeletedAlert = false
     @State private var databaseSwitchAwaitingRollBack: String?
-    @State private var retries = 0
-    @State private var dataImport: IdentifiableURL?
-    @State private var dataImportMove: PendingDataImport?
+    @State private var isConfirmingDisconnect = false
+    @State private var savedQueryFolderExpansion: Set<UUID> = []
 
     private var displayTitle: String {
         connection.name.isEmpty ? connection.host : connection.name
     }
 
-    private var liveRecord: DatabaseConnection? {
-        appState.connections.first { $0.id == connection.id }
+    var body: some View {
+        let coordinator = coordinatorStore.existing(connection.id)
+        let screen = ConnectedScreen.resolve(coordinator, isHeldByEditor: presenter.isHeldByEditor)
+        if let coordinator, screen.showsNavigators {
+            navigators(coordinator)
+                .environment(coordinator)
+        } else {
+            Group {
+                if isCollapsed {
+                    ConnectionStateView(connection: connection, coordinator: coordinator, screen: screen)
+                } else {
+                    // The detail column shows the state, with what to do about it.
+                    Text(verbatim: ConnectionStatusPresentation(coordinator?.displayStatus ?? .connecting).label)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .navigationTitle(displayTitle)
+            .navigationBarTitleDisplayMode(.inline)
+        }
     }
 
-    private var isRemoved: Bool {
-        appState.isConnectionRemoved(connection.id)
+    // MARK: - Navigators
+
+    private func navigators(_ coordinator: ConnectionCoordinator) -> some View {
+        // An unsaved row edit in the detail column would be thrown away by anything here that replaces it.
+        navigatorList(coordinator)
+            .disabled(coordinator.isSwitching || presenter.isHeldByEditor)
+            .topSafeAreaBar {
+                Picker("Navigator", selection: navigatorSelection(coordinator)) {
+                    Text("Objects").tag(ConnectionNavigator.objects)
+                    Text("Queries").tag(ConnectionNavigator.queries)
+                    Text("History").tag(ConnectionNavigator.history)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+            .navigationTitle(displayTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarTitleMenu { titleMenu(coordinator) }
+            .toolbar { navigatorToolbar(coordinator) }
+            .connectionStatusToolbar(
+                for: coordinator,
+                isEnabled: isCollapsed,
+                location: coordinator.location.underConnection,
+                onEditConnection: presenter.editAction(for: connection, in: appState)
+            )
+            .transactionBar(for: coordinator, isEnabled: isCollapsed)
+            .confirmationDialog(
+                String(localized: "Switch Database?"),
+                isPresented: Binding(
+                    get: { databaseSwitchAwaitingRollBack != nil },
+                    set: { if !$0 { databaseSwitchAwaitingRollBack = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: databaseSwitchAwaitingRollBack
+            ) { database in
+                Button(String(localized: "Switch"), role: .destructive) {
+                    Task { await coordinator.switchDatabase(to: database) }
+                }
+            } message: { _ in
+                Text(String(
+                    format: String(localized: "The database “%@” has an open transaction. Switching rolls it back and discards its uncommitted changes."),
+                    coordinator.activeDatabase
+                ))
+            }
+            .confirmationDialog(
+                ConfirmationText.disconnectTitle(displayTitle),
+                isPresented: $isConfirmingDisconnect,
+                titleVisibility: .visible
+            ) {
+                Button(String(localized: "Disconnect"), role: .destructive, action: disconnect)
+            } message: {
+                Text("The open transaction is rolled back and its uncommitted changes are discarded.")
+            }
     }
 
-    private var sceneObjects: SceneObjects {
-        SceneObjects(appState: appState, coordinatorStore: coordinatorStore, presenter: presenter, menuState: menuState)
-    }
-
-    private var connectionEditorPresented: Binding<Bool> {
+    private func navigatorSelection(_ coordinator: ConnectionCoordinator) -> Binding<ConnectionNavigator> {
         Binding(
-            get: { presenter.isEditingConnection(connection.id) },
-            set: { if !$0 { presenter.dismissConnectionEditor() } }
+            get: { coordinator.navigator },
+            set: { navigator in
+                coordinator.navigator = navigator
+                presenter.noteUse(of: .content)
+            }
         )
     }
 
-    var body: some View {
-        Group {
-            if let coordinator {
-                screen(for: coordinator)
-                    .connectionPrompts(coordinator.prompts)
-            } else {
-                statusScreen { connectingView }
-            }
-        }
-        .onChange(of: isRemoved, initial: true) { _, removed in
-            guard removed else { return }
-            presenter.dismissConnectionEditor()
-            showDeletedAlert = true
-        }
-        .alert(String(localized: "Connection Deleted"), isPresented: $showDeletedAlert) {
-            Button("OK", role: .cancel) { dismiss() }
-        } message: {
-            Text("This connection no longer exists. It may have been removed from another device.")
-        }
-        .sheet(isPresented: connectionEditorPresented) {
-            ConnectionFormSheet(connection: liveRecord ?? connection, objects: sceneObjects) { _ in
-                presenter.dismissConnectionEditor()
-            }
-        }
-        // Retry runs here too, so closing the screen abandons it the way it abandons the first attempt.
-        .task(id: ConnectRequest(generation: coordinatorStore.generation(for: connection.id), retries: retries)) {
-            guard let record = liveRecord else { return }
-            let resolved = coordinatorStore.coordinator(for: record, appState: appState)
-            coordinator = resolved
-            if let table = presenter.takeTable(for: connection.id) {
-                resolved.pendingTableName = table
-            }
-            if case .connected = resolved.phase {
-                resolved.navigateToPendingTable()
-                // The session can die while the cover is closed, and nothing else pings it before a read fails.
-                await resolved.reconnectIfNeeded()
-                return
-            }
-            await resolved.connect()
-            guard !Task.isCancelled else { return }
-            switch resolved.phase {
-            case .connected:
-                await resolved.loadHistory()
-                hapticSuccess.toggle()
-            case .lost:
-                // A lost open comes back to the tabs through Reconnect, which never runs this task.
-                await resolved.loadHistory()
-                hapticError.toggle()
-            case .failed:
-                hapticError.toggle()
-            case .notConnected, .connecting:
-                break
-            }
-        }
-        .onChange(of: presenter.pendingTable) { _, _ in
-            guard let coordinator, let table = presenter.takeTable(for: connection.id) else { return }
-            coordinator.pendingTableName = table
-            coordinator.navigateToPendingTable()
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                Task { await coordinator?.reconnectIfNeeded() }
-            }
-        }
-        .onChange(of: appState.tunnelDeaths[connection.id]) {
-            Task { await coordinator?.reconnectIfNeeded() }
-        }
-        .sensoryFeedback(.success, trigger: hapticSuccess)
-        .sensoryFeedback(.error, trigger: hapticError)
+    private func showQueryEditor(_ coordinator: ConnectionCoordinator) {
+        coordinator.openQueryEditor()
+        presenter.showDetail()
     }
 
     @ViewBuilder
-    private func screen(for coordinator: ConnectionCoordinator) -> some View {
-        switch ConnectedScreen.resolve(
-            phase: coordinator.phase,
-            isReconnecting: coordinator.isReconnecting,
-            isHeldByEditor: presenter.isHeldByEditor
-        ) {
-        case .connecting:
-            statusScreen { connectingView }
-        case .notConnected:
-            statusScreen { notConnectedView }
-        case .failed(let error):
-            statusScreen { unavailableView(error, title: nil, systemImage: nil) { retries += 1 } }
-        case .lost(let error):
-            let presentation = ConnectionStatusPresentation(coordinator.displayStatus)
-            statusScreen {
-                // The toolbar's Reconnect: a redial where the window was, not a fresh open of the saved database.
-                unavailableView(error, title: presentation.title, systemImage: presentation.symbol?.systemName) {
-                    await coordinator.reconnect()
-                }
+    private func navigatorList(_ coordinator: ConnectionCoordinator) -> some View {
+        switch coordinator.navigator {
+        case .objects:
+            TableListView(connectionId: connection.id) { database in
+                requestDatabaseSwitch(to: database, on: coordinator)
             }
-        case .tabs:
-            connectedContent(coordinator)
+        case .queries:
+            savedQueries(coordinator)
+        case .history:
+            QueryHistoryView()
         }
     }
 
-    private func unavailableView(
-        _ error: AppError,
-        title: String?,
-        systemImage: String?,
-        retry: @escaping () async -> Void
-    ) -> some View {
-        ErrorView(
-            error: error,
-            title: title,
-            systemImage: systemImage,
-            retryTitle: String(localized: "Reconnect"),
-            onRetry: error.canRetry ? retry : nil,
-            onEditConnection: connection.isSample ? nil : { presenter.presentConnectionEditor(for: connection.id) }
-        )
-    }
-
-    // A cancelled connect is neither a failure nor a lost session, so it offers Connect and no error.
-    private var notConnectedView: some View {
-        ContentUnavailableView {
-            Text(String(localized: "Not Connected"))
-        } actions: {
-            Button(String(localized: "Connect")) { retries += 1 }
-                .buttonStyle(.borderedProminent)
-        }
-    }
-
-    // MARK: - Chrome
-
-    private func statusScreen(@ViewBuilder _ content: () -> some View) -> some View {
-        NavigationStack {
-            content()
-                .navigationTitle(displayTitle)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { closeToolbar }
+    @ViewBuilder
+    private func savedQueries(_ coordinator: ConnectionCoordinator) -> some View {
+        switch appState.savedQueries.status {
+        case .ready:
+            SavedQueryListView(
+                connectionId: connection.id,
+                expandedFolderIds: $savedQueryFolderExpansion,
+                onOpen: { sql in
+                    coordinator.openQueryEditor(with: SavedQueryDraft.editorText(opening: sql))
+                    presenter.showDetail()
+                },
+                onShowEditor: { showQueryEditor(coordinator) }
+            )
+        case .loading:
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .failed:
+            ContentUnavailableView {
+                Label("Saved Queries Unavailable", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text("TablePro could not read your saved queries. Nothing on this device has been changed.")
+            } actions: {
+                Button("Try Again") {
+                    appState.savedQueries.retryLoadIfFailed()
+                }
+                .mainActionButton()
+            }
         }
     }
 
     @ToolbarContentBuilder
-    private var closeToolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
-            DiscardChangesButton(hasChanges: presenter.isHeldByEditor) {
-                coordinator?.cancelConnect()
-                dismiss()
+    private func navigatorToolbar(_ coordinator: ConnectionCoordinator) -> some ToolbarContent {
+        SafeModeToolbarItem(level: connection.safeModeLevel)
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                showQueryEditor(coordinator)
             } label: {
-                Label("Connections", systemImage: "chevron.backward")
+                Label("Query Editor", systemImage: "square.and.pencil")
             }
-            .accessibilityLabel(Text("Connections"))
+            .disabled(presenter.isHeldByEditor)
         }
     }
 
-    // MARK: - Connecting
+    // MARK: - Title Menu
 
-    private var connectingView: some View {
-        VStack(spacing: 16) {
-            ProgressView {
-                Text(String(
-                    format: String(localized: "Connecting to %@..."),
-                    connection.name.isEmpty ? connection.host : connection.name
-                ))
+    @ViewBuilder
+    private func titleMenu(_ coordinator: ConnectionCoordinator) -> some View {
+        if coordinator.offersOtherDatabases {
+            DatabasePicker(coordinator: coordinator) { requestDatabaseSwitch(to: $0, on: coordinator) }
+                .pickerStyle(.menu)
+                .disabled(presenter.isHeldByEditor)
+        }
+        if coordinator.offersOtherSchemas {
+            SchemaPicker(coordinator: coordinator)
+                .pickerStyle(.menu)
+                .disabled(presenter.isHeldByEditor)
+        }
+        Section {
+            Button {
+                presenter.present(.connectionInfo(connection.id))
+            } label: {
+                Label("Connection Info", systemImage: "info.circle")
             }
-            Button(String(localized: "Cancel"), role: .cancel) {
-                coordinator?.cancelConnect()
-                dismiss()
-            }
-            .buttonStyle(.bordered)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    // MARK: - Connected Content
-
-    private func connectedContent(_ coordinator: ConnectionCoordinator) -> some View {
-        @Bindable var coordinator = coordinator
-        return TabView(selection: $coordinator.selectedTab) {
-            Tab("Tables", systemImage: "tablecells", value: .tables) {
-                NavigationSplitView {
-                    // Side by side, the detail column already shows the status and the bar.
-                    tabChrome(coordinator, showsStatus: horizontalSizeClass == .compact) {
-                        TableListView(connectionId: connection.id)
-                    }
-                    .transactionBar(for: coordinator, isEnabled: horizontalSizeClass == .compact)
-                } detail: {
-                    NavigationStack {
-                        if let table = coordinator.selectedTable {
-                            DataBrowserView(table: table)
-                                .disabled(coordinator.isSwitching)
-                                .environment(coordinator)
-                                .connectionStatusToolbar(for: coordinator)
-                                .transactionBar(for: coordinator)
-                        } else {
-                            ContentUnavailableView(
-                                "No Table Selected",
-                                systemImage: "tablecells",
-                                description: Text("Pick a table to browse its rows.")
-                            )
-                            .connectionStatusToolbar(for: coordinator)
-                            .transactionBar(for: coordinator)
-                        }
-                    }
-                    .id(TableBrowserIdentity(coordinator.selectedTable, coordinator.activeDatabase))
-                }
-                .navigationSplitViewStyle(.balanced)
-            }
-            Tab("Query", systemImage: "terminal", value: .query) {
-                NavigationStack {
-                    tabChrome(coordinator) { QueryEditorView(connectionId: connection.id) }
-                        .transactionBar(for: coordinator)
-                }
-            }
-            Tab("History", systemImage: "clock", value: .history) {
-                NavigationStack {
-                    tabChrome(coordinator) { QueryHistoryView() }
-                        .transactionBar(for: coordinator)
-                }
-            }
-            Tab("Info", systemImage: "info.circle", value: .info) {
-                NavigationStack {
-                    tabChrome(coordinator) { ConnectionInfoView() }
-                        .transactionBar(for: coordinator)
-                }
-            }
-        }
-        .tabViewStyle(.sidebarAdaptable)
-        .transactionAccessory(for: coordinator)
-        .onChange(of: appState.sessionTransactions.rollBackCount(for: connection.id)) {
-            Task { await coordinator.reloadAfterRollBack() }
-        }
-        .onChange(of: appState.catalogChanges.generation(for: connection.id)) {
-            Task { await coordinator.reloadChangedCatalog() }
-        }
-        // A reload that would have read a busy session waits for it.
-        .onChange(of: appState.sessionTransactions.isBusy(connection.id)) { _, busy in
-            guard !busy else { return }
-            Task { await coordinator.reloadChangedCatalog() }
-        }
-        .onChange(of: appState.sessionRevision(for: connection.id)) {
-            Task { await coordinator.followLiveSession() }
-        }
-        .onChange(of: presenter.isHeldByEditor, initial: true) { _, held in
-            coordinator.isHeldByEditor = held
-        }
-        .onDisappear { coordinator.isHeldByEditor = false }
-        // tabChrome sits inside each stack; this also reaches pushed row screens and their sheets, which track writes.
-        .environment(coordinator)
-        .onAppear {
-            menuState?.publishTabs(ConnectedTabActions { coordinator.selectedTab = $0 }, from: menuOwner)
-        }
-        .onDisappear { menuState?.withdrawTabs(menuOwner) }
-        .alert(
-            coordinator.failureAlertTitle ?? String(localized: "Error"),
-            isPresented: $coordinator.showFailureAlert
-        ) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(coordinator.failureAlertMessage ?? "")
-        }
-        .confirmationDialog(
-            String(localized: "Switch Database?"),
-            isPresented: Binding(
-                get: { databaseSwitchAwaitingRollBack != nil },
-                set: { if !$0 { databaseSwitchAwaitingRollBack = nil } }
-            ),
-            titleVisibility: .visible,
-            presenting: databaseSwitchAwaitingRollBack
-        ) { database in
-            Button(String(localized: "Switch"), role: .destructive) {
-                Task { await coordinator.switchDatabase(to: database) }
-            }
-        } message: { _ in
-            Text(String(
-                format: String(localized: "The database “%@” has an open transaction. Switching rolls it back and discards its uncommitted changes."),
-                coordinator.activeDatabase
-            ))
-        }
-        .userActivity(SceneIntent.viewConnectionActivity, isActive: appState.offersHandoff(for: connection)) { activity in
-            activity.title = connection.name.isEmpty ? connection.host : connection.name
-            activity.isEligibleForHandoff = true
-            activity.userInfo = ["connectionId": connection.id.uuidString]
-        }
-        // A file opened from another app waits for the tabs, so it lands on a connected session.
-        .onChange(of: presenter.pendingDataImport, initial: true) { _, _ in
-            takePendingDataImport()
-        }
-        .sheet(item: $dataImport, onDismiss: dataImportDidDismiss) { item in
-            MobileImportSheet(fileURL: item.url, connectionChoice: importConnectionChoice)
-                .environment(appState)
-                .environment(coordinator)
-        }
-    }
-
-    private func takePendingDataImport() {
-        guard dataImport == nil, let url = presenter.takeDataImport(for: connection.id) else { return }
-        dataImport = IdentifiableURL(url: url)
-    }
-
-    private var importConnectionChoice: ImportConnectionChoice {
-        ImportConnectionChoice(connections: appState.connections.filter { !MacOnlyConnection.isMacOnly($0) }) { id, url in
-            dataImportMove = PendingDataImport(connectionId: id, fileURL: url)
-        }
-    }
-
-    // Moved only once this sheet is gone, so the other connection's cover never meets a sheet still on screen.
-    private func dataImportDidDismiss() {
-        guard let move = dataImportMove else {
-            takePendingDataImport()
-            return
-        }
-        dataImportMove = nil
-        presenter.moveDataImport(move.fileURL, to: move.connectionId)
-    }
-
-    // A switch blocks edits on the content only, so the tabs, Connections and the status stay usable.
-    private func tabChrome(
-        _ coordinator: ConnectionCoordinator,
-        showsStatus: Bool = true,
-        @ViewBuilder _ content: () -> some View
-    ) -> some View {
-        content()
-            .disabled(coordinator.isSwitching)
-            .environment(coordinator)
-            .navigationTitle(displayTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { closeToolbar }
-            .toolbar { connectionToolbar(coordinator) }
-            .connectionStatusToolbar(for: coordinator, isEnabled: showsStatus)
-    }
-
-    // MARK: - Connection Toolbar
-
-    @ToolbarContentBuilder
-    private func connectionToolbar(_ coordinator: ConnectionCoordinator) -> some ToolbarContent {
-        if coordinator.selectedTab == .info, !connection.isSample {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    presenter.presentConnectionEditor(for: connection.id)
-                } label: {
-                    Label("Edit Connection", systemImage: "pencil")
-                }
-            }
-        }
-        if let badge = SafeModeBadge(level: connection.safeModeLevel) {
-            ToolbarItem(placement: .topBarTrailing) {
-                Label(badge.title, systemImage: badge.symbolName)
-                    .foregroundStyle(badge.tint == .blocked ? Color.red : Color.orange)
-            }
-        }
-        if coordinator.supportsDatabaseSwitching && coordinator.databases.count > 1 {
-            ToolbarItem(placement: .topBarLeading) {
-                Menu {
-                    ForEach(coordinator.databases, id: \.self) { db in
-                        Button {
-                            requestDatabaseSwitch(to: db, on: coordinator)
-                        } label: {
-                            if db == coordinator.activeDatabase {
-                                Label(db, systemImage: "checkmark")
-                            } else {
-                                Text(db)
-                            }
-                        }
+            if ConnectionStatusPresentation(coordinator.displayStatus).offersDisconnect {
+                Button(role: .destructive) {
+                    if coordinator.transactionHold != nil {
+                        isConfirmingDisconnect = true
+                    } else {
+                        disconnect()
                     }
                 } label: {
-                    Label(coordinator.activeDatabase, systemImage: "cylinder.split.1x2")
-                        .font(.subheadline)
+                    Label("Disconnect", systemImage: "xmark.circle")
                 }
-                .disabled(coordinator.isSwitching || presenter.isHeldByEditor || coordinator.anotherWindowHoldsEditor)
-            }
-        }
-        if coordinator.supportsSchemas && coordinator.schemas.count > 1 {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    ForEach(coordinator.schemas, id: \.self) { schema in
-                        Button {
-                            Task { await coordinator.switchSchema(to: schema) }
-                        } label: {
-                            if schema == coordinator.activeSchema {
-                                Label(schema, systemImage: "checkmark")
-                            } else {
-                                Text(schema)
-                            }
-                        }
-                    }
-                } label: {
-                    Label(coordinator.activeSchema, systemImage: "square.3.layers.3d")
-                        .font(.subheadline)
-                }
-                .disabled(coordinator.isSwitching)
+                .disabled(presenter.isHeldByEditor || coordinator.anotherWindowHoldsEditor)
             }
         }
     }
 
     private func requestDatabaseSwitch(to database: String, on coordinator: ConnectionCoordinator) {
+        guard database != coordinator.activeDatabase else { return }
         if TransactionIndicatorContent.databaseSwitchEndsSession(for: coordinator.connection.type),
            coordinator.transactionHold != nil {
             databaseSwitchAwaitingRollBack = database
@@ -441,9 +219,4 @@ struct ConnectedView: View {
             Task { await coordinator.switchDatabase(to: database) }
         }
     }
-}
-
-nonisolated private struct ConnectRequest: Equatable {
-    let generation: Int
-    let retries: Int
 }

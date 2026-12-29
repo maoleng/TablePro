@@ -234,6 +234,8 @@ struct GitCommandHardeningTests {
             .repositoryInfo(in: directory),
             .verifyHead(in: directory),
             .configuration(in: directory),
+            .layout(in: directory),
+            .repositoryFormat(in: directory.appendingPathComponent(".git"), from: directory),
             .status(in: directory),
             .fileHistory(of: file, limit: 10),
             .blob(revision: "HEAD", path: "a.sql", in: directory),
@@ -274,7 +276,7 @@ struct GitCommandHardeningTests {
         let plain = GitCommand.status(in: directory)
         #expect(plain.arguments.contains("--ignore-submodules=dirty"))
         #expect(!plain.processArguments.contains { $0.hasPrefix("--config-env") })
-        #expect(plain.environment(base: [:])[GitCommand.emptyValueVariable] == nil)
+        #expect(plain.environment(base: [:], toolEnvironment: nil)[GitCommand.emptyValueVariable] == nil)
 
         let command = GitCommand.status(in: directory, disablingFilters: ["a=b", ""])
         let overrides = command.processArguments.filter { $0.hasPrefix("--config-env") }
@@ -289,7 +291,148 @@ struct GitCommandHardeningTests {
         let lastOverride = try #require(command.processArguments.lastIndex { $0.hasPrefix("--config-env") })
         let subcommand = try #require(command.processArguments.firstIndex(of: "status"))
         #expect(subcommand > lastOverride)
-        #expect(command.environment(base: [GitCommand.emptyValueVariable: "x"])[GitCommand.emptyValueVariable] == "")
+        #expect(command.environment(base: [GitCommand.emptyValueVariable: "x"], toolEnvironment: nil)[GitCommand.emptyValueVariable] == "")
+    }
+
+    @Test("Status names its private common directory to git, and no other command names one")
+    func statusRunsOverPrivateCommonDirectory() {
+        let directory = URL(fileURLWithPath: "/tmp/repo")
+        let variable = GitCommand.commonDirectoryVariable
+        let parent = [variable: "/tmp/planted"]
+        #expect(GitCommand.status(in: directory).environment(base: parent, toolEnvironment: nil)[variable] == nil)
+        #expect(GitCommand.push(in: directory).environment(base: parent, toolEnvironment: nil)[variable] == nil)
+
+        let command = GitCommand.status(in: directory, commonDirectory: URL(fileURLWithPath: "/tmp/private/common"))
+        #expect(command.environment(base: parent, toolEnvironment: nil)[variable] == "/tmp/private/common")
+        #expect(command.processArguments == GitCommand.status(in: directory).processArguments)
+        #expect(GitCommand.layout(in: directory).arguments == [
+            "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "--show-prefix",
+        ])
+        #expect(GitCommand.repositoryFormat(in: URL(fileURLWithPath: "/tmp/repo/.git"), from: directory).arguments == [
+            "config", "--file", "/tmp/repo/.git/config", "--no-includes", "--list", "-z",
+        ])
+    }
+
+    @Test("The layout is three absolute lines, and an answer a line feed in a path broke apart is refused")
+    func layoutParser() {
+        let parsed = GitRepositoryLayoutParser.parse(Data("/r/.git\n/r\nsql queries/\n".utf8))
+        #expect(parsed == GitRepositoryLayout(
+            commonDirectory: URL(fileURLWithPath: "/r/.git", isDirectory: true),
+            topLevel: URL(fileURLWithPath: "/r", isDirectory: true),
+            prefix: "sql queries/"
+        ))
+        #expect(GitRepositoryLayoutParser.parse(Data("/r/.git\n/r\n\n".utf8))?.prefix == "")
+        #expect(GitRepositoryLayoutParser.parse(Data("--path-format=absolute\n.git\n/r\n\n".utf8)) == nil)
+        #expect(GitRepositoryLayoutParser.parse(Data("/r/.git\n/r\na\nb/\n".utf8)) == nil)
+        #expect(GitRepositoryLayoutParser.parse(Data(".git\n/r\n\n".utf8)) == nil)
+    }
+
+    @Test("The private configuration carries the format keys as git listed them, then includes the real file")
+    func overlayConfiguration() throws {
+        let listing = Data((
+            "core.repositoryformatversion\n1\0core.filemode\ntrue\0core.bare\nfalse\0extensions.objectformat\nsha256\0"
+                + "extensions.worktreeconfig\0extensions.odd sub.name\na\"b\\c\nd\te\0core.worktree\n../../x\0"
+        ).utf8)
+        let format = GitConfigListParser.parse(listing).filter(GitCommonDirectoryOverlay.carriesFormat)
+        #expect(format.map { String(decoding: $0.key, as: UTF8.self) } == [
+            "core.repositoryformatversion", "core.bare", "extensions.objectformat", "extensions.worktreeconfig",
+            "extensions.odd sub.name", "core.worktree",
+        ])
+        let text = try GitCommonDirectoryOverlay.configuration(
+            format: format,
+            including: URL(fileURLWithPath: "/r/my \"repo\"/.git/config")
+        )
+        #expect(String(decoding: text, as: UTF8.self) == """
+            [core]
+            \trepositoryformatversion = "1"
+            [core]
+            \tbare = "false"
+            [extensions]
+            \tobjectformat = "sha256"
+            [extensions]
+            \tworktreeconfig
+            [extensions "odd sub"]
+            \tname = "a\\"b\\\\c\\nd\\te"
+            [core]
+            \tworktree = "../../x"
+            [include]
+            \tpath = "/r/my \\"repo\\"/.git/config"
+
+            """)
+        #expect(throws: GitCommonDirectoryOverlay.Refusal.unwritableConfiguration) {
+            try GitCommonDirectoryOverlay.configuration(
+                format: [GitConfigEntry(key: Data("core.worktree".utf8), value: Data("a\rb".utf8))],
+                including: URL(fileURLWithPath: "/r/.git/config")
+            )
+        }
+    }
+
+    @Test("The private common directory links to the repository's, and its attributes end by taking the filter off")
+    func commonDirectoryOverlay() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("tablepro-git-overlay-tests-\(UUID().uuidString)")
+            .resolvingSymlinksInPath()
+        defer { try? manager.removeItem(at: root) }
+        let common = root.appendingPathComponent("repo/.git")
+        let parent = root.appendingPathComponent("private")
+        try manager.createDirectory(at: common.appendingPathComponent("info"), withIntermediateDirectories: true)
+        try manager.createDirectory(at: common.appendingPathComponent("objects"), withIntermediateDirectories: true)
+        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        try Data("[core]\n".utf8).write(to: common.appendingPathComponent("config"))
+        try Data("*.log\n".utf8).write(to: common.appendingPathComponent("info/exclude"))
+        try Data("* filter=tidy".utf8).write(to: common.appendingPathComponent("info/attributes"))
+
+        let overlay = try GitCommonDirectoryOverlay.make(over: common, format: [], in: parent)
+        let info = overlay.url.appendingPathComponent("info")
+        #expect(try manager.attributesOfItem(atPath: overlay.url.path)[.posixPermissions] as? Int == 0o700)
+        #expect(try manager.contentsOfDirectory(atPath: overlay.url.path).sorted() == ["config", "info", "objects"])
+        #expect(try manager.contentsOfDirectory(atPath: info.path).sorted() == ["attributes", "exclude"])
+        for name in ["objects", "info/exclude"] {
+            let link = overlay.url.appendingPathComponent(name).path
+            #expect(try manager.destinationOfSymbolicLink(atPath: link) == common.appendingPathComponent(name).path)
+        }
+        let attributes = info.appendingPathComponent("attributes")
+        #expect(try manager.attributesOfItem(atPath: attributes.path)[.type] as? FileAttributeType == .typeRegular)
+        #expect(try String(contentsOf: attributes, encoding: .utf8) == "* filter=tidy\n* -filter\n")
+        let configuration = try String(contentsOf: overlay.url.appendingPathComponent("config"), encoding: .utf8)
+        #expect(configuration == "[include]\n\tpath = \"\(common.appendingPathComponent("config").path)\"\n")
+
+        overlay.remove()
+        #expect(try manager.contentsOfDirectory(atPath: parent.path).isEmpty)
+        #expect(try manager.contentsOfDirectory(atPath: common.path).sorted() == ["config", "info", "objects"])
+        #expect(try Data(contentsOf: common.appendingPathComponent("info/attributes")) == Data("* filter=tidy".utf8))
+
+        try manager.removeItem(at: common.appendingPathComponent("info"))
+        let withoutInfo = try GitCommonDirectoryOverlay.make(over: common, format: [], in: parent)
+        defer { withoutInfo.remove() }
+        let onlyLine = try Data(contentsOf: withoutInfo.url.appendingPathComponent("info/attributes"))
+        #expect(onlyLine == GitCommonDirectoryOverlay.filterOverride)
+    }
+
+    @Test("Attributes that are a pipe, or too long to be a repository's own, make no private common directory")
+    func commonDirectoryOverlayRefusesUnreadableAttributes() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("tablepro-git-overlay-tests-\(UUID().uuidString)")
+            .resolvingSymlinksInPath()
+        defer { try? manager.removeItem(at: root) }
+        let common = root.appendingPathComponent("repo/.git")
+        let parent = root.appendingPathComponent("private")
+        let attributes = common.appendingPathComponent("info/attributes")
+        try manager.createDirectory(at: common.appendingPathComponent("info"), withIntermediateDirectories: true)
+        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        try #require(mkfifo(attributes.path, 0o600) == 0)
+        #expect(throws: GitCommonDirectoryOverlay.Refusal.attributesNotRegularFile) {
+            try GitCommonDirectoryOverlay.make(over: common, format: [], in: parent)
+        }
+        try manager.removeItem(at: attributes)
+        try Data(count: GitCommonDirectoryOverlay.attributesLimit + 1).write(to: attributes)
+        #expect(throws: GitCommonDirectoryOverlay.Refusal.attributesTooLarge) {
+            try GitCommonDirectoryOverlay.make(over: common, format: [], in: parent)
+        }
+        #expect(try manager.contentsOfDirectory(atPath: parent.path).isEmpty)
     }
 
     @Test("A read reaches no remote, and a write fetches what it needs as Terminal git does")
@@ -303,13 +446,16 @@ struct GitCommandHardeningTests {
             .fileHistory(of: directory.appendingPathComponent("a.sql"), limit: 10),
             .changedPaths(from: "a", to: "b", in: directory),
         ]
+        let allowed = GitCommand.readOnlyEnvironment["GIT_ALLOW_PROTOCOL"]
+        // An empty list still allows the transport named "", which a `::x` remote asks for.
+        #expect(UUID(uuidString: allowed ?? "") != nil)
         for command in reads {
-            let environment = command.environment(base: base)
-            #expect(environment["GIT_ALLOW_PROTOCOL"] == "")
+            let environment = command.environment(base: base, toolEnvironment: nil)
+            #expect(environment["GIT_ALLOW_PROTOCOL"] == allowed)
             #expect(environment["GIT_NO_LAZY_FETCH"] == "1")
         }
         for command in [GitCommand.pull(in: directory), .push(in: directory), .commit(["a.sql"], message: "Fix", in: directory)] {
-            let environment = command.environment(base: ["PATH": "/usr/bin"])
+            let environment = command.environment(base: ["PATH": "/usr/bin"], toolEnvironment: nil)
             #expect(environment["GIT_ALLOW_PROTOCOL"] == nil)
             #expect(environment["GIT_NO_LAZY_FETCH"] == nil)
         }
@@ -345,15 +491,16 @@ struct GitCommandHardeningTests {
         ])
     }
 
-    @Test("A write command finds tools installed with Homebrew, and a read keeps the inherited PATH")
+    @Test("A write command runs its hooks on the login shell's PATH, and a read keeps the inherited PATH")
     func writeEnvironment() {
         let directory = URL(fileURLWithPath: "/tmp/repo")
         let base = ["PATH": "/usr/bin:/bin", "GIT_DIR": "/elsewhere/.git"]
-        let write = GitCommand.push(in: directory).environment(base: base)
-        #expect(write["PATH"]?.split(separator: ":").contains("/opt/homebrew/bin") == true)
+        let shell = ToolEnvironmentStub(path: "/opt/shell/bin:/usr/bin:/bin").toolEnvironment
+        let write = GitCommand.push(in: directory).environment(base: base, toolEnvironment: shell)
+        #expect(write["PATH"] == "/opt/shell/bin:/usr/bin:/bin")
         #expect(write["GIT_DIR"] == nil)
         #expect(write["GIT_TERMINAL_PROMPT"] == "0")
-        #expect(GitCommand.status(in: directory).environment(base: base)["PATH"] == "/usr/bin:/bin")
+        #expect(GitCommand.status(in: directory).environment(base: base, toolEnvironment: shell)["PATH"] == "/usr/bin:/bin")
     }
 
     @Test("A failed write reports what git printed on either stream")
@@ -391,7 +538,7 @@ struct GitCommandHardeningTests {
             "SSH_AUTH_SOCK": "/private/tmp/com.apple.launchd.x/Listeners",
         ]
         for command in [GitCommand.push(in: directory), .pull(in: directory), .commit(["a.sql"], message: "Fix", in: directory)] {
-            let environment = command.environment(base: base)
+            let environment = command.environment(base: base, toolEnvironment: nil)
             #expect(environment["GIT_DIR"] == nil)
             #expect(environment["GIT_WORK_TREE"] == nil)
             #expect(environment["GIT_CONFIG"] == nil)
@@ -422,11 +569,14 @@ struct GitCommandHardeningTests {
             "GIT_SSH_COMMAND": "/tmp/planted/ssh",
             "GIT_ASKPASS": "/tmp/planted/askpass",
             GitCommand.emptyValueVariable: "x",
+            GitCommand.commonDirectoryVariable: "/tmp/planted",
         ]
         let allowed = Set(GitCommand.environmentOverrides.keys).union(GitCommand.readOnlyEnvironment.keys)
         let reads: [GitCommand] = [
             .repositoryInfo(in: directory),
             .configuration(in: directory),
+            .layout(in: directory),
+            .repositoryFormat(in: directory.appendingPathComponent(".git"), from: directory),
             .status(in: directory),
             .trackedFiles(in: directory),
             .blob(revision: "HEAD", path: "a.sql", in: directory),
@@ -436,7 +586,7 @@ struct GitCommandHardeningTests {
             .changedPaths(from: "a", to: "b", in: directory),
         ]
         for command in reads {
-            let environment = command.environment(base: parent)
+            let environment = command.environment(base: parent, toolEnvironment: nil)
             #expect(Set(environment.keys.filter { $0.hasPrefix("GIT_") }) == allowed)
             #expect(environment["XDG_CONFIG_HOME"] == nil)
             #expect(environment["SSH_AUTH_SOCK"] == nil)
@@ -446,8 +596,8 @@ struct GitCommandHardeningTests {
             #expect(environment["LANG"] == "en_US.UTF-8")
         }
 
-        let status = GitCommand.status(in: directory, disablingFilters: ["lfs"]).environment(base: parent)
-        let listing = GitCommand.configuration(in: directory).environment(base: parent)
+        let status = GitCommand.status(in: directory, disablingFilters: ["lfs"]).environment(base: parent, toolEnvironment: nil)
+        let listing = GitCommand.configuration(in: directory).environment(base: parent, toolEnvironment: nil)
         #expect(status[GitCommand.emptyValueVariable] == "")
         #expect(status.filter { $0.key != GitCommand.emptyValueVariable } == listing)
     }

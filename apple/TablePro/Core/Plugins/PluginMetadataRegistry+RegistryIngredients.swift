@@ -14,8 +14,6 @@ extension PluginMetadataRegistry {
         clickhouseColumnTypes: [String: [String]],
         mssqlDialect: SQLDialectDescriptor,
         mssqlColumnTypes: [String: [String]],
-        oracleDialect: SQLDialectDescriptor,
-        oracleColumnTypes: [String: [String]],
         damengDialect: SQLDialectDescriptor,
         damengCompletions: [CompletionEntry],
         damengColumnTypes: [String: [String]],
@@ -155,67 +153,18 @@ extension PluginMetadataRegistry {
             "Other": ["SQL_VARIANT", "TIMESTAMP", "ROWVERSION", "CURSOR", "TABLE", "HIERARCHYID"]
         ]
 
-        let oracleDialect = SQLDialectDescriptor(
-            identifierQuote: "\"",
-            keywords: [
-                "SELECT", "FROM", "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "OUTER", "CROSS", "FULL",
-                "ON", "USING", "AND", "OR", "NOT", "IN", "LIKE", "BETWEEN", "AS",
-                "ORDER", "BY", "GROUP", "HAVING", "FETCH", "FIRST", "ROWS", "ONLY", "OFFSET",
-                "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "MERGE",
-                "CREATE", "ALTER", "DROP", "TABLE", "INDEX", "VIEW", "DATABASE", "SCHEMA",
-                "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "UNIQUE", "CONSTRAINT",
-                "ADD", "MODIFY", "COLUMN", "RENAME",
-                "NULL", "IS", "ASC", "DESC", "DISTINCT", "ALL", "ANY", "SOME",
-                "SEQUENCE", "SYNONYM", "GRANT", "REVOKE", "TRIGGER", "PROCEDURE",
-                "CASE", "WHEN", "THEN", "ELSE", "END", "COALESCE", "NULLIF", "DECODE",
-                "UNION", "INTERSECT", "MINUS",
-                "DECLARE", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT",
-                "EXECUTE", "IMMEDIATE",
-                "OVER", "PARTITION", "ROW_NUMBER", "RANK", "DENSE_RANK",
-                "RETURNING", "CONNECT", "LEVEL", "START", "WITH", "PRIOR",
-                "ROWNUM", "ROWID", "DUAL", "SYSDATE", "SYSTIMESTAMP"
-            ],
-            functions: SQLEngineVocabulary.oracle.functions,
-            dataTypes: SQLEngineVocabulary.oracle.dataTypes,
-            tableOptions: SQLEngineVocabulary.oracle.tableOptions,
-            regexSyntax: .regexpLike,
-            booleanLiteralStyle: .numeric,
-            likeEscapeStyle: .explicit,
-            paginationStyle: .offsetFetch,
-            offsetFetchOrderBy: "",
-            autoLimitStyle: .fetchFirst,
-            caseSensitivityStyle: .caseFoldFunction,
-            operators: SQLEngineVocabulary.oracle.operators.compactMap(SQLOperatorDescriptor.init(vocabulary:)),
-            textCastTypeName: nil,
-            functionNamesAreCaseInsensitive: SQLEngineVocabulary.oracle.functionNamesAreCaseInsensitive,
-            typeNamesAreCaseInsensitive: true
-        )
-
-        let oracleColumnTypes: [String: [String]] = [
-            "Integer": ["NUMBER", "INTEGER", "INT", "SMALLINT"],
-            "Float": ["FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE", "DECIMAL", "NUMERIC", "REAL", "DOUBLE PRECISION"],
-            "String": ["VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "CLOB", "NCLOB", "LONG"],
+        let damengColumnTypes: [String: [String]] = [
+            "Integer": ["TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT", "BYTE"],
+            "Float": ["REAL", "FLOAT", "DOUBLE", "DOUBLE PRECISION", "DEC", "DECIMAL", "NUMERIC", "NUMBER"],
+            "String": ["CHAR", "CHARACTER", "NCHAR", "VARCHAR", "VARCHAR2", "NVARCHAR", "TEXT", "LONGVARCHAR", "CLOB"],
             "Date": [
-                "DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH LOCAL TIME ZONE",
+                "DATE", "TIME", "TIME WITH TIME ZONE", "DATETIME", "DATETIME WITH TIME ZONE", "TIMESTAMP",
+                "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH LOCAL TIME ZONE",
                 "INTERVAL YEAR TO MONTH", "INTERVAL DAY TO SECOND"
             ],
-            "Binary": ["RAW", "LONG RAW", "BLOB", "BFILE"],
-            "Boolean": ["BOOLEAN"],
-            "JSON": ["JSON"],
-            "XML": ["XMLTYPE"],
-            "Spatial": ["SDO_GEOMETRY"],
-            "Vector": ["VECTOR"],
-            "Other": ["ROWID", "UROWID"]
-        ]
-
-        let damengColumnTypes: [String: [String]] = [
-            "Integer": ["TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT"],
-            "Float": ["REAL", "FLOAT", "DOUBLE", "DEC", "DECIMAL", "NUMERIC", "NUMBER"],
-            "String": ["CHAR", "CHARACTER", "VARCHAR", "VARCHAR2", "TEXT", "CLOB"],
-            "Date": ["DATE", "TIME", "DATETIME", "TIMESTAMP"],
-            "Binary": ["BINARY", "VARBINARY", "BLOB", "IMAGE"],
-            "Boolean": ["BIT", "BOOLEAN"],
-            "Other": ["ROWID", "INTERVAL"]
+            "Binary": ["BINARY", "VARBINARY", "RAW", "BLOB", "IMAGE", "LONGVARBINARY", "BFILE"],
+            "Boolean": ["BIT"],
+            "Other": ["ROWID"]
         ]
         let damengDialect = SQLDialectDescriptor(
             identifierQuote: "\"",
@@ -244,7 +193,7 @@ extension PluginMetadataRegistry {
             booleanLiteralStyle: .numeric,
             likeEscapeStyle: .explicit,
             paginationStyle: .offsetFetch,
-            offsetFetchOrderBy: "ORDER BY 1",
+            offsetFetchOrderBy: "",
             autoLimitStyle: .fetchFirst,
             caseSensitivityStyle: .caseFoldFunction,
             textCastTypeName: nil,
@@ -571,57 +520,11 @@ extension PluginMetadataRegistry {
         ]
         return (
             clickhouseDialect, clickhouseColumnTypes, mssqlDialect, mssqlColumnTypes,
-            oracleDialect, oracleColumnTypes, damengDialect, damengCompletions, damengColumnTypes,
+            damengDialect, damengCompletions, damengColumnTypes,
             duckdbDialect, duckdbColumnTypes,
             cassandraDialect, cassandraColumnTypes, cassandraCapabilities, mongoCompletions, mongoColumnTypes,
             etcdCompletions, redisCompletions, redisColumnTypes, d1Dialect, d1ColumnTypes
         )
     }
     // swiftlint:enable function_body_length large_tuple
-
-    // OraclePlugin's fields, spelled out: their ids and values come from TableProOracleCore, which the app does not link.
-    static let oracleConnectionFields: [ConnectionField] = [
-        ConnectionField(
-            id: "oracleConnectionType",
-            label: "Connection Type",
-            defaultValue: "service",
-            fieldType: .dropdown(options: [
-                .init(value: "service", label: "Service Name"),
-                .init(value: "sid", label: "SID")
-            ])
-        ),
-        ConnectionField(
-            id: "oracleServiceName",
-            label: "Service Name",
-            placeholder: "ORCL",
-            visibleWhen: FieldVisibilityRule(fieldId: "oracleConnectionType", values: ["service"])
-        ),
-        ConnectionField(
-            id: "oracleSID",
-            label: "SID",
-            placeholder: "XE",
-            visibleWhen: FieldVisibilityRule(fieldId: "oracleConnectionType", values: ["sid"])
-        ),
-        ConnectionField(
-            id: "oracleRole",
-            label: "Role",
-            defaultValue: "normal",
-            fieldType: .dropdown(options: [
-                .init(value: "normal", label: "Normal"),
-                .init(value: "sysdba", label: "SYSDBA"),
-                .init(value: "sysoper", label: "SYSOPER")
-            ])
-        ),
-        ConnectionField(
-            id: "oracleNetworkEncryption",
-            label: "Network Encryption",
-            defaultValue: "accepted",
-            fieldType: .dropdown(options: [
-                .init(value: "accepted", label: "Accepted"),
-                .init(value: "rejected", label: "Rejected"),
-                .init(value: "requested", label: "Requested"),
-                .init(value: "required", label: "Required")
-            ])
-        )
-    ]
 }

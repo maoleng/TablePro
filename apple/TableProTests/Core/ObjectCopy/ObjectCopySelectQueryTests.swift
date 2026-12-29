@@ -38,6 +38,14 @@ struct ObjectCopySelectQueryTests {
             ) == "SELECT \"id\", \"total\" FROM \"public\".\"orders\"")
     }
 
+    @Test("The items that read a value's type follow the columns, with a row limit too")
+    func addedItemsFollowTheColumns() {
+        #expect(ObjectCopySelectQuery.build(
+                columns: ["id", "v"], addedItems: ["TYPE_OF(\"v\")"], table: "orders", schema: "dbo", driver: driver,
+                databaseType: .mssql, scope: PluginExportRowScope(rowLimit: 10)
+            ) == "SELECT \"id\", \"v\", TYPE_OF(\"v\") FROM \"dbo\".\"orders\" LIMIT 10")
+    }
+
     @Test
     func anUnqualifiedTableKeepsThePlainName() {
         #expect(ObjectCopySelectQuery.build(
@@ -137,6 +145,27 @@ struct ObjectCopySelectQueryTests {
                 columns: ["id"], table: "orders", schema: nil, driver: QuotingDriver(injectsRowLimit: false),
                 databaseType: .mysql, scope: PluginExportRowScope(filter: "total > 10", rowLimit: 10)
             ) == "SELECT \"id\" FROM \"orders\" WHERE total > 10 LIMIT 10")
+    }
+
+    @Test
+    func aRowLimitTakesTheDriversWindowFirst() {
+        #expect(ObjectCopySelectQuery.build(
+                columns: ["ID"], table: "ORDERS", schema: "HR", driver: WindowingDriverStub(windows: true, injects: true),
+                databaseType: .oracle, scope: PluginExportRowScope(filter: "TOTAL > 10", rowLimit: 10)
+            ) == WindowingDriverStub.window("SELECT \"ID\" FROM \"HR\".\"ORDERS\" WHERE TOTAL > 10", limit: 10))
+    }
+
+    // A wrapping window refuses a repeated name, and the rows land in the INSERT by position.
+    @Test
+    func aRepeatedColumnIsAliasedOnlyInTheDriversWindow() {
+        #expect(ObjectCopySelectQuery.build(
+                columns: ["ID", "ID"], table: "ORDERS", schema: "HR", driver: WindowingDriverStub(),
+                databaseType: .oracle, scope: PluginExportRowScope(rowLimit: 10)
+            ) == WindowingDriverStub.window("SELECT \"ID\", \"ID\" AS \"tablepro_1\" FROM \"HR\".\"ORDERS\"", limit: 10))
+        #expect(ObjectCopySelectQuery.build(
+                columns: ["ID", "ID"], table: "ORDERS", schema: "HR", driver: WindowingDriverStub(windows: false),
+                databaseType: .oracle, scope: PluginExportRowScope(rowLimit: 10)
+            ) == "SELECT \"ID\", \"ID\" FROM \"HR\".\"ORDERS\" FETCH FIRST 10 ROWS ONLY")
     }
 
     /// The text is spliced into this statement, so the rule that a filter is one expression is what

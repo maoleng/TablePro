@@ -76,6 +76,10 @@ public sealed partial class DataGridView : UserControl, IGridWindow
     private float _scale = 1;
     private double _textScale = 1;
     private double _rowHeight = BaseRowHeight;
+    private double _headerHeight = BaseRowHeight;
+    private GridRowHeight _rowHeightChoice = GridRowHeight.Normal;
+    private Interop.GridDateFormat _dateFormat;
+    private bool _alternatesRows;
     private string? _cellFontFamily;
     private double _cellFontSize = BaseFontSize;
     private string _nullText = CellPainter.NullWord;
@@ -90,6 +94,8 @@ public sealed partial class DataGridView : UserControl, IGridWindow
     private int _selectionVersion;
     private int _rowNumberDigits;
     private bool _redrawQueued;
+    private bool _hooked;
+    private XamlRoot? _hookedRoot;
 
     public DataGridView()
     {
@@ -191,10 +197,12 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         AutomationProperties.SetName(this, HostStrings.Get("GridName"));
         GotFocus += (_, _) => UpdateFocusBox();
         LostFocus += (_, _) => UpdateFocusBox();
+        LostFocus += (_, _) => OnRefusalFocusLost();
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
         ActualThemeChanged += (_, _) => RefreshTheme();
         InitializeInput();
+        InitializeWheel();
     }
 
     // For the app's startup, so the first non-Latin cell finds its fallback fonts loaded even in the first grid.
@@ -300,6 +308,66 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         }
     }
 
+    // Grows with the cell font as the pitch always did; the header keeps the Normal height.
+    public GridRowHeight RowHeightChoice
+    {
+        get => _rowHeightChoice;
+        set
+        {
+            if (_rowHeightChoice == value)
+            {
+                return;
+            }
+            _rowHeightChoice = value;
+            if (_painter is not null)
+            {
+                ApplyFont();
+            }
+        }
+    }
+
+    // How a date, a timestamp or a clock reads, laid out by the core; an edit and a copy keep the value's ISO text.
+    public Interop.GridDateFormat DateFormat
+    {
+        get => _dateFormat;
+        set
+        {
+            if (_dateFormat == value)
+            {
+                return;
+            }
+            _dateFormat = value;
+            if (_cache is not null)
+            {
+                _cache.DateFormat = value;
+            }
+            if (_painter is not null)
+            {
+                // A column sized to its content, and a wrapped row's height, follow the text it shows now.
+                var anchor = FirstRowAnchor();
+                SizeToContent();
+                ColumnsChanged(anchor);
+            }
+            DateFormatChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    // Every other row takes a light wash, as macOS's alternating rows do; high contrast draws none.
+    public bool AlternatesRows
+    {
+        get => _alternatesRows;
+        set
+        {
+            if (_alternatesRows == value)
+            {
+                return;
+            }
+            _alternatesRows = value;
+            _layoutVersion++;
+            InvalidateRows();
+        }
+    }
+
     public int FrozenColumnCount
     {
         get => _columns.FrozenCount;
@@ -334,13 +402,16 @@ public sealed partial class DataGridView : UserControl, IGridWindow
 
     public double RowHeight => _rowHeight;
 
-    public double HeaderHeight => _rowHeight;
+    public double HeaderHeight => _headerHeight;
 
     public static bool IsSoftwareRendering => s_device?.IsSoftware ?? false;
 
     public event EventHandler<GridSort>? SortRequested;
 
     public event EventHandler? FocusedCellChanged;
+
+    // The dates read another way, so a search of the shown text runs again.
+    public event EventHandler? DateFormatChanged;
 
     // The selected cells changed without the focus moving, as Select All does, or a whole-row selection grew with them.
     public event EventHandler? SelectedCellsChanged;
@@ -452,11 +523,17 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         ((HeaderCell)header).Bind(column, _names[column], column == _sort.Column ? _sort.Direction : SortDirection.None);
     }
 
+    // A cache made again after an edit or a column move reads as the grid shows, or wrapped cells lost their lines.
+    private CellCache NewCache(IGridData data) =>
+        new(data.OpenReader()) { KeepsLineBreaks = _wrapsText, DateFormat = _dateFormat };
+
     // Shows data, or nothing for null. The grid opens its own reader on this thread and disposes it with the data.
     public void SetData(IGridData? data)
     {
         CancelColumnMove();
         ClearCellTip();
+        CloseRefusal();
+        StopGlide();
         Cancel(EditorFocused);
         // A copy still reading the old data would read it after the host lets it go, then put it on the clipboard.
         _copy?.Cancel();
@@ -466,7 +543,7 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         _edited = data as EditedGridData;
         if (data is not null)
         {
-            _cache = new CellCache(data.OpenReader()) { KeepsLineBreaks = _wrapsText };
+            _cache = NewCache(data);
         }
         RowCount = data?.RowCount ?? 0;
         _held = null;
@@ -514,6 +591,40 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         RaiseStatusChanges();
     }
 
+    // For a list read on a timer: the view, sort and selection stay, the selection on row where the host names one.
+    public void ReplaceData(IGridData data, int? row)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        var (x, y, sort, kind) = (_viewX, _viewY, _sort, _selection.Kind);
+        var (anchorRow, anchorColumn) = (row ?? _selection.AnchorRow, _selection.AnchorColumn);
+        var (focusRow, focusColumn) = (row ?? _selection.FocusRow, _selection.FocusColumn);
+        SetData(data);
+        // Not through Sort, which says the order out loud on every read.
+        _sort = sort;
+        RebindHeaders();
+        // Everything, kept as such, would take in the rows that are new beside the one named.
+        if (kind == SelectionKind.Rows || (kind == SelectionKind.All && row is not null))
+        {
+            _selection.SelectRows(anchorRow, extend: false, anchorColumn);
+            _selection.SelectRows(focusRow, extend: true, focusColumn);
+        }
+        else
+        {
+            _selection.Select(anchorRow, anchorColumn, extend: false);
+            _selection.Select(focusRow, focusColumn, extend: true);
+            if (kind == SelectionKind.All)
+            {
+                _selection.SelectAll();
+            }
+        }
+        _selection.Clamp(RowCount, ColumnCount);
+        // ScrollTo clamps to the ScrollViewer's extent, which takes the new height in a layout pass.
+        _scroller.UpdateLayout();
+        ScrollTo(x, y);
+        UpdateSelectionBoxes();
+        UpdateFocusBox();
+    }
+
     // The data's RowCount grew, as rows of a running query arrived.
     public void RowsChanged()
     {
@@ -542,11 +653,19 @@ public sealed partial class DataGridView : UserControl, IGridWindow
             _cache?.RowsChanged();
         }
         _items.Grow(count);
-        UpdateRowNumberWidth();
+        var widened = UpdateRowNumberWidth();
         UpdateExtent();
         if (!_sizedToRows && SizeToContent())
         {
             ColumnsChanged();
+        }
+        else if (widened)
+        {
+            // Not ColumnsChanged: no column's own width changed, so a wrapped row keeps the height it was measured at.
+            SizeFrozenPane();
+            UpdateSelectionBoxes();
+            UpdateFocusBox();
+            InvalidateRows();
         }
         Follow(_viewX, _viewY);
         if (moved)
@@ -611,12 +730,12 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         ApplyFont();
     }
 
-    // The text scale, family or size changed: rows, header, row numbers, content-sized columns and the editor follow.
+    // The text scale, family, size or row height changed: whatever the pitch sizes follows.
     private void ApplyFont()
     {
         // Taken at the old row height: the offset that shows this row is another one at the new height.
         var anchor = FirstRowAnchor();
-        _rowHeight = FontRowHeight;
+        MeasurePitch();
         _painter?.Configure(_cellFontFamily, CellFontPixels, _painter.Colors);
         if (_editor is not null)
         {
@@ -628,8 +747,13 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         ColumnsChanged(anchor);
     }
 
-    // 32 px rows for the 14 px font at 100%, growing with both, as a TextBlock cell's would.
-    private double FontRowHeight => Math.Ceiling(BaseRowHeight * _textScale * _cellFontSize / BaseFontSize);
+    // 32 px rows for the 14 px font at 100% at Normal, growing with both, as a TextBlock cell's would.
+    private void MeasurePitch()
+    {
+        var grow = _textScale * _cellFontSize / BaseFontSize;
+        _rowHeight = Math.Ceiling(GridRowHeights.AtBaseFont(_rowHeightChoice) * grow);
+        _headerHeight = Math.Ceiling(BaseRowHeight * grow);
+    }
 
     private float CellFontPixels => (float)(_cellFontSize * _textScale);
 
@@ -671,7 +795,7 @@ public sealed partial class DataGridView : UserControl, IGridWindow
     {
         s_device ??= new SurfaceDevice(ElementCompositionPreview.GetElementVisual(this).Compositor, PreferSoftwareRendering);
         _textScale = _settings.TextScaleFactor;
-        _rowHeight = FontRowHeight;
+        MeasurePitch();
         var painter = new CellPainter(s_device, _cellFontFamily, CellFontPixels, GridColors.Resolve(ActualTheme))
         {
             DefaultText = _defaultText,
@@ -682,6 +806,10 @@ public sealed partial class DataGridView : UserControl, IGridWindow
             FontWarmup.Start(s_device.DWrite, painter.FamilyName, BaseFontSize, PreferSoftwareRendering),
             painter.WarmAsync((float)(DefaultColumnWidth - (CellPainter.Padding * 2)), (float)_rowHeight));
         Brushes.Apply(painter.Colors);
+        foreach (var header in HeaderCells())
+        {
+            header.ApplyBrushes();
+        }
         return painter;
     }
 
@@ -702,43 +830,74 @@ public sealed partial class DataGridView : UserControl, IGridWindow
             ColumnsChanged();
         }
         MeasureInsets();
-        _settings.TextScaleFactorChanged += OnTextScaleChanged;
-        _settings.ColorValuesChanged += OnColorsChanged;
-        if (XamlRoot is not null)
-        {
-            XamlRoot.Changed += OnXamlRootChanged;
-            ApplyRasterizationScale(XamlRoot.RasterizationScale);
-        }
+        // A tab moved to another window can load there before its old window unloads it, still bound to the old one.
+        Unhook();
+        Hook();
         ApplyTextScale(_settings.TextScaleFactor);
         RefreshTheme();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
+        // That late Unloaded would throw away the rows just drawn, and nothing would draw them again.
+        if (IsLoaded)
+        {
+            return;
+        }
         CancelColumnMove();
+        StopGlide();
         ClearCellTip();
+        CloseRefusal();
         // As when the editor loses focus, so text typed into a grid that leaves the window still reaches the host.
         CommitOrCancel(refocus: false);
-        foreach (var rows in new[] { _rowsLayout.Realized.Values, _frozenRowsLayout.Realized.Values, _rowPool.Pooled, _frozenRowPool.Pooled })
+        foreach (var rows in new[]
+        {
+            _rowsLayout.Realized.Values, _frozenRowsLayout.Realized.Values,
+            _rowsLayout.Replaced, _frozenRowsLayout.Replaced, _rowPool.Pooled, _frozenRowPool.Pooled,
+        })
         {
             foreach (var row in rows)
             {
                 ((DrawnRow)row).Release();
             }
         }
+        Unhook();
+    }
+
+    private void Hook()
+    {
+        _hooked = true;
+        _settings.TextScaleFactorChanged += OnTextScaleChanged;
+        _settings.ColorValuesChanged += OnColorsChanged;
+        _hookedRoot = XamlRoot;
+        if (_hookedRoot is not null)
+        {
+            _hookedRoot.Changed += OnXamlRootChanged;
+            ApplyRasterizationScale(_hookedRoot.RasterizationScale);
+        }
+    }
+
+    private void Unhook()
+    {
+        if (!_hooked)
+        {
+            return;
+        }
+        _hooked = false;
         _settings.TextScaleFactorChanged -= OnTextScaleChanged;
         _settings.ColorValuesChanged -= OnColorsChanged;
-        if (XamlRoot is not null)
+        if (_hookedRoot is not null)
         {
-            XamlRoot.Changed -= OnXamlRootChanged;
+            _hookedRoot.Changed -= OnXamlRootChanged;
+            _hookedRoot = null;
         }
     }
 
     // UISettings calls back on its own thread; HighContrastChanged needs a CoreWindow (0x80070490).
     private void OnTextScaleChanged(UISettings sender, object args) =>
-        DispatcherQueue.TryEnqueue(() => ApplyTextScale(_settings.TextScaleFactor));
+        DispatcherQueue.TryEnqueueUi(() => ApplyTextScale(_settings.TextScaleFactor));
 
-    private void OnColorsChanged(UISettings sender, object args) => DispatcherQueue.TryEnqueue(RefreshTheme);
+    private void OnColorsChanged(UISettings sender, object args) => DispatcherQueue.TryEnqueueUi(RefreshTheme);
 
     private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) =>
         ApplyRasterizationScale(sender.RasterizationScale);
@@ -761,13 +920,11 @@ public sealed partial class DataGridView : UserControl, IGridWindow
     {
         // A wider column may show the value whole now.
         ClearCellTip();
+        CloseRefusal();
         _layoutVersion++;
         _content.Width = _columns.ScrollWidth;
-        _frozenContent.Width = _columns.FrozenWidth;
-        _corner.Width = _columns.FrozenWidth;
-        _corner.Height = HeaderHeight;
         _header.Height = HeaderHeight;
-        RebuildCorner();
+        SizeFrozenPane();
         // A wrapped row's height follows its columns' widths.
         var moved = RemeasureRows(held);
         UpdateExtent();
@@ -780,6 +937,14 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         {
             SyncScroller();
         }
+    }
+
+    private void SizeFrozenPane()
+    {
+        _frozenContent.Width = _columns.FrozenWidth;
+        _corner.Width = _columns.FrozenWidth;
+        _corner.Height = HeaderHeight;
+        RebuildCorner();
     }
 
     private void UpdateExtent()
@@ -835,18 +1000,21 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         }
     }
 
-    private void UpdateRowNumberWidth()
+    // True when the row numbers take another width.
+    private bool UpdateRowNumberWidth()
     {
         var digits = Math.Max(3, RowCount.ToString(System.Globalization.CultureInfo.InvariantCulture).Length);
         if (digits == _rowNumberDigits && _painter is not null)
         {
-            return;
+            return false;
         }
         _rowNumberDigits = digits;
         Span<char> zeros = stackalloc char[digits];
         zeros.Fill('0');
+        var before = _columns.RowHeaderWidth;
         _columns.RowHeaderWidth = Math.Ceiling(Painter.Measure(zeros)) + (CellPainter.RowNumberPadding * 2) + 1;
         _layoutVersion++;
+        return _columns.RowHeaderWidth != before;
     }
 
     // Measured, because how ScrollViewer's headers share its viewport is not documented.
@@ -866,7 +1034,6 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         }
         catch (ArgumentException)
         {
-            return;
         }
         Follow(_viewX, _viewY);
     }
@@ -879,6 +1046,13 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         Math.Max(0, _scroller.ViewportHeight - _insetTop));
 
     internal void ScrollTo(double x, double y)
+    {
+        StopGlide();
+        MoveView(x, y);
+    }
+
+    // Leaves a sideways turn on its way, for the turn itself and for a row held in place under it.
+    private void MoveView(double x, double y)
     {
         x = Math.Clamp(x, 0, Math.Max(0, _scroller.ScrollableWidth));
         y = Math.Clamp(y, 0, Math.Max(0, _scroller.ScrollableHeight));
@@ -901,6 +1075,11 @@ public sealed partial class DataGridView : UserControl, IGridWindow
         if (x != _viewX || y != _viewY)
         {
             ClearCellTip();
+        }
+        // Not for the part of a pixel by which the ScrollViewer rounds the offset that brought the cell into view.
+        if (Math.Abs(x - _viewX) >= 1 || Math.Abs(y - _viewY) >= 1)
+        {
+            CloseRefusal();
         }
         _viewX = x;
         _viewY = y;
@@ -982,7 +1161,7 @@ public sealed partial class DataGridView : UserControl, IGridWindow
             return;
         }
         _redrawQueued = true;
-        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Normal, () =>
+        DispatcherQueue.TryEnqueueUi(DispatcherQueuePriority.Normal, () =>
         {
             _redrawQueued = false;
             InvalidateRows();

@@ -4,14 +4,14 @@ use tablepro_core::column::ResultColumn;
 use tablepro_core::sql_syntax::SqlGrammar;
 use tablepro_core::sql_syntax::script::{BatchErrorPolicy, LexicalSettings, ScriptPlan};
 use tablepro_core::{
-    DriverError, ResultEvent, ResultSink, RowBatch, RowLimit, RunEnd, SinkFlow, StopReason, StopRequest,
+    DriverError, ResultBatch, ResultEvent, ResultSink, RowLimit, RunEnd, SinkFlow, StopReason, StopRequest,
     TransactionState, Truncation, Value,
 };
 use tiberius::QueryItem;
 
 use crate::cancel::MssqlStop;
 use crate::catalog::{Cells, result_column};
-use crate::decode::decode_row;
+use crate::decode::{decode_row, push_row};
 use crate::errors::{ends_connection, map_error};
 use crate::in_band_request::{Interrupt, StopPolicy, Watch, conclude, cut_short};
 use crate::physical::MssqlClient;
@@ -33,15 +33,28 @@ pub(crate) struct EditorRun<'a> {
     pub(crate) policy: StopPolicy,
     pub(crate) limit: RowLimit,
     pub(crate) sink: &'a mut dyn ResultSink,
+    // A describe is a statement too, which a plan setting would plan instead of run.
+    pub(crate) describe: bool,
 }
 
 /// The result set an exchange is reading.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct OpenSet {
     retained: u64,
     total: u64,
-    batch: RowBatch,
+    batch: ResultBatch,
     limit_reported: bool,
+}
+
+impl OpenSet {
+    fn new(width: usize) -> Self {
+        Self {
+            retained: 0,
+            total: 0,
+            batch: ResultBatch::new(width),
+            limit_reported: false,
+        }
+    }
 }
 
 /// How one batch ended without failing.
@@ -113,9 +126,21 @@ impl EditorRun<'_> {
         })
     }
 
+    // `on`, a plan setting, then the script under it; a setting that did not take leaves the script unsent.
+    pub(crate) async fn planned(&mut self, on: &str, sql: &str) -> Result<ScriptOutcome, DriverError> {
+        let set = self.script(on).await?;
+        if set.end != RunEnd::Completed || !set.reusable {
+            return Ok(set);
+        }
+        self.script(sql).await
+    }
+
     async fn batch(&mut self, watch: &Watch, text: &str) -> Result<BatchEnd, Interrupt> {
         let limit = self.limit.get();
-        let mut origins = describe(self.client, watch, text).await?;
+        let mut origins = match self.describe {
+            true => describe(self.client, watch, text).await?,
+            false => None,
+        };
         let sink = &mut *self.sink;
         let mut stream = watch.start(self.client.simple_query(text)).await?;
         let mut open: Option<OpenSet> = None;
@@ -124,15 +149,13 @@ impl EditorRun<'_> {
             let item = match watch.next(&mut stream).await {
                 Ok(Some(item)) => item,
                 Ok(None) => break,
-                // The server's error closes the response; what it sent
-                // before still gets its end.
-                Err(Interrupt::Failed(error)) if !ends_connection(&error) => {
+                // A server error or a stop ends the response: the rows before it still go, and the set gets no end.
+                Err(interrupt) => {
                     if let Some(set) = open.take() {
-                        finish(sink, set).await;
+                        cut(sink, set).await;
                     }
-                    return Err(Interrupt::Failed(error));
+                    return Err(interrupt);
                 }
-                Err(other) => return Err(other),
             };
             let flow = match item {
                 QueryItem::Metadata(metadata) => {
@@ -142,8 +165,8 @@ impl EditorRun<'_> {
                     {
                         return Ok(BatchEnd::ConsumerGone);
                     }
-                    open = Some(OpenSet::default());
                     let columns: Vec<ResultColumn> = metadata.columns().iter().map(result_column).collect();
+                    open = Some(OpenSet::new(columns.len()));
                     let columns: Arc<[ResultColumn]> = match origins.take() {
                         Some(origins) => origins.attach(columns),
                         None => columns,
@@ -152,7 +175,7 @@ impl EditorRun<'_> {
                     sink.accept(ResultEvent::ResultSetStarted { columns }).await
                 }
                 QueryItem::Row(row) => match open.as_mut() {
-                    Some(set) => keep(sink, set, limit, || decode_row(&row)).await,
+                    Some(set) => keep(sink, set, limit, |batch| push_row(&row, batch)).await,
                     None => SinkFlow::Continue,
                 },
             };
@@ -176,17 +199,16 @@ impl EditorRun<'_> {
     }
 }
 
-/// Keep a row while under the limit; past it only count, without
-/// converting the row, so the total can still be reported.
+// Past the limit a row is only counted, never decoded, so the total can still be reported.
 async fn keep(
     sink: &mut dyn ResultSink,
     set: &mut OpenSet,
     limit: u64,
-    values: impl FnOnce() -> Vec<Value>,
+    push: impl FnOnce(&mut ResultBatch) -> bool,
 ) -> SinkFlow {
     set.total += 1;
     if set.retained < limit {
-        let full = set.batch.push(values());
+        let full = push(&mut set.batch);
         set.retained += 1;
         if !full {
             return SinkFlow::Continue;
@@ -202,6 +224,12 @@ async fn keep(
     }
     sink.accept(ResultEvent::RowLimitReached { retained: set.retained })
         .await
+}
+
+async fn cut(sink: &mut dyn ResultSink, mut set: OpenSet) {
+    if !set.batch.is_empty() {
+        sink.accept(ResultEvent::Rows(set.batch.take())).await;
+    }
 }
 
 async fn finish(sink: &mut dyn ResultSink, mut set: OpenSet) -> SinkFlow {
@@ -259,10 +287,15 @@ pub(crate) async fn use_database(client: &mut MssqlClient, database: &str) -> Re
 pub(crate) async fn current_database(client: &mut MssqlClient) -> Result<Option<String>, DriverError> {
     let stream = client.simple_query("SELECT DB_NAME()").await.map_err(map_error)?;
     let row = stream.into_row().await.map_err(map_error)?;
-    Ok(row.and_then(|row| match decode_row(&row).into_iter().next() {
-        Some(Value::Text(name)) => Some(name),
-        _ => None,
-    }))
+    match row.and_then(|row| decode_row(&row).into_iter().next()) {
+        Some(Value::Text(name)) => Ok(Some(name)),
+        // A name it cannot read would leave the host on the previous database, so the session ends instead.
+        Some(Value::Undecodable(_)) => Err(DriverError::Decode {
+            column: "DB_NAME()".to_owned(),
+            detail: "text its encoding rejects".to_owned(),
+        }),
+        _ => Ok(None),
+    }
 }
 
 /// XACT_STATE is -1 when an error has doomed the transaction: it can
@@ -324,14 +357,18 @@ mod tests {
         assert_eq!(end_after_stop(&cancel, None), RunEnd::Cancelled);
     }
 
+    fn numbers(range: std::ops::Range<i64>) -> ResultBatch {
+        ResultBatch::with_rows(1, range.map(|n| vec![Value::Int(n)]).collect())
+    }
+
     #[tokio::test]
     async fn rows_past_the_limit_are_counted_not_kept() {
         let recording = Recording::default();
         let mut sink = recording.clone();
-        let mut set = OpenSet::default();
+        let mut set = OpenSet::new(1);
 
         for row in 0..5 {
-            keep(&mut sink, &mut set, 2, || vec![Value::Int(row)]).await;
+            keep(&mut sink, &mut set, 2, |batch| batch.push_row(vec![Value::Int(row)])).await;
         }
         finish(&mut sink, set).await;
 
@@ -339,7 +376,7 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                ResultEvent::Rows(vec![vec![Value::Int(0)], vec![Value::Int(1)]]),
+                ResultEvent::Rows(numbers(0..2)),
                 ResultEvent::RowLimitReached { retained: 2 },
                 ResultEvent::ResultSetFinished {
                     retained: 2,
@@ -348,5 +385,21 @@ mod tests {
                 },
             ]
         );
+    }
+
+    // The server failed the statement, or a stop came, after 3 rows and before the set's own end.
+    #[tokio::test]
+    async fn a_set_an_error_or_a_stop_cuts_sends_its_rows_and_no_end() {
+        let recording = Recording::default();
+        let mut sink = recording.clone();
+        let mut set = OpenSet::new(1);
+
+        for row in 0..3 {
+            keep(&mut sink, &mut set, 10, |batch| batch.push_row(vec![Value::Int(row)])).await;
+        }
+        cut(&mut sink, set).await;
+
+        let events = recording.0.lock().unwrap().clone();
+        assert_eq!(events, vec![ResultEvent::Rows(numbers(0..3))]);
     }
 }

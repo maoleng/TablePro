@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,7 +7,8 @@ use tablepro_core::credentials::CredentialInteraction;
 use tablepro_core::meta::{ObjectInfo, ObjectScope, SchemaInfo};
 use tablepro_core::{
     CallOptions, ConfigError, ConnectOptions, ConnectTarget, Connection, DriverError, LivenessPolicy, LocalSocket,
-    NetworkEndpoint, NetworkTarget, TlsMode, Transport, UnsupportedFeature, is_local_socket_host,
+    NetworkEndpoint, NetworkTarget, TimeoutPhase, TlsMode, Transport, TransportError, UnsupportedFeature,
+    is_local_socket_host,
 };
 use tablepro_net::DirectTcpTransport;
 use tokio::time::Instant;
@@ -66,14 +68,57 @@ async fn establish(
     interaction: CredentialInteraction,
     cancel: CancellationToken,
 ) -> Result<PendingSession, ConnectError> {
-    let liveness = services.liveness;
+    let liveness = match request.connect_timeout {
+        Some(budget) => services.liveness.within_connect_budget(budget),
+        None => services.liveness,
+    };
     validate(&request)?;
     if cancel.is_cancelled() {
         return Err(ConnectError::Cancelled);
     }
 
-    let (target, ssh_session) = match &request.target {
-        RequestTarget::File(endpoint) => (ConnectTarget::File(endpoint.clone()), None),
+    let opened = match request.connect_timeout {
+        Some(budget) => {
+            within_budget(budget, &cancel, |attempt| {
+                open(&services, &request, liveness, interaction, attempt)
+            })
+            .await
+        }
+        None => open(&services, &request, liveness, interaction, cancel.clone()).await,
+    };
+    let established = opened?;
+
+    let deadline = deadlines.deadline(OperationKind::Metadata);
+    match first_catalog(&*established.connection, deadline, &cancel).await {
+        Ok(_) if cancel.is_cancelled() => {
+            close(&established, liveness.close_timeout).await;
+            Err(ConnectError::Cancelled)
+        }
+        Ok((schemas, objects)) => Ok(PendingSession::new(
+            request,
+            established,
+            schemas,
+            objects,
+            liveness.close_timeout,
+        )),
+        Err(error) => {
+            close(&established, liveness.close_timeout).await;
+            Err(stage_error(&cancel, error))
+        }
+    }
+}
+
+/// The transport, then the driver's connect, each closing what it built
+/// once `cancel` fires.
+async fn open(
+    services: &ConnectServices,
+    request: &ConnectRequest,
+    liveness: LivenessPolicy,
+    interaction: CredentialInteraction,
+    cancel: CancellationToken,
+) -> Result<EstablishedConnection, ConnectError> {
+    let (target, ssh_session, ssh_transport) = match &request.target {
+        RequestTarget::File(endpoint) => (ConnectTarget::File(endpoint.clone()), None, None),
         RequestTarget::Network {
             endpoint,
             ssh,
@@ -99,8 +144,9 @@ async fn establish(
                         .map_err(|error| stage_error(&cancel, error.into()))?;
                     (transport, Some(session))
                 }
-                None => (direct_transport(&request, endpoint, liveness)?, None),
+                None => (direct_transport(request, endpoint, liveness)?, None),
             };
+            let ssh_transport = ssh_session.as_ref().map(|_| transport.clone());
             let target = NetworkTarget {
                 transport,
                 credentials: credentials.clone(),
@@ -108,7 +154,7 @@ async fn establish(
                 tls: tls.clone(),
                 options: options.clone(),
             };
-            (ConnectTarget::Network(target), ssh_session)
+            (ConnectTarget::Network(target), ssh_session, ssh_transport)
         }
     };
     if cancel.is_cancelled() {
@@ -125,32 +171,47 @@ async fn establish(
         .driver
         .connect(options, cancel.clone())
         .await
-        .map_err(|error| stage_error(&cancel, error))?;
+        // Before the connection's own timeout is told, which also ends a sign-in the host is slow to answer.
+        .map_err(|error| stage_error(&cancel, error).explaining_host(request.target.supabase_direct_host()))?;
     let established = EstablishedConnection {
         connection,
         ssh_session,
+        ssh_transport,
     };
     if cancel.is_cancelled() {
         close(&established, liveness.close_timeout).await;
         return Err(ConnectError::Cancelled);
     }
+    Ok(established)
+}
 
-    let deadline = deadlines.deadline(OperationKind::Metadata);
-    match first_catalog(&*established.connection, deadline, &cancel).await {
-        Ok(_) if cancel.is_cancelled() => {
-            close(&established, liveness.close_timeout).await;
-            Err(ConnectError::Cancelled)
-        }
-        Ok((schemas, objects)) => Ok(PendingSession::new(
-            request,
-            established,
-            schemas,
-            objects,
-            liveness.close_timeout,
-        )),
-        Err(error) => {
-            close(&established, liveness.close_timeout).await;
-            Err(stage_error(&cancel, error))
+/// The connection's connect timeout bounds the whole of opening it. Past
+/// it the stages are cancelled and run to their end, as a cancel lets
+/// them, so whatever they built is closed before the timeout is told.
+async fn within_budget<F>(
+    budget: Duration,
+    cancel: &CancellationToken,
+    stages: impl FnOnce(CancellationToken) -> F,
+) -> Result<EstablishedConnection, ConnectError>
+where
+    F: Future<Output = Result<EstablishedConnection, ConnectError>>,
+{
+    let attempt = cancel.child_token();
+    let stages = stages(attempt.clone());
+    tokio::pin!(stages);
+    tokio::select! {
+        biased;
+        outcome = &mut stages => outcome,
+        () = tokio::time::sleep(budget) => {
+            attempt.cancel();
+            match stages.await {
+                // It got through before it saw the cancel, so it stays.
+                Ok(established) => Ok(established),
+                Err(_) if cancel.is_cancelled() => Err(ConnectError::Cancelled),
+                Err(_) => Err(ConnectError::Driver(DriverError::Transport(TransportError::Timeout {
+                    phase: TimeoutPhase::Connect,
+                }))),
+            }
         }
     }
 }
@@ -223,6 +284,9 @@ fn validate(request: &ConnectRequest) -> Result<(), ConnectError> {
             capabilities
                 .check_socket_host(endpoint.host(), ssh.is_some(), tls.mode)
                 .map_err(DriverError::from)?;
+            if ssh.is_some() && endpoint.instance_to_find().is_some() {
+                return refuse(ConfigError::NamedInstanceOverSsh.into());
+            }
             match (&capabilities.tls, request.target.transport_class()) {
                 (Some(caps), Some(route)) => tls.validate(caps, route).map_err(DriverError::from)?,
                 _ if tls.mode != TlsMode::Disable => return refuse(ConfigError::UnsupportedTlsMode.into()),
@@ -277,7 +341,7 @@ mod tests {
         ConnectEnvironment, Credentials, DriverCapabilities, FileEndpoint, LivenessPolicy, NetworkEndpoint, TlsConfig,
         TransportKind, WorkspaceSettings,
     };
-    use tablepro_ssh::{SshRuntimeCell, SshServices};
+    use tablepro_ssh::{SshAuth, SshConfig, SshDestination, SshRuntimeCell, SshServices};
     use tablepro_test_support::{ConnectionScript, FakeDriver, FakeReply};
     use uuid::Uuid;
 
@@ -324,6 +388,7 @@ mod tests {
 
     fn request(driver: Arc<FakeDriver>, target: RequestTarget) -> ConnectRequest {
         ConnectRequest {
+            connect_timeout: None,
             metadata: ConnectionMetadata {
                 id: Uuid::new_v4(),
                 name: "Fake".to_owned(),
@@ -332,7 +397,7 @@ mod tests {
             driver,
             target,
             workspace_settings: WorkspaceSettings::workspace(false),
-            safe_mode: tablepro_core::SafeModeLevel::Off,
+            safe_mode: tablepro_core::SafeModeLevel::Silent,
         }
     }
 
@@ -376,6 +441,138 @@ mod tests {
         assert_eq!(pending.objects()[0].name, "orders");
         assert_eq!(pending.metadata().name, "Fake");
         assert!(matches!(driver.requests()[0].target, ConnectTarget::File(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_named_instance_with_no_port_is_refused_before_a_tunnel_opens() {
+        let driver = Arc::new(FakeDriver::connecting(&FakeDriver::NETWORK_CAPABILITIES, cataloguing()));
+        let mut target = network(password(), TlsConfig::verify_full(), Some("shop"));
+        if let RequestTarget::Network { endpoint, ssh, .. } = &mut target {
+            *endpoint = NetworkEndpoint::with_instance("sql01\\SALES", 1433, 1433).unwrap();
+            *ssh = Some(SshConfig {
+                destination: SshDestination::new("bastion", None, None).unwrap(),
+                jump_hosts: Vec::new(),
+                auth: SshAuth::Agent,
+            });
+        }
+
+        let refused = establish(request(driver.clone(), target), CancellationToken::new()).await;
+
+        assert!(matches!(
+            refused.err(),
+            Some(ConnectError::Driver(DriverError::Config(
+                ConfigError::NamedInstanceOverSsh
+            )))
+        ));
+        assert!(driver.requests().is_empty());
+    }
+
+    fn within(budget: u64, driver: Arc<FakeDriver>) -> ConnectRequest {
+        ConnectRequest {
+            connect_timeout: Some(Duration::from_secs(budget)),
+            ..request(driver, network(password(), TlsConfig::verify_full(), Some("shop")))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_timeout_ends_the_whole_connect_as_a_connect_timeout() {
+        let driver = Arc::new(FakeDriver::new(
+            &FakeDriver::NETWORK_CAPABILITIES,
+            [FakeReply::UntilStopped],
+        ));
+        let started = Instant::now();
+
+        let outcome = establish(within(5, driver.clone()), CancellationToken::new()).await;
+
+        assert_eq!(
+            outcome.unwrap_err(),
+            ConnectError::Driver(DriverError::Transport(TransportError::Timeout {
+                phase: TimeoutPhase::Connect
+            }))
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        let sent = driver.requests()[0].liveness;
+        assert_eq!(sent.connect_timeout, Duration::from_secs(5));
+        assert_eq!(sent.login_timeout, Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_supabase_direct_host_is_named_and_a_refused_password_is_not() {
+        let direct = "db.abcdefghijklmnopqrst.supabase.co";
+        let unreachable = DriverError::Transport(TransportError::Unreachable {
+            endpoint: NetworkEndpoint::new(direct, 5432).unwrap(),
+            detail: "network is unreachable".to_owned(),
+        });
+        let outcome = async |host: &str, error: &DriverError| {
+            let driver = Arc::new(FakeDriver::new(
+                &FakeDriver::NETWORK_CAPABILITIES,
+                [FakeReply::err(error.clone())],
+            ));
+            let mut target = network(password(), TlsConfig::verify_full(), Some("postgres"));
+            if let RequestTarget::Network { endpoint, .. } = &mut target {
+                *endpoint = NetworkEndpoint::new(host, 5432).unwrap();
+            }
+            establish(request(driver, target), CancellationToken::new())
+                .await
+                .unwrap_err()
+        };
+
+        assert_eq!(
+            outcome(direct, &unreachable).await,
+            ConnectError::SupabaseDirectHost {
+                host: direct.to_owned(),
+                source: Box::new(unreachable.clone()),
+            }
+        );
+        assert_eq!(
+            outcome("aws-0-eu-central-1.pooler.supabase.com", &unreachable).await,
+            ConnectError::Driver(unreachable)
+        );
+        let refused = DriverError::auth(None);
+        assert_eq!(outcome(direct, &refused).await, ConnectError::Driver(refused));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_supabase_direct_host_slow_to_sign_in_keeps_the_timeout() {
+        let driver = Arc::new(FakeDriver::new(
+            &FakeDriver::NETWORK_CAPABILITIES,
+            [FakeReply::UntilStopped],
+        ));
+        let mut slow = within(5, driver);
+        if let RequestTarget::Network { endpoint, .. } = &mut slow.target {
+            *endpoint = NetworkEndpoint::new("db.abcdefghijklmnopqrst.supabase.co", 5432).unwrap();
+        }
+
+        assert_eq!(
+            establish(slow, CancellationToken::new()).await.unwrap_err(),
+            ConnectError::Driver(DriverError::Transport(TransportError::Timeout {
+                phase: TimeoutPhase::Connect
+            }))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_inside_its_timeout_connects_and_a_cancel_stays_a_cancel() {
+        let slow = Arc::new(FakeDriver::new(
+            &FakeDriver::NETWORK_CAPABILITIES,
+            [FakeReply::Bounded {
+                after: Duration::from_secs(3),
+                outcome: Ok(cataloguing()),
+            }],
+        ));
+        let pending = establish(within(5, slow), CancellationToken::new()).await;
+        assert!(pending.is_ok(), "{:?}", pending.err());
+
+        let stuck = Arc::new(FakeDriver::new(
+            &FakeDriver::NETWORK_CAPABILITIES,
+            [FakeReply::UntilStopped],
+        ));
+        let cancel = CancellationToken::new();
+        let (cancelled, ()) = tokio::join!(establish(within(5, stuck), cancel.clone()), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            cancel.cancel();
+        });
+        assert_eq!(cancelled.unwrap_err(), ConnectError::Cancelled);
     }
 
     #[tokio::test(start_paused = true)]

@@ -52,7 +52,7 @@ for source in "$ROOT"/Plugins/PostgreSQLDriverPlugin/*.swift; do
     ln -s "$source" "$WORK/Sources/ProbeDriver/$(basename "$source")"
 done
 for shared in PluginConnectTimeout PluginQueryTimeout PluginURLSessionTaskBox PluginRedirectRefusingDelegate \
-    PluginNameSpellings PluginRowBatcher; do
+    PluginNameSpellings PluginRowBatcher PluginStatementTickets; do
     [[ -f "$ROOT/Plugins/Shared/$shared.swift" ]] || continue
     ln -s "$ROOT/Plugins/Shared/$shared.swift" "$WORK/Sources/ProbeDriver/$shared.swift"
 done
@@ -95,7 +95,7 @@ let package = Package(
             core("TableProSQLQuoting"), core("TableProTLSClientIdentity"), core("TableProLogRedaction"),
             core("TableProSQLGrammar")
         ], path: "Sources/ProbeDriver", swiftSettings: settings),
-        .target(name: "ProbeSQLExport", dependencies: [core("TableProPluginKit"), core("TableProGzip")],
+        .target(name: "ProbeSQLExport", dependencies: [core("TableProPluginKit"), core("TableProGzip"), core("TableProMSSQLCore")],
             path: "Sources/ProbeSQLExport", swiftSettings: settings),
         .target(name: "ProbeDataDictionary", dependencies: [core("TableProPluginKit")],
             path: "Sources/ProbeDataDictionary", swiftSettings: settings),

@@ -16,12 +16,13 @@ public actor MCPConnectionBridge {
     public init() {}
 
     func listConnections(principal: MCPPrincipal, purpose: MCPConnectionListPurpose = .agent) async -> JsonValue {
-        await listConnections(access: principal.connectionAccess, purpose: purpose)
-    }
-
-    private func listConnections(access: ConnectionAccess, purpose: MCPConnectionListPurpose) async -> JsonValue {
-        let listings = await MainActor.run { ExternalConnectionDirectory.listings() }
-        return MCPConnectionListEncoder.encode(listings, access: access, purpose: purpose)
+        let followsActiveProject = principal.followsActiveProject
+        let listings = await MainActor.run {
+            followsActiveProject
+                ? ExternalConnectionDirectory.listingsInActiveProject()
+                : ExternalConnectionDirectory.listings()
+        }
+        return MCPConnectionListEncoder.encode(listings, access: principal.connectionAccess, purpose: purpose)
     }
 
     func connect(connectionId: UUID) async throws -> JsonValue {
@@ -138,7 +139,8 @@ public actor MCPConnectionBridge {
         timeoutSeconds: Int,
         cancellation: MCPCancellationToken?,
         masking: ExternalRowMasking = .byOrigin,
-        budget: ExternalAnswerBudget = .mcpAnswer
+        budget: ExternalAnswerBudget = .mcpAnswer,
+        projection: DatabaseAccessBridge.ResultProjection? = nil
     ) async throws -> JsonValue {
         let outcome = try await runStatement(
             operation,
@@ -146,7 +148,8 @@ public actor MCPConnectionBridge {
             timeoutSeconds: timeoutSeconds,
             cancellation: cancellation,
             masking: masking,
-            budget: budget
+            budget: budget,
+            projection: projection
         )
         return Self.encode(
             result: outcome.result,
@@ -180,7 +183,8 @@ public actor MCPConnectionBridge {
         timeoutSeconds: Int,
         cancellation: MCPCancellationToken?,
         masking: ExternalRowMasking = .byOrigin,
-        budget: ExternalAnswerBudget? = .mcpAnswer
+        budget: ExternalAnswerBudget? = .mcpAnswer,
+        projection: DatabaseAccessBridge.ResultProjection? = nil
     ) async throws -> DatabaseAccessBridge.StatementOutcome {
         try await access.runStatement(
             operation,
@@ -188,7 +192,8 @@ public actor MCPConnectionBridge {
             timeoutSeconds: timeoutSeconds,
             cancellation: cancellation,
             masking: masking,
-            budget: budget
+            budget: budget,
+            projection: projection
         )
     }
 

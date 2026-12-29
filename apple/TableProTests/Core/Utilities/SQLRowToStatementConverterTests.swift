@@ -253,9 +253,9 @@ struct SQLRowToStatementConverterTests {
             """)
     }
 
-    /// The `N` is not decoration: a plain `'…'` is a `varchar` literal, so pasting these
-    /// statements into a database with a non-Unicode collation stores `?` for every character
-    /// outside its code page, whatever the column type is.
+    // The `N` is not decoration: a plain `'…'` is a `varchar` literal, so pasting these
+    // statements into a database with a non-Unicode collation stores `?` for every character
+    // outside its code page, whatever the column type is.
     @Test("MSSQL uses bracket quoting and N-prefixed literals")
     func mssqlUsesBracketQuoting() throws {
         let converter = try makeConverter(databaseType: .mssql, dialect: Self.mssqlDialect)
@@ -271,6 +271,39 @@ struct SQLRowToStatementConverterTests {
         let updates = converter.generateUpdates(rows: plain([["1", "日本語", "a@b.c"]]))
         #expect(updates.contains("[name] = N'日本語'"))
         #expect(updates.contains("WHERE [id] = N'1'"))
+    }
+
+    @Test("MSSQL: no UPDATE matches on, or writes back, a value holding U+FFFD")
+    func mssqlReplacementCharacterNamesNoRow() throws {
+        let keyed = try makeConverter(databaseType: .mssql, dialect: Self.mssqlDialect)
+        #expect(keyed.generateUpdates(rows: plain([["A\u{FFFD}\u{0301}B", "Alice", "a@b.c"]])) == "")
+        let keyless = try makeConverter(primaryKeyColumn: nil, databaseType: .mssql, dialect: Self.mssqlDialect)
+        #expect(keyless.generateUpdates(rows: plain([["1", "A\u{FFFD}", "a@b.c"]])) == "")
+        #expect(keyed.generateUpdates(rows: plain([["1", "Alice\u{FFFD}", "a@b.c"]])) == "")
+        let postgres = try makeConverter(databaseType: .postgresql, dialect: nil)
+        #expect(postgres.generateUpdates(rows: plain([["A\u{FFFD}", "Alice", "a@b.c"]])).contains("WHERE"))
+    }
+
+    @Test("MSSQL: Copy as INSERT keeps U+FFFD as read and says first how many values hold it")
+    func mssqlInsertCountsReplacementCharacters() throws {
+        let rows = plain([["1", "a\u{FFFD}b", "\u{FFFD}"], ["2", "Alice", "a@b.c"]])
+        let mssql = try makeConverter(databaseType: .mssql, dialect: Self.mssqlDialect).generateInserts(rows: rows)
+        let lines = mssql.components(separatedBy: "\n")
+        #expect(lines.first == "-- " + UnreadableTextTally.warning(count: 2))
+        #expect(lines.count == 3)
+        #expect(lines[1].contains("N'a\u{FFFD}b'"))
+
+        let postgres = try makeConverter(databaseType: .postgresql, dialect: Self.postgresDialect).generateInserts(rows: rows)
+        #expect(postgres.hasPrefix("INSERT INTO"))
+    }
+
+    @Test("MSSQL: a staged expression or a defaulted cell holding U+FFFD is not counted")
+    func mssqlInsertCountsOnlyServerText() throws {
+        let converter = try makeConverter(databaseType: .mssql, dialect: Self.mssqlDialect)
+        let row = SQLRowToStatementConverter.SourceRow(
+            values: ["1", "a\u{FFFD}", "b\u{FFFD}"], defaultedColumns: [1], expressionColumns: [1, 2]
+        )
+        #expect(converter.generateInserts(rows: [row]).hasPrefix("INSERT INTO"))
     }
 
     @Test("PostgreSQL uses double-quote quoting")
@@ -372,16 +405,15 @@ struct SQLRowToStatementConverterTests {
         #expect(converter.generateUpdates(rows: plain([])) == "")
     }
 
-    @Test("Row cap at 50,000 — 50,001 rows produces exactly 50,000 lines")
-    func rowCapAt50k() throws {
+    @Test("Every row gets its INSERT and its UPDATE, however many there are")
+    func everyRowIsWritten() throws {
         let converter = try makeConverter(
             columns: ["id", "name"],
             primaryKeyColumn: "id"
         )
         let rows: [[PluginCellValue]] = (1...50_001).map { i in [.text("\(i)"), .text("name\(i)")] }
-        let result = converter.generateInserts(rows: plain(rows))
-        let lines = result.components(separatedBy: "\n")
-        #expect(lines.count == 50_000)
+        #expect(converter.generateInserts(rows: plain(rows)).components(separatedBy: "\n").count == 50_001)
+        #expect(converter.generateUpdates(rows: plain(rows)).components(separatedBy: "\n").count == 50_001)
     }
 
     // `'\x…'::bytea` reads its backslash by `standard_conforming_strings`; `decode` means the same bytes either way.
@@ -495,6 +527,15 @@ struct SQLRowToStatementConverterTests {
     }
 
     @Test
+    func serverOwnedTextHoldingReplacementCharacterKeepsTheUpdate() throws {
+        let converter = try mssqlConverter(
+            columns: ["code", "ID", "Name"], primaryKeyColumns: ["code"], unwritableColumns: ["ID"]
+        )
+        let result = converter.generateUpdates(rows: plain([["a", "7\u{FFFD}", "Alice"]]))
+        #expect(result == "UPDATE [Enterprise_App_Approved] SET [Name] = N'Alice' WHERE [code] = N'a';")
+    }
+
+    @Test
     func keyedUpdateLeavesAServerOwnedColumnOutOfSet() throws {
         let converter = try mssqlConverter(
             columns: ["code", "ID", "Name"], primaryKeyColumns: ["code"], unwritableColumns: ["ID"]
@@ -517,6 +558,21 @@ struct SQLRowToStatementConverterTests {
         let converter = try mssqlConverter(columns: ["ID", "Status"], unwritableColumns: ["ID"])
         let staged = SQLRowToStatementConverter.SourceRow(values: ["1761", "__DEFAULT__"], defaultedColumns: [1])
         #expect(converter.generateInserts(rows: [staged]) == "INSERT INTO [Enterprise_App_Approved] DEFAULT VALUES;")
+    }
+
+    @Test("An Oracle row of only server-filled columns names its identity with DEFAULT, never a virtual column")
+    func oracleRowOfOnlyDefaultsNamesTheIdentity() throws {
+        let converter = try SQLRowToStatementConverter(
+            tableName: "T",
+            columns: ["TOTAL", "ID"],
+            primaryKeyColumns: ["ID"],
+            databaseType: .oracle,
+            unwritableColumns: ["TOTAL", "ID"],
+            identityColumns: ["ID"],
+            quoteIdentifier: { "\"\($0)\"" },
+            escapeStringLiteral: { $0.replacingOccurrences(of: "'", with: "''") }
+        )
+        #expect(converter.generateInserts(rows: plain([["2", "1"]])) == "INSERT INTO \"T\" (\"ID\") VALUES (DEFAULT);")
     }
 
     @Test
@@ -653,6 +709,15 @@ struct SQLRowToStatementConverterTests {
         #expect(converter.generateUpdates(rows: plain([["a", "x"]])) == "UPDATE [Enterprise_App_Approved] SET [Shape] = N'x' WHERE [code] = N'a';")
     }
 
+    @Test("A key the match cannot compare, such as a sql_variant, writes no UPDATE")
+    func keyedUpdateIsNotWrittenWhenTheKeyCannotBeCompared() throws {
+        let converter = try mssqlConverter(
+            columns: ["id", "Name"], primaryKeyColumns: ["id"], unwritableColumns: [],
+            rowMatchPolicy: RowMatchPolicy(excludedColumns: ["id"])
+        )
+        #expect(converter.generateUpdates(rows: plain([["1", "A"]])) == "")
+    }
+
     @Test("KingbaseES copies binary INSERT and UPDATE values as bytea, including empty bytes")
     func kingbaseBinaryStatements() throws {
         let converter = try makeConverter(
@@ -678,5 +743,97 @@ struct SQLRowToStatementConverterTests {
         #expect(converter.generateInserts(rows: rows).contains("decode('DEAD', 'hex')"))
         #expect(converter.generateUpdates(rows: rows).contains("\"payload\" = decode('DEAD', 'hex')"))
         #expect(!converter.generateInserts(rows: rows).contains("X'DEAD'"))
+    }
+
+    // DM8 stores `X'DEAD'` as the integer 57005, and reads a bare `0x` as a syntax error.
+    @Test("Dameng copies binary values as 0x constants, and an empty one as an empty string")
+    func damengBinaryStatements() throws {
+        let converter = try makeConverter(
+            tableName: "documents", columns: ["id", "payload"],
+            databaseType: .dameng, dialect: Self.postgresDialect
+        )
+        let rows = plain([[.text("1"), .bytes(Data([0xDE, 0xAD]))]])
+        #expect(converter.generateInserts(rows: rows).contains("VALUES ('1', 0xDEAD)"))
+        #expect(converter.generateUpdates(rows: rows).contains("\"payload\" = 0xDEAD"))
+        #expect(!converter.generateInserts(rows: rows).contains("X'DEAD'"))
+
+        let empty = plain([[.text("1"), .bytes(Data())]])
+        #expect(converter.generateInserts(rows: empty).contains("VALUES ('1', '')"))
+        #expect(converter.generateUpdates(rows: empty).contains("\"payload\" = ''"))
+    }
+
+    // MARK: - Values with a type of their own
+
+    @Test("A value with a type of its own is written by the driver's literal, in INSERT and UPDATE")
+    func typedValues() throws {
+        let converter = try SQLRowToStatementConverter(
+            tableName: "t", columns: ["id", "v"], primaryKeyColumns: ["id"], databaseType: .mssql,
+            dialect: Self.mssqlDialect,
+            typedLiteral: { value, type in value.asText == "x" ? nil : "\(type)(\(value.asText ?? ""))" }
+        )
+        func row(_ value: PluginCellValue, expressionColumns: Set<Int> = []) -> SQLRowToStatementConverter.SourceRow {
+            SQLRowToStatementConverter.SourceRow(
+                values: ["1", value], expressionColumns: expressionColumns, valueTypes: [1: "int"]
+            )
+        }
+        #expect(converter.generateInserts(rows: [row("7")]) == "INSERT INTO [t] ([id], [v]) VALUES (N'1', int(7));")
+        #expect(converter.generateInserts(rows: [row("x")]) == "INSERT INTO [t] ([id], [v]) VALUES (N'1', N'x');")
+        #expect(converter.generateInserts(rows: [row("7", expressionColumns: [1])])
+            == "INSERT INTO [t] ([id], [v]) VALUES (N'1', N'7');")
+        #expect(converter.generateUpdates(rows: [row("7")]) == "UPDATE [t] SET [v] = int(7) WHERE [id] = N'1';")
+    }
+
+    @Test("A FLOAT read in full finds its row by the double the server compares")
+    func wholeFloatsMatchAsDoubles() throws {
+        let converter = try SQLRowToStatementConverter(
+            tableName: "t",
+            columns: ["ratio", "qty"],
+            primaryKeyColumns: [],
+            databaseType: .mysql,
+            rowMatchPolicy: RowMatchPolicy(floatColumns: ["ratio"]),
+            dialect: Self.mysqlDialect
+        )
+        let result = converter.generateUpdates(rows: plain([["3.1415927", "1"]]))
+        #expect(result.contains("SET `ratio` = '3.1415927'"))
+        #expect(result.contains("WHERE `ratio` = '3.1415927410125732'"))
+    }
+
+    // A session with Oracle's own NLS_DATE_FORMAT refuses '2020-01-31 01:00:00' with ORA-01861.
+    private func typedConverter(
+        keys: [String] = ["d"], rowMatchPolicy: RowMatchPolicy = .none
+    ) throws -> SQLRowToStatementConverter {
+        try SQLRowToStatementConverter(
+            tableName: "t", columns: ["d", "n", "x"], columnTypeNames: ["TIMESTAMP(0)", "NUMBER", nil],
+            primaryKeyColumns: keys, databaseType: .oracle, rowMatchPolicy: rowMatchPolicy,
+            dialect: Self.postgresDialect,
+            typedLiteral: { value, type in value.asText == "x" ? nil : "\(type)<\(value.asText ?? "")>" }
+        )
+    }
+
+    @Test("The driver writes each value for its column's type, in INSERT, SET and both kinds of WHERE")
+    func columnTypes() throws {
+        let stored: [PluginCellValue] = ["2020", "1", "a"]
+        #expect(try typedConverter().generateInserts(rows: plain([stored]))
+            == "INSERT INTO \"t\" (\"d\", \"n\", \"x\") VALUES (TIMESTAMP(0)<2020>, NUMBER<1>, 'a');")
+        #expect(try typedConverter().generateInserts(rows: plain([["x", nil, "a"]]))
+            == "INSERT INTO \"t\" (\"d\", \"n\", \"x\") VALUES ('x', NULL, 'a');")
+        #expect(try typedConverter().insertScript(rows: [stored], rowsPerStatement: 1)
+            == "INSERT INTO \"t\" (\"d\", \"n\", \"x\") VALUES (TIMESTAMP(0)<2020>, NUMBER<1>, 'a');")
+
+        let edited = SQLRowToStatementConverter.SourceRow(values: ["2021", "2", "a"], storedValues: stored)
+        #expect(try typedConverter().generateUpdates(rows: [edited])
+            == "UPDATE \"t\" SET \"d\" = TIMESTAMP(0)<2021>, \"n\" = NUMBER<2>, \"x\" = 'a' WHERE \"d\" = TIMESTAMP(0)<2020>;")
+        #expect(try typedConverter(keys: []).generateUpdates(rows: [edited]).hasSuffix(
+            "WHERE \"d\" = TIMESTAMP(0)<2020> AND \"n\" = NUMBER<1> AND \"x\" = 'a';"
+        ))
+    }
+
+    @Test("A value's own type counts before its column's, and a column matched as text is compared with text")
+    func columnTypesGiveWay() throws {
+        let own = SQLRowToStatementConverter.SourceRow(values: ["2020", "1", "a"], valueTypes: [0: "DATE"])
+        #expect(try typedConverter().generateInserts(rows: [own]).contains("VALUES (DATE<2020>, NUMBER<1>, 'a')"))
+        #expect(try typedConverter(keys: [], rowMatchPolicy: RowMatchPolicy(textColumns: ["n"]))
+            .generateUpdates(rows: plain([["2020", "1", "a"]]))
+            .hasSuffix("WHERE \"d\" = TIMESTAMP(0)<2020> AND CONCAT(\"n\") = '1' AND \"x\" = 'a';"))
     }
 }

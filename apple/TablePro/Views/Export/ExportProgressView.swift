@@ -16,13 +16,50 @@ struct ExportProgressSheet: View {
     }
 }
 
+// The export sheet's root while an offered format's plugin installs, in place of a panel on top of the sheet.
+struct PluginInstallProgressSheet: View {
+    @ObservedObject var install: PluginInstallRun
+
+    var body: some View {
+        DialogScaffold(String(localized: "Installing Plugin")) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(install.display.message)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                bar
+                    .accessibilityLabel(install.display.message)
+            }
+        } actions: {
+            Button(String(localized: "Cancel")) {
+                install.cancel()
+            }
+            .keyboardShortcut(.cancelAction)
+            .secondaryActionStyle()
+            .disabled(!install.canCancel)
+        }
+        .transferOutcomeSheet()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("plugin-install-progress")
+    }
+
+    @ViewBuilder
+    private var bar: some View {
+        if let fraction = install.display.fraction {
+            ProgressView(value: min(max(fraction, 0), 1))
+                .progressViewStyle(.linear)
+        } else {
+            ProgressView()
+                .progressViewStyle(.linear)
+        }
+    }
+}
+
 extension ExportState {
     // A streaming query has no current table, so it is named by the file it is written to.
     func transferProgress(fileName: String) -> TransferProgress {
         let subject = currentTable.isEmpty
             ? (fileName.isEmpty ? String(localized: "Query results") : fileName)
             : currentTable
-        let status = statusMessage.isEmpty ? estimateNote : statusMessage
         guard readsRows else {
             return TransferProgress(
                 job: .export,
@@ -30,7 +67,7 @@ extension ExportState {
                 completed: Int64(min(currentTableIndex, totalTables)),
                 total: Int64(totalTables),
                 unit: .objects,
-                note: status
+                note: statusMessage
             )
         }
         return TransferProgress(
@@ -41,7 +78,7 @@ extension ExportState {
             total: Int64(totalRows),
             unit: .rows,
             isEstimate: rowTotalIsEstimate,
-            note: status
+            note: statusMessage
         )
     }
 }

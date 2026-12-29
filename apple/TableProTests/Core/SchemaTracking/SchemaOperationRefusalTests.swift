@@ -72,6 +72,27 @@ struct SchemaOperationRefusalTests {
         return driver
     }
 
+    @Test("A foreign key and a new table are refused with the driver's own reason")
+    func foreignKeyAndNewTableAreAsked() throws {
+        let driver = RefusingDDLDriver()
+        driver.refuse = { operation in
+            switch operation {
+            case .addForeignKey(let key): "key \(key.name)"
+            case .createTable(let definition): "table \(definition.tableName)"
+            default: nil
+            }
+        }
+        let key = EditableForeignKeyDefinition(
+            id: UUID(), name: "FK_LONG", columns: ["a"], referencedTable: "p", referencedColumns: ["id"],
+            referencedSchema: nil, onDelete: .noAction, onUpdate: .noAction
+        )
+        #expect(SchemaOperationRefusal.reason(for: .addForeignKey(key), driver: driver) == "key FK_LONG")
+        #expect(SchemaOperationRefusal.reason(for: .modifyForeignKey(old: key, new: key), driver: driver) == "key FK_LONG")
+        #expect(SchemaOperationRefusal.reason(for: .deleteForeignKey(key), driver: driver) == nil)
+        let definition = PluginCreateTableDefinition(tableName: "T_LONG", columns: [])
+        #expect(SchemaOperationRefusal.reason(for: definition, driver: driver) == "table T_LONG")
+    }
+
     private func column(_ name: String, generated: Bool) -> EditableColumnDefinition {
         var column = EditableColumnDefinition.placeholder()
         column.name = name
@@ -148,9 +169,9 @@ struct SchemaOperationRefusalTests {
         #expect(refusal(of: .deleteIndex(index("ix_old", type: .btree)), driver: driver) == "drop ix_old")
     }
 
-    /// A replacement is a drop and an add, so an index the driver will not drop is refused for that,
-    /// ahead of the advice about replacing it. DynamoDB answered a local index's replacement with
-    /// "delete it and save", and the delete was then refused for a different reason.
+    // A replacement is a drop and an add, so an index the driver will not drop is refused for that,
+    // ahead of the advice about replacing it. DynamoDB answered a local index's replacement with
+    // "delete it and save", and the delete was then refused for a different reason.
     @Test("Replacing an index asks first whether the old one can be dropped")
     func replacementAsksTheDropFirst() {
         let driver = RefusingDDLDriver()
@@ -215,9 +236,9 @@ struct SchemaOperationRefusalTests {
         #expect(!askedAboutReplacement)
     }
 
-    /// Measured on MariaDB 13.0.2: with a column change in the same save the replacement splits,
-    /// `DROP INDEX PRIMARY` commits, `ADD UNIQUE INDEX PRIMARY` fails with ERROR 1280, and the table
-    /// is left with no key. The one-statement form fails the same way and keeps the key.
+    // Measured on MariaDB 13.0.2: with a column change in the same save the replacement splits,
+    // `DROP INDEX PRIMARY` commits, `ADD UNIQUE INDEX PRIMARY` fails with ERROR 1280, and the table
+    // is left with no key. The one-statement form fails the same way and keeps the key.
     @Test("A copy of MySQL's PRIMARY row put in place of the original is refused before anything runs")
     func mysqlPrimaryReplacementIsRefused() {
         let reason = "PRIMARY is the primary key's name, and no other index can take it."
@@ -286,6 +307,20 @@ struct SchemaOperationRefusalTests {
         #expect(SchemaOperationRefusal.operations(for: rewritten).isEmpty)
         #expect(SchemaOperationRefusal.operations(for: .addCheckConstraint(constraint("ck", "qty > 0"))).isEmpty)
         #expect(SchemaOperationRefusal.operations(for: .modifyPrimaryKey(old: ["a"], new: ["b"])).isEmpty)
+    }
+
+    @Test("A check the server does not enforce is refused when the change drops it and adds it back enforced")
+    func unenforcedCheckIsRefusedForADropAndAdd() {
+        var unenforced = constraint("ck_a", "qty > 0")
+        unenforced.isValidated = false
+        let driver = RefusingDDLDriver()
+        let rewritten = SchemaChange.modifyCheckConstraint(old: unenforced, new: constraint("ck_a", "qty > 1"))
+        // This driver has no rename, so a rename is a drop and an add as well.
+        let renamed = SchemaChange.modifyCheckConstraint(old: unenforced, new: constraint("ck_b", "qty > 0"))
+        let enforced = SchemaChange.modifyCheckConstraint(old: constraint("ck_a", "qty > 0"), new: constraint("ck_a", "qty > 1"))
+        #expect(refusal(of: rewritten, driver: driver)?.contains("ck_a") == true)
+        #expect(refusal(of: renamed, driver: driver)?.contains("ck_a") == true)
+        #expect(refusal(of: enforced, driver: driver) == nil)
     }
 
     @Test("A refusal is reported ahead of a change in the same save that the driver cannot generate")
@@ -383,8 +418,8 @@ struct SchemaOperationRefusalTests {
         }
     }
 
-    /// The server in front of the user, not the engine: MySQL before 8.0.16 answers `Query OK` to
-    /// an `ADD CONSTRAINT ... CHECK` and throws the clause away.
+    // The server in front of the user, not the engine: MySQL before 8.0.16 answers `Query OK` to
+    // an `ADD CONSTRAINT ... CHECK` and throws the clause away.
     @Test("A server with no check constraints refuses every check change at save time")
     func serverWithoutChecksRefusesCheckChanges() {
         let driver = legacyDriver()

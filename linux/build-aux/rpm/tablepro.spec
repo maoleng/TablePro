@@ -18,9 +18,17 @@
 %global _vpath_srcdir linux
 
 %bcond check 1
+# The terminal links libghostty-vt, which builds only with Zig 0.17: Zig
+# comes from the zig0.17 package in the COPR project @tablepro/zig and
+# libghostty-vt's tarballs from vendor/ghostty-vt (core ADR 0132, Linux ADR
+# 0056).
+%bcond terminal 1
+%if %{with terminal}
+%global terminal_env export ZIG=%{_bindir}/zig0.17 GHOSTTY_VT_SOURCES="$PWD/vendor/ghostty-vt"
+%endif
 
 Name:           tablepro
-Version:        0.1.0~beta.5
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Work with your databases
 # build-aux/update-third-party-licenses.sh writes this tag from the
@@ -32,6 +40,7 @@ License:        %{shrink:
     Apache-2.0 AND
     (Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR MIT) AND
     (Apache-2.0 OR BSD-2-Clause OR MIT) AND
+    (Apache-2.0 OR BSD-3-Clause) AND
     (Apache-2.0 OR BSL-1.0) AND
     (Apache-2.0 OR BSL-1.0 OR MIT) AND
     (Apache-2.0 OR GPL-2.0-or-later) AND
@@ -40,6 +49,8 @@ License:        %{shrink:
     (Apache-2.0 OR ISC OR MIT-0) AND
     (Apache-2.0 OR MIT) AND
     (Apache-2.0 OR MIT OR Zlib) AND
+    (Apache-2.0 OR UPL-1.0) AND
+    blessing AND
     BSD-2-Clause AND
     (BSD-2-Clause OR BSL-1.0) AND
     BSD-3-Clause AND
@@ -77,14 +88,13 @@ BuildRequires:  pkgconfig(gio-2.0) >= 2.88
 BuildRequires:  pkgconfig(gtk4) >= 4.22
 BuildRequires:  pkgconfig(libadwaita-1) >= 1.9
 BuildRequires:  pkgconfig(gtksourceview-5) >= 5.18
-# The SQLite driver and the query history link the system library
-# (sqlx's sqlite-unbundled) rather than a copy in the binary, so SQLite
-# security fixes arrive through Fedora's sqlite package.
-BuildRequires:  pkgconfig(sqlite3) >= 3.46
 BuildRequires:  pkgconfig(mit-krb5-gssapi)
 # glycin, which decodes a value's picture in a sandbox.
 BuildRequires:  pkgconfig(libseccomp)
 BuildRequires:  pkgconfig(lcms2)
+%if %{with terminal}
+BuildRequires:  zig0.17
+%endif
 %if %{with check}
 # The gtk suite opens windows on a display and owns D-Bus names, and the
 # catalogue test needs a real locale.
@@ -119,7 +129,9 @@ Suggests:       krb5-workstation
 
 # Fedora asks for a bundled() Provides for each library built from a copy
 # the package carries: DuckDB and AWS-LC have no Fedora package, and the
-# duckdb and aws-lc-sys crates build only their own copies.
+# duckdb and aws-lc-sys crates build only their own copies. SQLCipher
+# is built on that AWS-LC, and Fedora's sqlcipher package is older than
+# the version the app needs (core ADR 0150).
 # build-aux/update-third-party-licenses.sh writes these from build-aux/about/bundled.
 Provides:       bundled(aws-lc) = 5.7.0
 Provides:       bundled(jitterentropy) = 3.6.3
@@ -152,12 +164,21 @@ Provides:       bundled(vergesort)
 Provides:       bundled(yyjson) = 0.9.0
 Provides:       bundled(zstd) = 1.5.6
 Provides:       bundled(nanoarrow)
+Provides:       bundled(sqlcipher) = 4.22.0
+Provides:       bundled(sqlite) = 3.55.0
+# build-aux/update-third-party-licenses.sh writes these from the workspace crates in build-aux/about/bundled.
+%if %{with terminal}
+Provides:       bundled(libghostty-vt) = 1.1.0
+Provides:       bundled(highway) = 1.2.0
+Provides:       bundled(simdutf)
+Provides:       bundled(uucode) = 0.2.0
+%endif
 
 %description
-TablePro connects to PostgreSQL, MySQL, SQLite, DuckDB, SQL Server,
-ClickHouse, Cassandra, ScyllaDB, Redis and MongoDB. Browse tables, edit
-rows in place, run SQL with syntax highlighting, and reach servers behind
-an SSH bastion.
+TablePro connects to PostgreSQL, MySQL, SQLite, libSQL, DuckDB, SQL Server,
+Oracle, ClickHouse, Cassandra, ScyllaDB, Redis and MongoDB. Browse tables,
+edit rows in place, run SQL with syntax highlighting, and reach servers
+behind an SSH bastion.
 
 %prep
 %autosetup -n %{name}-%{version_no_tilde} -a1
@@ -180,9 +201,10 @@ export CARGO_BUILD_JOBS=%{_smp_build_ncpus}
 # Fedora's rustc runs out of 8 GB in the release profile's fat LTO link of
 # this binary; thin LTO fits a builder.
 export CARGO_PROFILE_RELEASE_LTO=thin
+%{?terminal_env}
 # A release's vendor tarball carries the PostHog key; without it the app
 # sends no usage data.
-%meson -Dprofile=default -Dkerberos=true -Dposthog_key="$(cat vendor/posthog-key 2>/dev/null)"
+%meson -Dprofile=default -Dkerberos=true -Dterminal=%{?with_terminal:true}%{!?with_terminal:false} -Dposthog_key="$(cat vendor/posthog-key 2>/dev/null)"
 %meson_build
 # cargo2rpm's own call behind %%cargo_license, on the two packages Meson
 # builds for this architecture. The macro covers every workspace member on
@@ -207,6 +229,7 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/app.tablepro.TablePro
 # meson test builds only what the tests depend on, not the binary.
 %set_build_flags
 export CARGO_BUILD_JOBS=%{_smp_build_ncpus}
+%{?terminal_env}
 # %%meson_test expands to lines of its own; shrink joins them to this one.
 # Fedora's xvfb-run screen is 640x480, which the app-scale-2 test halves
 # below the smallest screen the app supports; this is Debian's default.
@@ -231,6 +254,12 @@ export CARGO_BUILD_JOBS=%{_smp_build_ncpus}
 %{_metainfodir}/app.tablepro.TablePro.metainfo.xml
 
 %changelog
+* Mon Dec 21 2026 TablePro Authors <hello@tablepro.app> - 0.2.0-1
+- Terminal tabs in the package, SSH shells and security fixes
+
+* Tue Dec 15 2026 TablePro Authors <hello@tablepro.app> - 0.1.0-1
+- First release
+
 * Wed Nov 18 2026 TablePro Authors <hello@tablepro.app> - 0.1.0~beta.5-1
 - Fifth beta
 

@@ -6,9 +6,10 @@ import Testing
 @testable import TableProMobile
 
 struct SQLBuilderSingleRowLookupTests {
-    private func driver(backslashEscaping: Bool = false) -> MockDatabaseDriver {
+    private func driver(backslashEscaping: Bool = false, oracleRelease: OracleServerRelease? = nil) -> MockDatabaseDriver {
         let driver = MockDatabaseDriver()
         driver.usesBackslashEscaping = backslashEscaping
+        driver.oracleServerRelease = oracleRelease
         return driver
     }
 
@@ -17,17 +18,28 @@ struct SQLBuilderSingleRowLookupTests {
         schema: String? = nil,
         columns: [ColumnInfo] = [],
         type: DatabaseType = .postgresql,
-        backslashEscaping: Bool = false
+        backslashEscaping: Bool = false,
+        oracleRelease: OracleServerRelease? = nil
     ) -> String {
         SQLBuilder.buildSingleRowLookup(
             table: "parent", schema: schema, key: key, columns: columns,
-            type: type, driver: driver(backslashEscaping: backslashEscaping)
+            type: type, driver: driver(backslashEscaping: backslashEscaping, oracleRelease: oracleRelease)
         )
     }
 
     @Test("A plain value reads as one statement against the named column")
     func plainValue() {
         #expect(lookup([("code", "abc")]) == "SELECT * FROM \"parent\" WHERE \"code\" = 'abc' LIMIT 1 OFFSET 0")
+    }
+
+    @Test("The row is read with its invisible columns")
+    func invisibleColumnsAreRead() {
+        let columns = [
+            ColumnInfo(name: "code", typeName: "varchar(9)", ordinalPosition: 0),
+            ColumnInfo(name: "note", typeName: "text", ordinalPosition: 1, isInvisible: true)
+        ]
+        #expect(lookup([("code", "abc")], columns: columns, type: .mysql)
+            == "SELECT `code`, `note` FROM `parent` WHERE `code` = 'abc' LIMIT 1 OFFSET 0")
     }
 
     @Test("A composite key matches every pair, so another tenant's row cannot answer")
@@ -58,12 +70,26 @@ struct SQLBuilderSingleRowLookupTests {
     }
 
     // SQL Server and Oracle reject `LIMIT`, and the failure reads exactly like a key with no matching row.
-    @Test("An OFFSET/FETCH engine gets its own clause")
-    func offsetFetchEngines() {
-        for type in [DatabaseType.mssql, .oracle] {
-            let sql = lookup([("code", "abc")], type: type)
-            #expect(sql.contains("OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY"))
-            #expect(!sql.contains("LIMIT"))
+    @Test("SQL Server gets its OFFSET/FETCH clause")
+    func sqlServerOffsetFetch() {
+        let sql = lookup([("code", "abc")], type: .mssql)
+        #expect(sql.contains("OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY"))
+        #expect(!sql.contains("LIMIT"))
+    }
+
+    @Test("Oracle 12c and later get the row limiting clause the driver's release takes")
+    func oracle12cFetchFirst() {
+        let sql = lookup([("code", "abc")], type: .oracle, oracleRelease: OracleServerRelease(major: 19, update: 22))
+        #expect(sql == "SELECT * FROM \"parent\" WHERE \"code\" = 'abc' FETCH FIRST 1 ROWS ONLY")
+    }
+
+    // The 12c clause on 11g is ORA-00933, which the preview showed as a failed read for every referenced row.
+    @Test("Oracle 11g and a driver that reported no release get ROWNUM")
+    func oracle11gRownum() {
+        for release in [OracleServerRelease(major: 11, update: 2), nil] {
+            let sql = lookup([("code", "abc")], type: .oracle, oracleRelease: release)
+            #expect(sql == "SELECT * FROM (SELECT * FROM \"parent\" WHERE \"code\" = 'abc') WHERE ROWNUM <= 1")
+            #expect(!sql.contains("FETCH"))
         }
     }
 
@@ -212,6 +238,25 @@ struct SQLBuilderSingleRowLookupTests {
         #expect(SQLBuilder.buildDelete(
             table: "t", schema: "dbo", type: .mssql, driver: sqlDriver, primaryKeys: [("k", "5")], columns: number
         ) == "DELETE FROM [dbo].[t] WHERE [k] = 5")
+    }
+
+    @Test("A SQL Server sql_variant edit keeps the type the row holds, and its SET options stay in its own scope")
+    func sqlServerVariantEdit() {
+        let sqlDriver = MSSQLDriver(connection: DatabaseConnection(name: "test", type: .mssql), password: nil)
+        let columns = [ColumnInfo(name: "id", typeName: "int"), ColumnInfo(name: "v", typeName: "sql_variant")]
+        func update(_ value: String?) -> String {
+            SQLBuilder.buildUpdate(
+                table: "t", schema: "dbo", type: .mssql, driver: sqlDriver,
+                changes: [("v", value)], primaryKeys: [("id", "5")], columns: columns
+            )
+        }
+        let edit = update("42")
+        #expect(edit.hasPrefix("EXEC sp_executesql N'SET NOCOUNT ON; DECLARE @__tablepro_input1 NVARCHAR(4000) = N''42''"))
+        #expect(edit.contains("SQL_VARIANT_PROPERTY([v], ''BaseType'')"))
+        #expect(edit.hasSuffix(
+            "SET NOCOUNT OFF; UPDATE [dbo].[t] SET [v] = @__tablepro_variant1 WHERE [id] = 5'"
+        ))
+        #expect(update(nil) == "UPDATE [dbo].[t] SET [v] = NULL WHERE [id] = 5")
     }
 
     // A foreign key's `abc` refers to a parent `ABC` under a case-insensitive collation.

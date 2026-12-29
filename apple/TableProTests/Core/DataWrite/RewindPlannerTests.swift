@@ -18,6 +18,12 @@ struct RewindPlannerTests {
         pagination: .offset,
         dialectQuote: SQLEscaping.quoteIdentifier
     )
+    private let postgresQueryBuilder = TableQueryBuilder(
+        databaseType: .postgresql,
+        dialect: PluginManager.shared.sqlDialect(for: .postgresql),
+        pagination: .offset,
+        dialectQuote: SQLEscaping.quoteIdentifier
+    )
 
     private func operation(
         kind: RowWriteKind,
@@ -38,16 +44,24 @@ struct RewindPlannerTests {
         )
     }
 
-    private func planner(operations: [RowWriteOperation], writtenThroughView: Bool? = nil) -> RewindPlanner {
+    private func planner(
+        operations: [RowWriteOperation],
+        writtenThroughView: Bool? = nil,
+        databaseType: DatabaseType = .sqlite,
+        columnTypeNames: [String: String]? = nil,
+        rowMatchPolicy: RowMatchPolicy = .none,
+        queryBuilder: TableQueryBuilder? = nil
+    ) -> RewindPlanner {
         let record = RewindRecord(
             id: UUID(),
             historyId: nil,
             connectionId: UUID(),
-            databaseType: .sqlite,
+            databaseType: databaseType,
             target: target,
             capturedAt: Date(timeIntervalSince1970: 0),
             generatedColumns: [],
             identityColumns: [],
+            columnTypeNames: columnTypeNames,
             operations: operations,
             writtenThroughView: writtenThroughView
         )
@@ -58,10 +72,11 @@ struct RewindPlannerTests {
                 schemaName: nil,
                 columns: columns,
                 primaryKeyColumns: ["id"],
+                rowMatchPolicy: rowMatchPolicy,
                 databaseType: .sqlite,
                 pluginDriver: nil
             ),
-            queryBuilder: sqliteQueryBuilder
+            queryBuilder: queryBuilder ?? sqliteQueryBuilder
         )
     }
 
@@ -76,6 +91,20 @@ struct RewindPlannerTests {
 
         #expect(plan.rows.map { $0.outcome } == [.notReversible(.deletedThroughView), .willRestore])
         #expect(plan.record.reversibleOperations.map { $0.kind } == [.update])
+    }
+
+    @Test("A row SQL Server read with U+FFFD is not restored, while other engines restore U+FFFD as text")
+    func unreadableTextIsRefused() throws {
+        let update = operation(
+            kind: .update, preImage: ["8", "Ren\u{FFFD}"], postImage: ["8", "Grace"], writtenColumns: ["name"]
+        )
+        let delete = operation(kind: .delete, preImage: ["7", "Ada\u{FFFD}"], postImage: nil, writtenColumns: columns)
+        let current = [RewindCurrentRow(values: ["8", "Grace"])]
+
+        let refused = try planner(operations: [update, delete], databaseType: .mssql).plan(currentRows: current)
+        #expect(refused.rows.map { $0.outcome } == [.notReversible(.unreadableText), .notReversible(.unreadableText)])
+        let kept = try planner(operations: [update, delete]).plan(currentRows: current)
+        #expect(kept.rows.map { $0.outcome } == [.willRestore, .willRestore])
     }
 
     @Test("A record written through a view stores no refusal an older build cannot read")
@@ -299,6 +328,66 @@ struct RewindPlannerTests {
         #expect(queries.count == 1)
         #expect(queries.first?.contains("SELECT \"id\", \"name\"") == true)
         #expect(queries.first?.contains("SELECT *") == false)
+    }
+
+    @Test("A text key that reads as a number is written as text, before the restore and inside it")
+    func textKeyThatReadsAsANumberIsQuoted() throws {
+        let edited = operation(
+            kind: .update, preImage: ["1001", "Ada"], postImage: ["1001", "Grace"], writtenColumns: ["name"]
+        )
+        func queries(keyType: String) throws -> [String] {
+            let rewind = planner(
+                operations: [edited], databaseType: .postgresql, columnTypeNames: ["id": keyType, "name": "text"],
+                queryBuilder: postgresQueryBuilder
+            )
+            let plan = try rewind.plan(currentRows: [RewindCurrentRow(values: ["1001", "Grace"])])
+            return rewind.readQueries() + plan.lookups.compactMap { $0?.query.sql }
+        }
+
+        let text = try queries(keyType: "character varying(20)")
+        #expect(text.count == 2)
+        #expect(text.allSatisfy { $0.contains("\"id\" = '1001'") })
+
+        let number = try queries(keyType: "integer")
+        #expect(number.count == 2)
+        #expect(number.allSatisfy { $0.contains("\"id\" = 1001") })
+    }
+
+    @Test("A composite key is typed column by column, and one with no recorded type is read as before")
+    func compositeKeyIsTypedByColumn() throws {
+        let target = target
+        let columns = ["name", "code", "part"]
+        let edited = RowWriteOperation(
+            kind: .update, target: target, columns: columns, primaryKeyColumns: ["code", "part"],
+            preImage: ["Ada", "007", "3"], postImage: ["Grace", "007", "3"], writtenColumns: ["name"], refusal: nil
+        )
+        let planner = RewindPlanner(
+            record: RewindRecord(
+                id: UUID(), historyId: nil, connectionId: UUID(), databaseType: .postgresql,
+                target: target, capturedAt: Date(timeIntervalSince1970: 0), generatedColumns: [], identityColumns: [],
+                columnTypeNames: ["name": "integer", "code": "text"], operations: [edited]
+            ),
+            factory: RowChangeStatementFactory(
+                tableName: target.table, schemaName: nil, columns: columns, primaryKeyColumns: ["code", "part"],
+                databaseType: .postgresql, pluginDriver: nil
+            ),
+            queryBuilder: postgresQueryBuilder
+        )
+
+        let query = try #require(planner.readQueries().first)
+        #expect(query.contains("SELECT \"name\", \"code\", \"part\""))
+        #expect(query.contains("\"code\" = '007' AND \"part\" = 3"))
+    }
+
+    @Test("A FLOAT key is looked up and restored by the double the server compares, and its image is not")
+    func floatKeyIsMatchedByItsDouble() throws {
+        let edited = operation(kind: .update, preImage: ["0.3", "Ada"], postImage: ["0.3", "Grace"], writtenColumns: ["name"])
+        let rewind = planner(operations: [edited], rowMatchPolicy: RowMatchPolicy(floatColumns: ["id"]))
+
+        #expect(rewind.readQueries().first?.contains("0.30000001192092896") == true)
+        let plan = try rewind.plan(currentRows: [RewindCurrentRow(values: ["0.3", "Grace"])])
+        #expect(plan.rows.map { $0.outcome } == [.willRestore])
+        #expect(plan.statements.first?.parameters.compactMap { $0 as? String }.contains("0.30000001192092896") == true)
     }
 
     @Test("An edit that changed the key is read and restored under the key the save gave it")

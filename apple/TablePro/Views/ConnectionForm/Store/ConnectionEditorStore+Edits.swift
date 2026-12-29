@@ -32,9 +32,9 @@ extension ConnectionEditorStore {
     func confirmPendingRetype() {
         guard let proposal = pendingRetype else { return }
         pendingRetype = nil
-        if let pending = pendingPastedURL {
+        if let parsed = pendingPastedURL {
             pendingPastedURL = nil
-            applyPasted(pending.parsed, snapshot: pending.snapshot, retypeTo: proposal.to)
+            applyPasted(parsed, retypeTo: proposal.to)
             return
         }
         retype(to: proposal.to)
@@ -141,8 +141,8 @@ extension ConnectionEditorStore {
         return id
     }
 
-    func removeJumpHost(id: UUID) {
-        update { $0.removeJumpHost(id: id) }
+    func removeJumpHosts(_ ids: Set<UUID>) {
+        update { $0.removeJumpHosts(ids) }
     }
 
     func updateJumpHost(_ jumpHost: SSHJumpHost) {
@@ -189,15 +189,41 @@ extension ConnectionEditorStore {
         )
     }
 
-    func presentSaveCredentialsAsProfile() {
-        guard !draft.credentials.usesProfile, hasPromotableCredentials else { return }
-        credentialProfileToSave = credentialProfileFromCurrentCredentials()
+    func presentCredentialProfileCreation() {
+        profilePage = .newCredential
     }
 
+    func presentCredentialProfileEditing() {
+        guard let profile = selectedCredentialProfile else { return }
+        profilePage = .editCredential(profile)
+    }
+
+    func presentSaveCredentialsAsProfile() {
+        guard !draft.credentials.usesProfile, hasPromotableCredentials else { return }
+        profilePage = .saveCredential(credentialProfileFromCurrentCredentials())
+    }
+
+    // A profile made here is linked at once; an edited one already is.
     func didSaveCredentialProfile(_ profile: CredentialProfile) {
-        credentialProfileToSave = nil
+        let page = profilePage
+        profilePage = nil
         refreshContext()
+        if case .editCredential = page { return }
         setCredentialMode(.profile(id: profile.id))
+    }
+
+    func didDeleteCredentialProfile() {
+        profilePage = nil
+        refreshContext()
+    }
+
+    // Left without a save: a move that came while an SSH profile was open is checked now.
+    func closeProfilePage() {
+        guard let page = profilePage else { return }
+        profilePage = nil
+        if page.isSSH {
+            clearSecretsReadingAsMissing()
+        }
     }
 
     var selectedSSHProfile: SSHProfile? {
@@ -231,39 +257,46 @@ extension ConnectionEditorStore {
     }
 
     func presentSSHProfileCreation() {
-        sshProfileSheet = .create
+        profilePage = .newSSH
     }
 
     func presentSSHProfileEditing() {
         guard let profile = selectedSSHProfile else { return }
-        sshProfileSheet = .edit(profile)
+        profilePage = .editSSH(profile)
     }
 
     func presentSaveSSHAsProfile() {
         guard canSaveSSHAsProfile else { return }
-        sshProfileSheet = .saveCurrent(sshProfileFromInline())
+        profilePage = .saveSSH(sshProfileFromInline())
     }
 
-    // A profile saved from the inline values is linked at once; a create or an edit only refreshes the list.
+    // A profile saved from the inline values is linked at once; a create only refreshes the list.
     func didSaveSSHProfile(_ profile: SSHProfile) {
-        let linksSaved: Bool
-        if case .saveCurrent = sshProfileSheet { linksSaved = true } else { linksSaved = false }
-        sshProfileSheet = nil
+        let page = profilePage
+        profilePage = nil
+        if case .editSSH = page {
+            renewSecretReadings()
+        }
         refreshContext()
-        if linksSaved {
+        if case .saveSSH = page {
             selectSSHProfile(profile.id)
         }
     }
 
     func didDeleteSSHProfile() {
-        sshProfileSheet = nil
+        profilePage = nil
+        renewSecretReadings()
         refreshContext()
     }
 
     // MARK: - Derived values for rows
 
     var availableTransports: [ConnectionTunnelKind?] {
-        ConnectionEditorEngine.availableTransports(draft, traits)
+        ConnectionEditorEngine.availableTransports(draft, traits, context)
+    }
+
+    var offeredTunnelMethods: [TunnelCommandMethod] {
+        ConnectionEditorEngine.offeredTunnelMethods(context)
     }
 
     var offeredSSLModes: [SSLMode] {

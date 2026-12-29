@@ -60,30 +60,31 @@ final class WelcomeConnectionListUITests: UITestCase {
         XCTAssertTrue(alpha.waitToExist(timeout: 15))
 
         let toolbar = welcome.toolbars.firstMatch
-        XCTAssertTrue(toolbar.buttons["New Connection"].waitToExist(timeout: 5), "The toolbar must offer New Connection")
-        XCTAssertTrue(toolbar.buttons["New Group"].exists, "The toolbar must offer New Group")
-        let viewOptions = toolbar.descendants(matching: .any).matching(identifier: "View Options").firstMatch
-        XCTAssertTrue(waitUntilHittable(viewOptions, timeout: 5), "The toolbar must offer View Options")
+        let sortBy = toolbar.descendants(matching: .any).matching(identifier: "Sort By").firstMatch
+        let tags = toolbar.descendants(matching: .any).matching(identifier: "Tags").firstMatch
+        XCTAssertTrue(waitUntilHittable(sortBy, timeout: 5), "The toolbar must offer Sort By")
+        XCTAssertTrue(waitUntilHittable(tags, timeout: 5), "The toolbar must offer Tags")
 
-        viewOptions.click()
+        sortBy.click()
         // View > Sort Connections By holds a closed copy of the item, so only the open menu's copy is hittable.
         XCTAssertTrue(
             waitForPredicate(timeout: 5) { self.contextMenuItem("Database Type", in: app).isHittable },
-            "View Options must list the sort orders"
+            "Sort By must list the sort orders"
         )
-        let production = contextMenuItem("production", in: app)
-        XCTAssertTrue(waitUntilHittable(production, timeout: 5), "View Options must list the tags in use")
-        production.click()
+        app.typeKey(.escape, modifierFlags: [])
 
-        let bar = welcome.descendants(matching: .any).matching(identifier: "welcome-tag-filter-bar").firstMatch
-        XCTAssertTrue(bar.waitToExist(timeout: 5), "A tag filter must show the filter bar")
+        tags.click()
+        let production = contextMenuItem("production", in: app)
+        XCTAssertTrue(waitUntilHittable(production, timeout: 5), "Tags must list the tags in use")
+        production.click()
         XCTAssertTrue(waitForPredicate(timeout: 5) { !alpha.exists }, "The tag filter must hide untagged rows")
         XCTAssertTrue(charlie.exists)
-        // A toggle button reads as a checkbox to accessibility.
-        let barTag = bar.checkBoxes["production"]
-        XCTAssertTrue(waitUntilHittable(barTag, timeout: 5))
-        barTag.click()
-        XCTAssertTrue(waitForPredicate(timeout: 5) { !bar.exists && alpha.exists }, "Clicking the tag must stop filtering")
+
+        tags.click()
+        let clear = contextMenuItem("Clear Filters", in: app)
+        XCTAssertTrue(waitUntilHittable(clear, timeout: 5), "An active tag filter must offer Clear Filters")
+        clear.click()
+        XCTAssertTrue(waitForPredicate(timeout: 5) { alpha.exists }, "Clear Filters must stop filtering")
 
         app.typeShortcut(.find)
         let search = welcome.searchFields["welcome-toolbar-search"]
@@ -102,6 +103,31 @@ final class WelcomeConnectionListUITests: UITestCase {
         )
     }
 
+    // XCUITest cannot send Show Menu, so the keyboard's menu key stands in: AppKit opens both through
+    // `showContextMenuForSelection(_:)`, at the selected row.
+    func testTheMenuKeyOpensTheSelectedConnectionsMenu() throws {
+        try seedSQLiteSession([ConnectionSeed(name: "alpha-staging", tabs: [], isOpen: false)])
+        let app = try launchApp(arguments: projectArguments(named: "Billing"))
+        let welcome = welcomeWindow(in: app)
+        XCTAssertTrue(welcome.waitToExist(timeout: 15))
+        let list = welcomeConnectionList(in: welcome)
+        let row = welcomeConnectionRow(named: "alpha-staging", in: list)
+        XCTAssertTrue(waitUntilHittable(row, timeout: 15))
+        row.click()
+        XCTAssertTrue(
+            waitForPredicate(timeout: 5) { self.holdsKeyboardFocus(list) && row.isSelected },
+            "A click must select the row and give the list the keyboard"
+        )
+
+        app.typeKey(.return, modifierFlags: .control)
+
+        let move = contextMenuItem("Move to Project", in: app)
+        XCTAssertTrue(waitUntilHittable(move, timeout: 5), "Control-Return must open the selected connection's menu")
+        XCTAssertTrue(contextMenuItem("Rename", in: app).isHittable, "The menu must be the connection's, with Rename")
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(waitForPredicate(timeout: 5) { !move.isHittable }, "Escape must close the menu")
+    }
+
     func testReturnOnASelectedConnectionOpensIt() throws {
         try seedSQLiteSession([ConnectionSeed(name: "alpha-staging", tabs: [], isOpen: false)])
         let app = try launchApp()
@@ -116,5 +142,12 @@ final class WelcomeConnectionListUITests: UITestCase {
         app.typeKey(.return, modifierFlags: [])
 
         XCTAssertTrue(mainWindow(in: app).waitToExist(timeout: 30), "Return must open the selected connection")
+    }
+
+    // Move to Project is offered only once a project exists.
+    private func projectArguments(named name: String) -> [String] {
+        let projects = #"[{"id":"\#(UUID().uuidString)","name":"\#(name)","sortOrder":0}]"#
+        let hex = Data(projects.utf8).map { String(format: "%02x", $0) }.joined()
+        return ["-com.TablePro.projects", "<\(hex)>"]
     }
 }

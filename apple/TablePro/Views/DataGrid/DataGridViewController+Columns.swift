@@ -85,6 +85,9 @@ extension DataGridViewController {
         frozen.forgetColumns(except: Set(frozenColumns.map(\.id)))
         applyRowNumberWidth()
         container.frozenPaneWidth = desired.isEmpty ? 0 : frozen.columnsWidth
+        if !wasRebuilding {
+            syncSortIndicators()
+        }
     }
 
     func resolveEffectiveFrozenCount() -> Int {
@@ -190,7 +193,7 @@ extension DataGridViewController {
 
     @discardableResult
     private func sizeRowNumberColumns() -> Bool {
-        let maxNumber = max((model.dataSource?.gridRowNumberOffset ?? 0) + model.rowCount, 1)
+        let maxNumber = max(model.rowNumberCeiling, 1)
         let font = ThemeEngine.shared.dataGridFonts.rowNumber
         let textWidth = (String(maxNumber) as NSString).size(withAttributes: [.font: font]).width
         let measured = ceil(textWidth) + 2 * DataGridMetrics.cellHorizontalInset + DataGridMetrics.rowNumberHeaderPadding

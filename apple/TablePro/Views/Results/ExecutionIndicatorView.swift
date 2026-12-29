@@ -4,11 +4,13 @@ import TableProUtilities
 
 struct ExecutionIndicatorView: View {
     @ObservedObject private var keyboard = AppSettingsManager.shared.keyboardSlice
-    // Held back as a whole, Stop included, so a query too fast to report leaves the previous duration standing.
+    // Held back as a whole, any Stop included, so a query too fast to report leaves the previous duration standing.
     let report: ExecutionSlot.Report
     let isExecuting: Bool
+    var startedAt: ContinuousClock.Instant?
     // False while a batch's commit is on the wire: a cancel then cannot reach the server.
     var canStop = true
+    // Nil where the toolbar already has Stop.
     var onCancel: (() -> Void)?
 
     @State private var showsBreakdown = false
@@ -23,33 +25,32 @@ struct ExecutionIndicatorView: View {
         """)
 
     // From the user's own binding, so the hint never names a key nobody bound (#2185).
-    private var cancelHint: String {
-        keyboard.value.shortcutHint(String(localized: "Cancel Query"), for: .cancelQuery)
+    private var stopHint: String {
+        keyboard.value.shortcutHint(String(localized: "Stop"), for: .cancelQuery)
+    }
+
+    private var stop: StatusLine.Cancel? {
+        onCancel.map { onCancel in
+            StatusLine.Cancel(
+                title: String(localized: "Stop"),
+                help: canStop ? stopHint : String(localized: "The batch is committing and cannot be stopped."),
+                isEnabled: canStop,
+                identifier: "execution-stop",
+                perform: { onCancel() }
+            )
+        }
     }
 
     var body: some View {
         HStack(spacing: 4) {
             switch report {
             case .running:
-                ProgressView()
-                    .controlSize(.small)
-                    .accessibilityLabel(String(localized: "Query executing"))
-                    .accessibilityIdentifier("execution-indicator")
-                Text("Executing…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button {
-                    onCancel?()
-                } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .controlSize(.small)
-                .disabled(!canStop)
-                .accessibilityIdentifier("execution-stop")
-                .accessibilityLabel(String(localized: "Cancel Query"))
-                .help(canStop ? cancelHint : String(localized: "The batch is committing and cannot be stopped."))
+                StatusLine(
+                    String(localized: "Running"),
+                    since: startedAt,
+                    identifier: "execution-indicator",
+                    cancel: stop
+                )
             case let .lastRun(timing):
                 durationReadout(timing)
             }

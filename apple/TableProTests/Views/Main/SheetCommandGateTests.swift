@@ -59,11 +59,9 @@ struct SheetCommandGateTests {
     private static func toolbarContext(isPresentingSheet: Bool) -> ToolbarContext {
         ToolbarContext(
             tabKind: .table,
-            pane: .content,
             isConnected: true,
             hasSelectedWorkspace: true,
             pendingChange: .data,
-            hasDataPendingChanges: true,
             canRestorePreviousValues: true,
             supportsImport: true,
             isPresentingSheet: isPresentingSheet
@@ -72,7 +70,6 @@ struct SheetCommandGateTests {
 
     private static let menuAndToolbarTwins: [(selector: Selector, item: NSToolbarItem.Identifier)] = [
         (#selector(MainSplitViewController.saveDocument(_:)), MainWindowToolbar.saveChanges),
-        (#selector(MainSplitViewController.previewSQL(_:)), MainWindowToolbar.previewSQL),
         (#selector(MainSplitViewController.exportTables(_:)), MainWindowToolbar.exportTables),
         (#selector(MainSplitViewController.importData(_:)), MainWindowToolbar.importTables),
         (#selector(MainSplitViewController.restorePreviousValues(_:)), MainWindowToolbar.restorePreviousValues),
@@ -166,16 +163,13 @@ struct SheetCommandGateTests {
         #expect(!MainSplitViewController.isEnabled(selector, context: Self.menuContext(isPresentingSheet: true)))
     }
 
-    @Test("Disconnect dims under a sheet in Browse and Agent mode")
+    @Test("Disconnect dims under a sheet")
     func disconnectMenuItem() {
         let selector = #selector(MainSplitViewController.requestDisconnect)
-        for agentMode in [false, true] {
-            var context = Self.menuContext(isPresentingSheet: false)
-            context.isAgentMode = agentMode
-            #expect(MainSplitViewController.isEnabled(selector, context: context))
-            context.isPresentingSheet = true
-            #expect(!MainSplitViewController.isEnabled(selector, context: context))
-        }
+        var context = Self.menuContext(isPresentingSheet: false)
+        #expect(MainSplitViewController.isEnabled(selector, context: context))
+        context.isPresentingSheet = true
+        #expect(!MainSplitViewController.isEnabled(selector, context: context))
     }
 
     @Test("Every sheet command is one the window validates, so a sheet dims each of them")
@@ -235,6 +229,13 @@ struct SheetCommandGateTests {
                 #expect(toolbar == menu, "\(twin.item.rawValue) answered \(toolbar), its menu twin \(menu)")
             }
         }
+    }
+
+    @Test("Review Changes, which only the menu bar offers, dims under a sheet")
+    func reviewChangesDims() {
+        let selector = #selector(MainSplitViewController.previewSQL(_:))
+        #expect(MainSplitViewController.isEnabled(selector, context: Self.menuContext(isPresentingSheet: false)))
+        #expect(!MainSplitViewController.isEnabled(selector, context: Self.menuContext(isPresentingSheet: true)))
     }
 
     // MARK: - The command itself

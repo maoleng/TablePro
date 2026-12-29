@@ -1,14 +1,14 @@
 mod account_page;
+mod account_server;
 pub(crate) mod account_view;
 mod ai_page;
-mod data_browser_group;
 mod device_limit_dialog;
 mod editor_page;
 mod general_page;
 mod grid_page;
 mod history_group;
 mod imp;
-mod mcp_page;
+mod mcp_group;
 
 use std::rc::Rc;
 
@@ -27,7 +27,7 @@ use crate::ui::file_reveal::FileRevealer;
 
 #[cfg(test)]
 pub(super) use self::{
-    data_browser_group::DataBrowserGroup, editor_page::EditorPage, general_page::GeneralPage, grid_page::GridPage,
+    ai_page::AiPage, editor_page::EditorPage, general_page::GeneralPage, grid_page::GridPage,
     history_group::HistoryGroup,
 };
 
@@ -54,6 +54,7 @@ impl PreferencesDialog {
         ai: AiService,
         account: AccountHandle,
         telemetry: crate::services::telemetry::Telemetry,
+        policy: tokio::sync::watch::Receiver<tablepro_account::ManagedPolicy>,
     ) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
@@ -63,20 +64,14 @@ impl PreferencesDialog {
             storage,
             history,
             tasks,
-            revealer.clone(),
+            revealer,
             telemetry.has_project_key(),
+            policy,
         );
         imp.grid_page.bind(settings);
-        imp.editor_page.bind(
-            settings,
-            editor_page::SnippetsFolder {
-                folder: storage.paths().snippets_dir(),
-                tasks: tasks.clone(),
-                opener: revealer,
-            },
-        );
-        imp.mcp_page.bind(settings, mcp);
+        imp.editor_page.bind(settings);
         imp.ai_page.bind(ai);
+        imp.ai_page.mcp_group().bind(settings, mcp);
         imp.account_page.bind(account, tasks.clone(), telemetry.clone());
         let shown_in = dialog.downgrade();
         imp.account_page.connect_toast(move |_, toast| {
@@ -91,13 +86,7 @@ impl PreferencesDialog {
             }
         });
         let shown_in = dialog.downgrade();
-        imp.editor_page.connect_toast(move |_, toast| {
-            if let Some(dialog) = shown_in.upgrade() {
-                dialog.add_toast(toast.clone());
-            }
-        });
-        let shown_in = dialog.downgrade();
-        imp.mcp_page.connect_toast(move |_, toast| {
+        imp.ai_page.mcp_group().connect_toast(move |_, toast| {
             if let Some(dialog) = shown_in.upgrade() {
                 dialog.add_toast(toast.clone());
             }
@@ -161,18 +150,18 @@ mod tests {
             AiService::new(settings.get().clone(), tasks.clone(), None),
             crate::services::account_service::AccountService::signed_out().handle(),
             crate::services::telemetry::Telemetry::default(),
+            tokio::sync::watch::channel(tablepro_account::ManagedPolicy::default()).1,
         )
     }
 
     // Pages are not in the widget tree until the dialog is presented.
-    fn pages(dialog: &PreferencesDialog) -> [adw::PreferencesPage; 6] {
+    fn pages(dialog: &PreferencesDialog) -> [adw::PreferencesPage; 5] {
         let imp = dialog.imp();
         [
             imp.general_page.get().upcast(),
             imp.grid_page.get().upcast(),
             imp.editor_page.get().upcast(),
             imp.ai_page.get().upcast(),
-            imp.mcp_page.get().upcast(),
             imp.account_page.get().upcast(),
         ]
     }
@@ -189,13 +178,12 @@ mod tests {
             test_history(&root, &runtime.tasks()),
             &runtime.tasks(),
         );
-        let [general, grid, editor, ai, mcp, account] = pages(&dialog);
+        let [general, grid, editor, ai, account] = pages(&dialog);
 
         assert_eq!(general.title(), "General");
         assert_eq!(grid.title(), "Data Grid");
         assert_eq!(editor.title(), "Editor");
         assert_eq!(ai.title(), "AI");
-        assert_eq!(mcp.title(), "MCP");
         assert_eq!(account.title(), "Account");
         assert_eq!(dialog.visible_page().as_ref(), Some(&general));
         dialog.set_visible_page(&editor);
@@ -203,6 +191,30 @@ mod tests {
             dialog.visible_page().as_ref(),
             Some(&editor),
             "the Editor page is not in the dialog"
+        );
+    }
+
+    #[gtk4::test]
+    fn the_mcp_server_is_set_up_on_the_ai_page() {
+        let settings = MemorySettings::new();
+        let runtime = test_runtime();
+        let storage = test_storage(&runtime.tasks());
+        let root = tempfile::tempdir().expect("tempdir");
+        let dialog = new_dialog(
+            &settings,
+            &storage,
+            test_history(&root, &runtime.tasks()),
+            &runtime.tasks(),
+        );
+        let titles: Vec<String> = descendants(&dialog.imp().ai_page.get())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<adw::PreferencesGroup>().ok())
+            .map(|group| group.title().to_string())
+            .collect();
+
+        assert!(
+            titles.ends_with(&["MCP Server", "MCP Client Setup", "MCP Clients"].map(str::to_owned)),
+            "{titles:?}"
         );
     }
 
@@ -361,13 +373,15 @@ mod tests {
 
     fn record_one(runtime: &crate::runtime::AppRuntime, history: &tablepro_storage::QueryHistory) {
         let entry = tablepro_storage::query_history::NewEntry {
+            record_id: uuid::Uuid::new_v4(),
             query: "SELECT 1".to_owned(),
             driver_id: "postgres".to_owned(),
             connection_id: uuid::Uuid::new_v4(),
             connection_name: "local".to_owned(),
             executed_at: std::time::SystemTime::now(),
-            duration_ms: Some(1),
+            duration_us: Some(1),
             rows_affected: Some(0),
+            details: Default::default(),
             outcome: tablepro_storage::query_history::Outcome::Success,
         };
         block_on(runtime, history.record(entry)).expect("record");

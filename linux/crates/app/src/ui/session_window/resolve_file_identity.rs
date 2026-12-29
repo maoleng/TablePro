@@ -36,6 +36,7 @@ pub(crate) fn file_request(
         .map_or_else(|| identity.uri.clone(), |name| name.to_string_lossy().into_owned());
     let endpoint = FileEndpoint::open_existing(path).map_err(DriverError::from)?;
     let mut request = ConnectRequest {
+        connect_timeout: None,
         metadata: ConnectionMetadata {
             // Saved queries must remain attached when the same file is opened again.
             id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, identity.uri.as_bytes()),
@@ -45,7 +46,7 @@ pub(crate) fn file_request(
         driver,
         target: RequestTarget::File(endpoint),
         workspace_settings: WorkspaceSettings::workspace(false),
-        safe_mode: SafeModeLevel::Off,
+        safe_mode: SafeModeLevel::Silent,
     };
     if read_only {
         request.open_read_only();

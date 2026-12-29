@@ -10,8 +10,20 @@ use std::sync::Arc;
 use secrecy::SecretString;
 use tablepro_ffi::{
     Core, DatabaseSession, FileOpenRequest, HistoryOutcomeTag, HistoryRun, HostConfig, HostSecretError, HostSecrets,
-    SecretItemTag, SecretKindTag,
+    ProfileKindTag, SecretDeletionTag, SecretItemTag, SecretKindTag,
 };
+
+fn shown(text: impl Into<String>, connection: Option<String>) -> tablepro_ffi::HistoryFilterArg {
+    tablepro_ffi::HistoryFilterArg {
+        text: text.into(),
+        connection_ids: connection.map(|id| vec![id]),
+        project_id: None,
+        sources: None,
+        status: tablepro_ffi::HistoryStatusTag::Any,
+        executed_after_ms: None,
+        executed_before_ms: None,
+    }
+}
 
 struct NoSecrets;
 
@@ -34,6 +46,10 @@ impl HostSecrets for NoSecrets {
 
     fn delete_connection(&self, _: String) -> Result<(), HostSecretError> {
         Ok(())
+    }
+
+    fn delete_profile(&self, _: String, _: ProfileKindTag) -> Result<SecretDeletionTag, HostSecretError> {
+        Ok(SecretDeletionTag::Deleted)
     }
 
     fn load_item(&self, _: SecretItemTag) -> Result<Option<SecretString>, HostSecretError> {
@@ -66,6 +82,7 @@ async fn open(core: &Core, path: &Path) -> Arc<DatabaseSession> {
         driver_id: None,
         read_only: false,
         create: true,
+        key: None,
     };
     core.open_file(request, None).await.unwrap()
 }
@@ -75,9 +92,10 @@ fn ran(sql: &str, at_secs: i64) -> HistoryRun {
     HistoryRun {
         sql: sql.to_owned(),
         executed_at_ms: at_secs * 1_000,
-        duration_ms: Some(12),
+        duration_us: Some(12),
         rows_affected: Some(3),
         outcome: HistoryOutcomeTag::Succeeded,
+        details: Default::default(),
     }
 }
 
@@ -100,8 +118,14 @@ async fn a_recorded_run_is_found_by_its_words() {
         ..ran("SELECT nope FROM people", 1_700_000_001)
     };
     let refused = history.record(session.clone(), failed).await.unwrap().unwrap();
-    let named = history.search("name people".to_owned(), None, None, 50).await.unwrap();
-    let both = history.search("PEOPLE".to_owned(), None, None, 50).await.unwrap();
+    let named = history
+        .search(shown("name people".to_owned(), None), None, 50)
+        .await
+        .unwrap();
+    let both = history
+        .search(shown("PEOPLE".to_owned(), None), None, 50)
+        .await
+        .unwrap();
 
     let [entry] = named.entries.as_slice() else {
         panic!("{:?}", named.entries)
@@ -112,7 +136,7 @@ async fn a_recorded_run_is_found_by_its_words() {
     assert_eq!(entry.connection_name, session.name());
     assert_eq!(entry.driver_id, "sqlite");
     assert_eq!(entry.executed_at_ms, 1_700_000_000_000);
-    assert_eq!((entry.duration_ms, entry.rows_affected), (Some(12), Some(3)));
+    assert_eq!((entry.duration_us, entry.rows_affected), (Some(12), Some(3)));
     assert_eq!(entry.outcome, HistoryOutcomeTag::Succeeded);
     assert!(!entry.pinned);
     assert_eq!(named.next, None);
@@ -124,6 +148,37 @@ async fn a_recorded_run_is_found_by_its_words() {
             message: "no such column: nope".to_owned()
         }
     );
+}
+
+// The database syncs with the run, so another device shows where it ran.
+#[tokio::test]
+async fn a_recorded_run_keeps_the_database_the_app_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = started(Some(dir.path()));
+    let session = open(&core, &dir.path().join("shop.sqlite")).await;
+    let history = core.history().await.unwrap();
+    let named = HistoryRun {
+        details: tablepro_ffi::HistoryRunDetails {
+            database: Some("main".to_owned()),
+            ..Default::default()
+        },
+        ..ran("SELECT 1", 1_700_000_000)
+    };
+
+    history.record(session.clone(), named).await.unwrap().unwrap();
+    history
+        .record(session.clone(), ran("SELECT 2", 1_700_000_001))
+        .await
+        .unwrap()
+        .unwrap();
+    let found = history.search(shown("", None), None, 50).await.unwrap();
+
+    let databases: Vec<Option<&str>> = found
+        .entries
+        .iter()
+        .map(|entry| entry.details.database.as_deref())
+        .collect();
+    assert_eq!(databases, [None, Some("main")]);
 }
 
 #[tokio::test]
@@ -144,8 +199,11 @@ async fn a_search_keeps_to_the_connection_it_names() {
         .await
         .unwrap()
         .unwrap();
-    let only_first = history.search(String::new(), Some(first.id()), None, 50).await.unwrap();
-    let every = history.search(String::new(), None, None, 50).await.unwrap();
+    let only_first = history
+        .search(shown(String::new(), Some(first.id())), None, 50)
+        .await
+        .unwrap();
+    let every = history.search(shown(String::new(), None), None, 50).await.unwrap();
 
     let ids: Vec<i64> = only_first.entries.iter().map(|entry| entry.id).collect();
     assert_eq!(ids, [mine]);
@@ -164,8 +222,8 @@ async fn pages_follow_the_cursor_and_show_no_run_twice() {
         ids.push(history.record(session.clone(), ran(&sql, at)).await.unwrap().unwrap());
     }
 
-    let first = history.search(String::new(), None, None, 2).await.unwrap();
-    let second = history.search(String::new(), None, first.next, 2).await.unwrap();
+    let first = history.search(shown(String::new(), None), None, 2).await.unwrap();
+    let second = history.search(shown(String::new(), None), first.next, 2).await.unwrap();
 
     let shown: Vec<i64> = first.entries.iter().map(|entry| entry.id).collect();
     let rest: Vec<i64> = second.entries.iter().map(|entry| entry.id).collect();
@@ -193,9 +251,9 @@ async fn a_deleted_run_is_gone_and_clear_removes_the_rest() {
         .unwrap();
 
     history.delete(vec![gone]).await.unwrap();
-    let after_delete = history.search(String::new(), None, None, 50).await.unwrap();
+    let after_delete = history.search(shown(String::new(), None), None, 50).await.unwrap();
     history.clear().await.unwrap();
-    let after_clear = history.search(String::new(), None, None, 50).await.unwrap();
+    let after_clear = history.search(shown(String::new(), None), None, 50).await.unwrap();
 
     let ids: Vec<i64> = after_delete.entries.iter().map(|entry| entry.id).collect();
     assert_eq!(ids, [left]);
@@ -225,9 +283,9 @@ async fn a_prune_drops_runs_past_the_age_kept_then_the_oldest_past_the_count_kep
     }
 
     let aged = history.prune(365, 0).await.unwrap();
-    let after_age = history.search(String::new(), None, None, 50).await.unwrap();
+    let after_age = history.search(shown(String::new(), None), None, 50).await.unwrap();
     let capped = history.prune(0, 2).await.unwrap();
-    let after_cap = history.search(String::new(), None, None, 50).await.unwrap();
+    let after_cap = history.search(shown(String::new(), None), None, 50).await.unwrap();
 
     assert_eq!(aged, 1);
     let kept: Vec<i64> = after_age.entries.iter().map(|entry| entry.id).collect();
@@ -253,10 +311,33 @@ async fn a_statement_the_engine_withholds_is_not_stored() {
         .record(session.clone(), ran("SELECT 'hunter2", 1_700_000_001))
         .await
         .unwrap();
-    let stored = history.search(String::new(), None, None, 50).await.unwrap();
+    let stored = history.search(shown(String::new(), None), None, 50).await.unwrap();
 
     assert_eq!((key, unclosed), (None, None));
     assert!(stored.entries.is_empty(), "{:?}", stored.entries);
+}
+
+#[tokio::test]
+async fn a_session_that_ended_records_what_it_ran_and_still_withholds_a_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = started(Some(dir.path()));
+    let session = open(&core, &dir.path().join("app.sqlite")).await;
+    let history = core.history().await.unwrap();
+    session.close().await.unwrap();
+
+    let kept = history
+        .record(session.clone(), ran("DELETE FROM people", 1_700_000_000))
+        .await
+        .unwrap();
+    let secret = history
+        .record(session.clone(), ran("ATTACH 'x.db' AS x KEY 's3cret'", 1_700_000_001))
+        .await
+        .unwrap();
+
+    assert!(kept.is_some());
+    assert_eq!(secret, None);
+    let found = history.search(shown("people", None), None, 10).await.unwrap().entries;
+    assert_eq!(found[0].connection_name, session.name());
 }
 
 #[tokio::test]
@@ -270,4 +351,45 @@ async fn every_caller_shares_one_store_and_a_core_without_storage_has_none() {
 
     assert!(Arc::ptr_eq(&first, &again));
     assert_eq!(error.code(), "ffi.no_storage");
+}
+
+// A file session is no saved connection, so only the one named reads; the library holds none.
+#[tokio::test]
+async fn past_queries_are_the_editors_successes_one_row_per_statement_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = started(Some(dir.path()));
+    let session = open(&core, &dir.path().join("app.sqlite")).await;
+    let history = core.history().await.unwrap();
+    let typed = |sql: &str, at: i64| HistoryRun {
+        details: tablepro_ffi::HistoryRunDetails {
+            source: Some(tablepro_ffi::HistorySourceTag::Editor),
+            ..Default::default()
+        },
+        ..ran(sql, at)
+    };
+    for run in [
+        typed("SELECT 1", 1_700_000_000),
+        typed("  SELECT 1\n", 1_700_000_001),
+        typed("\n\nSELECT name\nFROM people", 1_700_000_002),
+        HistoryRun {
+            outcome: HistoryOutcomeTag::Failed {
+                message: "no such table".to_owned(),
+            },
+            ..typed("SELECT * FROM nope", 1_700_000_003)
+        },
+        ran("SELECT browsed", 1_700_000_004),
+    ] {
+        history.record(session.clone(), run).await.unwrap();
+    }
+
+    let found = history.past_queries(Some(session.id()), None, 50).await.unwrap();
+
+    let names: Vec<&str> = found.iter().map(|past| past.name.as_str()).collect();
+    assert_eq!(names, ["SELECT name", "SELECT 1"]);
+    assert_eq!(found[1].executed_at_ms, 1_700_000_001_000);
+    assert_eq!(found[0].head, "SELECT name\nFROM people");
+    let whole = history.statement(found[0].id).await.unwrap();
+    assert_eq!(whole.as_deref(), Some("\n\nSELECT name\nFROM people"));
+    assert!(found.iter().all(|past| past.connection_id == session.id()));
+    assert!(history.past_queries(None, None, 50).await.unwrap().is_empty());
 }

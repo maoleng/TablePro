@@ -157,6 +157,53 @@ struct MetadataConnectionPoolSchemaTests {
         #expect(opener.opened.count == 1)
     }
 
+    @Test("A lease that waited behind one that lost its connection runs on a new connection", .timeLimit(.minutes(1)))
+    func queuedLeaseLeavesAConnectionThatClosed() async throws {
+        let connection = makeSession()
+        defer { DatabaseManager.shared.removeSession(for: connection.id) }
+        let opener = CountingOpener()
+        let pool = MetadataConnectionPool.isolatedForTesting(openDriver: { try await opener.open($0) })
+        defer { pool.closeAll(connectionId: connection.id) }
+
+        let gate = AsyncGate()
+        let place = scope(connection, "a")
+        let first = Task { @MainActor in
+            try await pool.withDriver(scope: place) { driver in
+                await gate.wait()
+                (driver as? MockDatabaseDriver)?.status = .disconnected
+                return ObjectIdentifier(driver)
+            }
+        }
+        await gate.arrived(1)
+        let second = Task { @MainActor in try await probe(pool, place) }
+        try await waitUntil { pool.leaseCount(for: connection.id) == 2 }
+
+        await gate.open()
+        let firstRanOn = try await first.value
+        let secondRanOn = try await second.value
+
+        #expect(secondRanOn.driver != firstRanOn)
+        #expect(secondRanOn.schema == "a")
+        #expect(opener.opened.count == 2)
+        #expect(opener.opened.first?.disconnectCallCount == 1)
+        #expect(pool.pooledDriverCount(for: connection.id) == 1)
+    }
+
+    // Retried, a server that ends every session as it opens would be dialed without end.
+    @Test("A connection lost as it opened still runs its lease, which reports why", .timeLimit(.minutes(1)))
+    func freshConnectionThatIsDownIsNotReplaced() async throws {
+        let connection = makeSession()
+        defer { DatabaseManager.shared.removeSession(for: connection.id) }
+        let opener = CountingOpener()
+        opener.configure = { $0.hasLostConnection = true }
+        let pool = MetadataConnectionPool.isolatedForTesting(openDriver: { try await opener.open($0) })
+        defer { pool.closeAll(connectionId: connection.id) }
+
+        _ = try await probe(pool, scope(connection, nil))
+
+        #expect(opener.opened.count == 1)
+    }
+
     // Data Compare and Object Copy lease one side inside the other, and both sides stream at once.
     @Test(
         "A lease nested in another schema's lease gets its own connection, past the limit when it is full",
@@ -265,6 +312,24 @@ struct MetadataConnectionPoolSchemaTests {
         #expect(backwardRan.inner.schema == "a")
         #expect(forwardRan.inner.driver != backwardRan.outer.driver)
         #expect(backwardRan.inner.driver != forwardRan.outer.driver)
+    }
+
+    // A driver that lands on the schema while it signs in then needs no switch on the first lease (#4544).
+    @Test("A pooled connection opens on the schema its first lease wants, unless startup commands run after it")
+    func connectionOpensOnTheLeasesSchema() async throws {
+        for startupCommands in [nil, "SET search_path = app"] as [String?] {
+            let connection = makeSession(startupCommands: startupCommands)
+            let opener = CountingOpener()
+            var openedFor: [String?] = []
+            opener.afterOpen = { openedFor.append($0.schema) }
+            let pool = MetadataConnectionPool.isolatedForTesting(openDriver: { try await opener.open($0) })
+
+            try await pool.withDriver(scope: scope(connection, "sales")) { _ in }
+
+            #expect(openedFor == [startupCommands == nil ? "sales" : nil])
+            pool.closeAll(connectionId: connection.id)
+            DatabaseManager.shared.removeSession(for: connection.id)
+        }
     }
 
     @Test("A lease with no schema runs on a connection no lease ever moves")

@@ -8,10 +8,10 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using TablePro.Editor.Automation;
-using TablePro.Editor.Input;
 using TablePro.Editor.Model;
 using TablePro.Editor.Rendering;
 using TablePro.Graphics;
+using TablePro.Graphics.Input;
 using Windows.UI.ViewManagement;
 
 namespace TablePro.Editor;
@@ -249,7 +249,7 @@ public sealed partial class SqlEditor : UserControl, IDisposable
             return;
         }
         _renderQueued = true;
-        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Normal, Render);
+        DispatcherQueue.TryEnqueueUi(DispatcherQueuePriority.Normal, Render);
     }
 
     // For the gate harness, to time one frame on its own.
@@ -280,6 +280,7 @@ public sealed partial class SqlEditor : UserControl, IDisposable
         model.Document.Changed += OnDocumentChanged;
         model.Document.Reset += (_, _) => OnDocumentReset();
         model.SelectionsChanged += (_, _) => OnSelectionsChanged();
+        model.SnippetChanged += (_, _) => OnSnippetChanged();
         model.Rows.Folds.Changed += (_, _) => OnFoldsChanged();
     }
 

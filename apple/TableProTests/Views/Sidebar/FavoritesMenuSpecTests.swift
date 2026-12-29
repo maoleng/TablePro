@@ -15,6 +15,7 @@ struct FavoritesMenuSpecTests {
         allFolders: [SQLFavoriteFolder] = [],
         teamLibraryTeams: [TeamLibraryTeam] = [],
         hasTeamLibraryConflicts: Bool = false,
+        editableTeamQueryIds: Set<String> = [],
         activeDatabase: String? = "shop"
     ) -> FavoritesMenuContext {
         FavoritesMenuContext(
@@ -22,7 +23,8 @@ struct FavoritesMenuSpecTests {
             allFolders: allFolders,
             teamLibraryTeams: teamLibraryTeams,
             hasTeamLibraryConflicts: hasTeamLibraryConflicts,
-            activeDatabase: activeDatabase
+            activeDatabase: activeDatabase,
+            editableTeamQueryIds: editableTeamQueryIds
         )
     }
 
@@ -88,6 +90,16 @@ struct FavoritesMenuSpecTests {
             guard case .moveFavorite(_, let target) = command else { return nil }
             return target
         }
+    }
+
+    @Test("Actions holds the selected row's commands and the library's, and creating when no row has its own")
+    func actionsFollowTheSelection() {
+        let query = context(clicked: .query(.favorite(favorite())), teamLibraryTeams: [Self.acme])
+        let row = commands(FavoritesMenuSpec.sections(for: query))
+        #expect(commands(FavoritesMenuSpec.actionSections(for: query)) == row + [.publishSavedQueriesToTeam(teamID: Self.acme.id)])
+
+        let nothing = context(clicked: nil)
+        #expect(FavoritesMenuSpec.actionSections(for: nothing) == FavoritesMenuSpec.backgroundSections(nothing))
     }
 
     /// A menu that updates to nothing still opens as a small empty frame, so every row has to
@@ -220,6 +232,18 @@ struct FavoritesMenuSpecTests {
             .publishSavedQueriesToTeam(teamID: Self.globex.id)
         ])
         #expect(!none.contains { if case .publishSavedQueriesToTeam = $0 { true } else { false } })
+    }
+
+    @Test("A Team Library query offers Delete where this account writes the library, and nowhere else")
+    func teamQueryDelete() {
+        let clicked = FavoritesOutlineNode.Kind.teamQuery(id: "q1", name: "Orders", detail: nil)
+        let writable = context(clicked: clicked, editableTeamQueryIds: ["q1"])
+        let readOnly = context(clicked: clicked, editableTeamQueryIds: ["q2"])
+
+        #expect(commands(FavoritesMenuSpec.sections(for: writable)).last == .deleteTeamQuery(id: "q1"))
+        #expect(commands(FavoritesMenuSpec.actionSections(for: writable)).last == .deleteTeamQuery(id: "q1"))
+        #expect(!commands(FavoritesMenuSpec.sections(for: readOnly)).contains(.deleteTeamQuery(id: "q1")))
+        #expect(!commands(FavoritesMenuSpec.actionSections(for: readOnly)).contains(.deleteTeamQuery(id: "q1")))
     }
 
     @Test("Open conflicts add Resolve Team Library Conflicts to the empty area's menu")
@@ -391,6 +415,22 @@ struct FavoritesMenuSpecTests {
         let issued = linkedCommands(file, gitState: nil)
         let copy = try #require(issued.firstIndex(of: .copyLinkedFavoriteQuery(file)))
         #expect(issued.firstIndex(of: .shareLinkedFavorite(file)) == copy + 1)
+    }
+
+    @Test("Signed in to a company server, which keeps no shared links, no saved query or linked file offers Share…")
+    func companyServerOffersNoShare() {
+        let query = favorite()
+        let file = linkedFile()
+        let saved = commands(FavoritesMenuSpec.sections(for: FavoritesMenuContext(
+            clicked: .query(.favorite(query)), sharesLinks: false
+        )))
+        let linked = commands(FavoritesMenuSpec.sections(for: FavoritesMenuContext(
+            clicked: .query(.linkedFavorite(file)), sharesLinks: false
+        )))
+        #expect(!saved.contains(.shareFavorite(query)))
+        #expect(saved.contains(.copyText(query.query)))
+        #expect(!linked.contains(.shareLinkedFavorite(file)))
+        #expect(linked.contains(.copyLinkedFavoriteQuery(file)))
     }
 
     @Test("Only a saved query offers Share…")

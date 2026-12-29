@@ -47,7 +47,10 @@ pub(super) fn refused_secret(error: &ConnectError, saved: &SavedConnection) -> O
             SavedSshAuth::PrivateKey {
                 has_passphrase: true, ..
             } => Some(SecretKind::SshPassphrase),
-            SavedSshAuth::PrivateKey { .. } | SavedSshAuth::Agent | SavedSshAuth::KeyboardInteractive => None,
+            SavedSshAuth::PrivateKey { .. }
+            | SavedSshAuth::Agent
+            | SavedSshAuth::KeyboardInteractive
+            | SavedSshAuth::None => None,
         },
         _ => None,
     }
@@ -56,9 +59,9 @@ pub(super) fn refused_secret(error: &ConnectError, saved: &SavedConnection) -> O
 /// The label of the failed page's button for typing `kind` again.
 pub(super) fn reenter_label(kind: SecretKind) -> String {
     match kind {
-        SecretKind::DatabasePassword => crate::i18n::gettext("Enter Password…"),
-        SecretKind::SshPassword => crate::i18n::gettext("Enter SSH Password…"),
-        SecretKind::SshPassphrase => crate::i18n::gettext("Enter Passphrase…"),
+        SecretKind::DatabasePassword => crate::i18n::gettext("_Enter Password…"),
+        SecretKind::SshPassword => crate::i18n::gettext("_Enter SSH Password…"),
+        SecretKind::SshPassphrase => crate::i18n::gettext("_Enter Passphrase…"),
     }
 }
 
@@ -88,7 +91,7 @@ mod tests {
             database: "shop".to_owned(),
             username: "app".to_owned(),
             tls: TlsConfig::verify_full(),
-            safe_mode: tablepro_core::SafeModeLevel::Off,
+            safe_mode: tablepro_core::SafeModeLevel::Silent,
             external_access: tablepro_core::ExternalAccess::ReadOnly,
             ai_policy: tablepro_core::AiPolicy::Ask,
             query_timeout_secs: None,
@@ -99,14 +102,24 @@ mod tests {
                 username: Some("deploy".to_owned()),
                 jump_hosts: Vec::new(),
                 auth,
+                enabled: true,
+                kept_key_path: None,
+                agent_socket: None,
+                totp: Default::default(),
+                remote_file: Default::default(),
+                unknown: Default::default(),
             }),
             last_opened_at: None,
             color: None,
             group_id: None,
+            project_id: None,
             order: 0,
             tags: Vec::new(),
             icon: None,
             options: Default::default(),
+            details: Default::default(),
+            device: Default::default(),
+            unknown: Default::default(),
         }
     }
 
@@ -368,7 +381,7 @@ mod window_tests {
         let button = failed_page(&test.window)
             .reenter_button()
             .expect("an Enter Password button");
-        assert_eq!(button.label().as_deref(), Some("Enter Password…"));
+        assert_eq!(button.label().as_deref(), Some("_Enter Password…"));
         assert!(
             test.window
                 .lookup_action("retry-with-new-secret")

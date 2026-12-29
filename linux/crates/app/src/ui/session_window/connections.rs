@@ -7,13 +7,13 @@ use gtk4::{gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use tablepro_core::SafeModeLevel;
 use tablepro_core::connection_url::ConnectionUrl;
+use tablepro_core::{FileEndpoint, SafeModeLevel};
 use tablepro_session::connect::StoreConnectionWrites;
 use tablepro_session::{ConnectSource, PendingSave, RequestTarget, SessionKey};
 use tablepro_storage::{
-    ConnectionColor, ConnectionGroupName, ConnectionListState, ConnectionTag, ConnectionTagName, CredentialDemand,
-    SavedConnection,
+    ConnectionColor, ConnectionGroupName, ConnectionListState, ConnectionProjectName, ConnectionTag, ConnectionTagName,
+    CredentialDemand, SavedConnection, SavedSshConfig, offers_file_access,
 };
 use uuid::Uuid;
 
@@ -21,10 +21,11 @@ use super::{LibraryEdit, SessionWindow, SessionWindowInput};
 use crate::runtime::{DeliverInput, InputSender};
 use crate::services::connection_deletion::DeletionOptions;
 use crate::services::deletion_error::DeletionError;
-use crate::services::library_outline::LibraryMove;
+use crate::services::library_outline::{LibraryItem, LibraryMove};
 use crate::services::saved_connection_editor::GroupChoice;
 use crate::services::saved_connection_error::SavedConnectionError;
 use crate::services::secret_save_report::SecretSaveOutcome;
+use crate::services::setup_guide::{ImportSource, SetupEnding, handoff};
 use crate::ui::connect_dialog::{ConnectDialog, ConnectDialogInit, ConnectDialogMode, ConnectPrefill, FormField};
 use crate::ui::delete_connection_dialog::{self, DeleteConnectionDialog};
 use crate::ui::file_read::{FileReadError, read_capped_file};
@@ -32,15 +33,16 @@ use crate::ui::ssh_inputs::SshEnvironment;
 use crate::ui::workspace::WorkspaceInput;
 use crate::workspace::CloseDecision;
 
-/// The password the user typed, so editing after a failure does not
-/// make them type it again. It stays in memory.
+/// The password or the file's key the user typed, so editing after a
+/// failure does not make them type it again. It stays in memory.
 fn typed_password(target: &RequestTarget) -> Option<secrecy::SecretString> {
     match target {
         RequestTarget::Network {
             credentials: tablepro_core::Credentials::Password { password, .. },
             ..
         } => Some(password.clone()),
-        _ => None,
+        RequestTarget::Network { .. } => None,
+        RequestTarget::File(file) => crate::services::file_key::given_key(file).cloned(),
     }
 }
 
@@ -121,13 +123,24 @@ impl SessionWindow {
             return;
         }
         let context = &state.context;
+        let filed_in = match (&mode, &prefill) {
+            (ConnectDialogMode::Edit(saved), _) => saved.group_id,
+            (ConnectDialogMode::Create, Some(prefill)) => prefill.connection.group_id,
+            (ConnectDialogMode::Create, None) => None,
+        };
         let dialog = ConnectDialog::new(ConnectDialogInit {
             drivers: context.drivers.clone(),
             connector: context.connector.clone(),
             interaction: context.attended(),
             tasks: state.services.tasks.clone(),
             saved_connections: state.services.saved_connections.connections(),
+            new_project: state
+                .services
+                .saved_connections
+                .active_project()
+                .map(|project| project.id),
             tags: state.services.saved_connections.tags(),
+            groups: state.services.saved_connections.groups_offered(filed_in),
             remembered_driver: state.services.settings.connect_dialog_driver(),
             ai_assistant: state.services.settings.ai_provider().is_some(),
             ssh_environment: ssh,
@@ -248,8 +261,10 @@ impl SessionWindow {
 
     /// The name a dialog or toast calls a saved connection by.
     fn connection_name(&self, id: Uuid) -> String {
-        self.saved_connection(id)
-            .map_or_else(|| crate::i18n::gettext("this connection"), |saved| saved.name)
+        self.saved_connection(id).map_or_else(
+            || crate::i18n::gettext("this connection"),
+            |saved| tablepro_storage::shown_name(&saved.name),
+        )
     }
 
     /// Ask before deleting: the delete takes the keyring secrets with it
@@ -326,7 +341,8 @@ impl SessionWindow {
         let hold = services.hold().acquire();
         glib::spawn_future_local(async move {
             let history = services.history().ready_store().await;
-            match services.connection_deletion(history).run(id, options).await {
+            let saved = services.history().ready_saved().await;
+            match services.connection_deletion(history, saved).run(id, options).await {
                 Ok(report) if report.is_complete() => {}
                 Ok(report) => {
                     for failure in &report.purge_failures {
@@ -351,11 +367,18 @@ impl SessionWindow {
     }
 
     /// Open the connect dialog on the saved connection `id` to change
-    /// it, as the list holds it now.
-    pub(super) fn on_edit_saved_connection(&self, id: Uuid) {
+    /// it, as the list holds it now, with the focus on `focus`.
+    pub(super) fn on_edit_saved_connection(&self, id: Uuid, focus: Option<FormField>) {
         match self.saved_connection(id) {
-            Some(saved) => self.present_connect_dialog(ConnectDialogMode::Edit(Box::new(saved)), None, None),
+            Some(saved) => self.present_connect_dialog(ConnectDialogMode::Edit(Box::new(saved)), None, focus),
             None => self.show_toast(&crate::i18n::gettext("The connection was deleted.")),
+        }
+    }
+
+    pub(super) fn on_edit_assistant_setting(&self, key: SessionKey) {
+        // Only a saved connection has the setting.
+        if let SessionKey::Saved(id) | SessionKey::SavedIn { id, .. } = key {
+            self.on_edit_saved_connection(id, Some(FormField::AiPolicy));
         }
     }
 
@@ -421,6 +444,11 @@ impl SessionWindow {
             LibraryEdit::DeleteGroup(id) => self.on_delete_group(id),
             LibraryEdit::Change(change) => self.on_change_library(change),
             LibraryEdit::SetFavourite(id, favourite) => self.on_set_favourite(id, favourite),
+            LibraryEdit::CreateProject { name, switch } => self.on_create_project(name, switch),
+            LibraryEdit::RenameProject(id, name) => self.on_rename_project(id, name),
+            LibraryEdit::DeleteProject(id) => self.on_delete_project(id),
+            LibraryEdit::MoveProject { id, before } => self.on_move_project(id, before),
+            LibraryEdit::MoveToProject { item, project } => self.on_move_to_project(item, project),
         }
     }
 
@@ -439,8 +467,14 @@ impl SessionWindow {
             return;
         };
         let editor = state.services.saved_connection_editor.clone();
+        let list = &state.services.saved_connections;
+        // A connection takes its group along, so the group is made where the connection already is.
+        let project = match with {
+            Some(id) => list.project_of(id),
+            None => list.active_project().map(|project| project.id),
+        };
         self.change_connection(
-            async move { editor.create_group(parent, name, with).await.map(drop) },
+            async move { editor.create_group(parent, project, name, with).await.map(drop) },
             |reason| crate::i18n::gettext_f("The group could not be created. {reason}", &[("reason", reason)]),
         );
     }
@@ -465,6 +499,138 @@ impl SessionWindow {
         });
     }
 
+    // The switch waits for the write: the setting must not name a project the list lacks.
+    pub(super) fn on_create_project(&self, name: ConnectionProjectName, switch: bool) {
+        let Some(state) = self.state() else {
+            return;
+        };
+        let editor = state.services.saved_connection_editor.clone();
+        let hold = state.services.hold().acquire();
+        let window = self.downgrade();
+        crate::runtime::spawn_and_deliver(
+            &state.services.tasks,
+            async move { editor.create_project(name).await },
+            move |outcome| {
+                drop(hold);
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                match flatten(outcome) {
+                    Ok(project) if switch => window.switch_project(Some(project.id)),
+                    Ok(_) => {}
+                    Err(error) => window.show_saved_connection_error(
+                        |reason| {
+                            crate::i18n::gettext_f("The project could not be created. {reason}", &[("reason", reason)])
+                        },
+                        &error,
+                    ),
+                }
+            },
+        );
+    }
+
+    pub(super) fn on_rename_project(&self, id: Uuid, name: ConnectionProjectName) {
+        let Some(state) = self.state() else {
+            return;
+        };
+        let editor = state.services.saved_connection_editor.clone();
+        self.change_connection(async move { editor.rename_project(id, name).await }, |reason| {
+            crate::i18n::gettext_f("The project could not be renamed. {reason}", &[("reason", reason)])
+        });
+    }
+
+    pub(super) fn on_delete_project(&self, id: Uuid) {
+        let Some(state) = self.state() else {
+            return;
+        };
+        let editor = state.services.saved_connection_editor.clone();
+        self.change_connection(async move { editor.delete_project(id).await }, |reason| {
+            crate::i18n::gettext_f("The project could not be deleted. {reason}", &[("reason", reason)])
+        });
+    }
+
+    pub(super) fn on_move_project(&self, id: Uuid, before: Option<Uuid>) {
+        let Some(state) = self.state() else {
+            return;
+        };
+        let editor = state.services.saved_connection_editor.clone();
+        self.change_connection(async move { editor.move_project(id, before).await }, |reason| {
+            crate::i18n::gettext_f("The change could not be saved. {reason}", &[("reason", reason)])
+        });
+    }
+
+    pub(super) fn on_move_to_project(&self, item: LibraryItem, project: Option<Uuid>) {
+        let Some(state) = self.state() else {
+            return;
+        };
+        let editor = state.services.saved_connection_editor.clone();
+        self.change_connection(async move { editor.move_to_project(item, project).await }, |reason| {
+            crate::i18n::gettext_f("The project could not be changed. {reason}", &[("reason", reason)])
+        });
+    }
+
+    pub(super) fn show_active_project(&self) {
+        let (Some(state), Some(picker)) = (self.state(), self.imp().picker.get()) else {
+            return;
+        };
+        let active = state.services.saved_connections.active_project();
+        picker.show_project(active.as_ref().map(|project| project.name.as_str()));
+        super::window_actions::show_project(self.upcast_ref(), active.map(|project| project.id));
+    }
+
+    // Every window follows the setting, so the write is all a switch is.
+    pub(super) fn switch_project(&self, project: Option<Uuid>) {
+        let Some(state) = self.state() else {
+            return;
+        };
+        if let Err(error) = state.services.settings.set_active_project(project) {
+            tracing::warn!(%error, "the active project was not saved");
+            self.show_toast(&crate::i18n::gettext("The project could not be switched."));
+        }
+    }
+
+    pub(super) fn on_new_project(&self) {
+        let (Some(state), Some(input)) = (self.state(), self.input()) else {
+            return;
+        };
+        let taken = state
+            .services
+            .saved_connections
+            .projects()
+            .into_iter()
+            .map(|project| project.name)
+            .collect();
+        let parent = self.clone().upcast::<gtk::Widget>();
+        glib::spawn_future_local(async move {
+            if let Some(name) = crate::ui::projects::ask_new_project(&parent, taken).await {
+                input.deliver(SessionWindowInput::Library(LibraryEdit::CreateProject {
+                    name,
+                    switch: true,
+                }));
+            }
+        });
+    }
+
+    // One Manage Projects per window: a second ask brings the open one back.
+    pub(super) fn on_manage_projects(&self) {
+        let (Some(state), Some(input)) = (self.state(), self.input()) else {
+            return;
+        };
+        if let Some(open) = self.imp().manage_projects.borrow().as_ref() {
+            open.dialog.present(Some(self));
+            return;
+        }
+        let manage = crate::ui::projects::ManageProjectsDialog::new(state.services.saved_connections.clone(), input);
+        let window = self.downgrade();
+        manage.dialog.connect_closed(move |_| {
+            if let Some(window) = window.upgrade() {
+                window.imp().manage_projects.take();
+            }
+        });
+        manage.dialog.present(Some(self));
+        self.imp().manage_projects.replace(Some(manage));
+    }
+
     pub(super) fn on_change_library(&self, change: LibraryMove) {
         let Some(state) = self.state() else {
             return;
@@ -481,7 +647,7 @@ impl SessionWindow {
         };
         let editor = state.services.saved_connection_editor.clone();
         self.change_connection(async move { editor.set_favourite(id, favourite).await }, |reason| {
-            crate::i18n::gettext_f("The favourites could not be saved. {reason}", &[("reason", reason)])
+            crate::i18n::gettext_f("The favorites could not be saved. {reason}", &[("reason", reason)])
         });
     }
 
@@ -492,7 +658,7 @@ impl SessionWindow {
         };
         let editor = state.services.saved_connection_editor.clone();
         self.change_connection(async move { editor.set_color(id, color).await }, |reason| {
-            crate::i18n::gettext_f("The colour could not be saved. {reason}", &[("reason", reason)])
+            crate::i18n::gettext_f("The color could not be saved. {reason}", &[("reason", reason)])
         });
     }
 
@@ -614,6 +780,103 @@ impl SessionWindow {
             }
         }
         self.show_safe_mode();
+    }
+
+    /// Ask before letting SQL on the saved connection in front reach other files, then save that and connect again
+    /// as Safe Mode's change does. A file opened without a saved connection is saved first.
+    pub(super) fn on_allow_file_access(&self) {
+        let Some((key, session)) = self.front_session() else {
+            return;
+        };
+        let id = match key {
+            SessionKey::Saved(id) | SessionKey::SavedIn { id, .. } => id,
+            SessionKey::File(_) => {
+                self.show_toast(&crate::i18n::gettext(
+                    "Save this connection to allow file access, then turn it on in Edit Connection.",
+                ));
+                return;
+            }
+        };
+        // The refused SQL ran on the file the session holds, and the saved connection can name another by now.
+        let Some(path) = session.file().map(FileEndpoint::path) else {
+            return;
+        };
+        match path.to_str() {
+            Some(file) => self.ask_to_allow_file_access(id, file.to_owned()),
+            None => self.show_toast(&crate::ui::error_text::path_not_text_message(path)),
+        }
+    }
+
+    fn ask_to_allow_file_access(&self, id: Uuid, file: String) {
+        let Some(saved) = self.stored_connection(id) else {
+            return;
+        };
+        let dialog = adw::AlertDialog::new(
+            Some(&crate::i18n::gettext("Allow File Access?")),
+            Some(&crate::i18n::gettext_f(
+                "SQL on {name} will be able to read and write files outside {file}, and so will the views and triggers stored in that database. Allow this only for a database you trust. The connection reconnects.",
+                &[("name", &saved.name), ("file", &file)],
+            )),
+        );
+        dialog.set_heading_use_markup(false);
+        dialog.set_body_use_markup(false);
+        dialog.add_response("cancel", &crate::i18n::gettext("_Cancel"));
+        dialog.add_response("allow", &crate::i18n::gettext("_Allow and Reconnect"));
+        dialog.set_response_appearance("allow", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let window = self.downgrade();
+        dialog.connect_response(None, move |_, response| {
+            if response == "allow"
+                && let Some(window) = window.upgrade()
+            {
+                window.save_file_access(id, file.clone());
+            }
+        });
+        dialog.present(Some(self));
+    }
+
+    fn save_file_access(&self, id: Uuid, file: String) {
+        let Some(state) = self.state() else {
+            return;
+        };
+        let editor = state.services.saved_connection_editor.clone();
+        let hold = state.services.hold().acquire();
+        let window = self.downgrade();
+        let saving = async move { editor.allow_file_access(id, file).await };
+        crate::runtime::spawn_and_deliver(&state.services.tasks, saving, move |outcome| {
+            drop(hold);
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            match flatten(outcome) {
+                Ok(Some(_)) => window.reopen_after_teardown(id),
+                Ok(None) => window.ask_about_the_file_it_opens_now(id),
+                Err(error) => window.show_saved_connection_error(
+                    |reason| crate::i18n::gettext_f("File access could not be saved. {reason}", &[("reason", reason)]),
+                    &error,
+                ),
+            }
+        });
+    }
+
+    fn ask_about_the_file_it_opens_now(&self, id: Uuid) {
+        let Some(saved) = self.stored_connection(id) else {
+            return;
+        };
+        // A file on the SSH host, or a path another system names, such as a synced `C:\data\sales.duckdb`, is one this
+        // app never opens, so access to it would be given for nothing.
+        if !offers_file_access(&saved.driver_id)
+            || saved.opens_elsewhere()
+            || !std::path::Path::new(&saved.database).is_absolute()
+            || saved.ssh.as_ref().is_some_and(SavedSshConfig::opens_remote_file)
+        {
+            self.show_toast(&crate::i18n::gettext(
+                "This connection no longer opens that file, so nothing was changed.",
+            ));
+            return;
+        }
+        self.ask_to_allow_file_access(id, saved.database);
     }
 
     /// The saved connection `id` as the list on disk holds it now.
@@ -762,10 +1025,16 @@ impl SessionWindow {
             return;
         };
         let connections = state.services.storage.connections().clone();
+        // What the picker lists: the active project's part, or the whole library in All Connections.
+        let project = state
+            .services
+            .saved_connections
+            .active_project()
+            .map(|project| project.id);
         let reading = state
             .services
             .tasks
-            .spawn_blocking_task(move || connections.export_blocking());
+            .spawn_blocking_task(move || connections.export_scoped_blocking(project).map(|(bytes, _)| bytes));
         let window = self.downgrade();
         glib::spawn_future_local(async move {
             let error = match reading.await {
@@ -773,6 +1042,12 @@ impl SessionWindow {
                     if let Some(window) = window.upgrade() {
                         ask_where_to_export(&window, bytes, input);
                     }
+                    return;
+                }
+                Ok(Err(tablepro_storage::StorageError::ProjectNotFound { .. })) => {
+                    input.deliver(SessionWindowInput::ShowToast(crate::i18n::gettext(
+                        "The project was deleted.",
+                    )));
                     return;
                 }
                 Ok(Err(error)) => error.to_string(),
@@ -816,12 +1091,18 @@ impl SessionWindow {
         let connections = state.services.storage.connections().clone();
         let tasks = state.services.tasks.clone();
         let file = path.clone();
+        // What the file files under no project lands in the active one; a project the file names wins.
+        let project = state
+            .services
+            .saved_connections
+            .active_project()
+            .map(|project| project.id);
         crate::runtime::spawn_held(&state.services.tasks, &*state.services.hold(), async move {
             let previewed = tasks
-                .spawn_blocking_task(move || connections.preview_import_blocking(&path, &bytes))
+                .spawn_blocking_task(move || connections.preview_import_into_blocking(&path, &bytes, project))
                 .await;
             let message = match previewed {
-                Ok(Ok(preview)) if preview.entries().is_empty() => {
+                Ok(Ok(preview)) if preview.entries().is_empty() && !preview.changes_library() => {
                     crate::i18n::gettext("That file has no connections in it.")
                 }
                 Ok(Ok(preview)) => {
@@ -846,6 +1127,11 @@ impl SessionWindow {
         let Some(state) = self.state() else {
             return;
         };
+        // Projects and groups alone carry no host to check, so there is nothing to ask about.
+        if preview.entries().is_empty() {
+            self.apply_import(preview);
+            return;
+        }
         let dialog = crate::ui::import_preview::import_preview_dialog(&preview, &state.services.drivers);
         let window = self.downgrade();
         dialog.connect_response(None, move |_, response| {
@@ -859,35 +1145,41 @@ impl SessionWindow {
     }
 
     fn apply_import(&self, preview: tablepro_storage::ImportPreview) {
-        let (Some(state), Some(input)) = (self.state(), self.input()) else {
+        let Some(state) = self.state() else {
             return;
         };
         let connections = state.services.storage.connections().clone();
         let tasks = state.services.tasks.clone();
-        crate::runtime::spawn_held(&state.services.tasks, &*state.services.hold(), async move {
-            let imported = tasks
+        let hold = state.services.hold().acquire();
+        let window = self.downgrade();
+        let applying = async move {
+            match tasks
                 .spawn_blocking_task(move || connections.apply_import_blocking(&preview))
-                .await;
-            let message = match imported {
-                Ok(Ok(report)) => crate::i18n::ngettext_f(
-                    "Imported {n} connection.",
-                    "Imported {n} connections.",
-                    report.total(),
-                    &[("n", &report.total().to_string())],
-                ),
-                Ok(Err(tablepro_storage::StorageError::ImportOutdated)) => crate::i18n::gettext(
-                    "The saved connections changed while you were deciding. Import the file again.",
-                ),
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "could not import the connections");
-                    crate::ui::error_text::saved_connection_error_message(&SavedConnectionError::Storage(error))
-                }
+                .await
+            {
+                Ok(imported) => applied_import(imported),
                 Err(error) => {
                     tracing::warn!(%error, "the import task did not finish");
-                    crate::i18n::gettext("The connections could not be imported.")
+                    (
+                        crate::i18n::gettext("The connections could not be imported."),
+                        SetupEnding::Stay,
+                    )
                 }
-            };
-            input.deliver(SessionWindowInput::ShowToast(message));
+            }
+        };
+        crate::runtime::spawn_and_deliver(&state.services.tasks, applying, move |outcome| {
+            let (message, ending) = outcome.unwrap_or_else(|failure| {
+                tracing::warn!(%failure, "the import task did not finish");
+                (
+                    crate::i18n::gettext("The connections could not be imported."),
+                    SetupEnding::Stay,
+                )
+            });
+            if let Some(window) = window.upgrade() {
+                window.send(SessionWindowInput::ShowToast(message));
+                window.hand_off_import(ending);
+            }
+            drop(hold);
         });
     }
 
@@ -910,7 +1202,7 @@ impl SessionWindow {
     }
 
     /// The keyring refused, so the entry stays and the user is offered
-    /// another go rather than being left with orphaned secrets. Retry
+    /// another go rather than being left with orphaned secrets. Try Again
     /// runs the delete they already confirmed.
     pub(super) fn on_secret_delete_failed(&self, id: Uuid, options: DeletionOptions) {
         let Some(input) = self.input() else {
@@ -919,7 +1211,7 @@ impl SessionWindow {
         let toast = crate::ui::plain_toast(&crate::i18n::gettext(
             "The stored passwords could not be deleted, so the connection was kept.",
         ));
-        toast.set_button_label(Some(&crate::i18n::gettext("Retry")));
+        toast.set_button_label(Some(&crate::i18n::gettext("_Try Again")));
         toast.connect_button_clicked(move |_| input.deliver(SessionWindowInput::ConfirmDelete(id, options)));
         self.add_toast(toast);
     }
@@ -931,8 +1223,8 @@ impl SessionWindow {
                 "The unreadable file will be renamed so it can be recovered. Stored passwords stay in the keyring.",
             )),
         );
-        dialog.add_response("cancel", &crate::i18n::gettext("Cancel"));
-        dialog.add_response("reset", &crate::i18n::gettext("Reset"));
+        dialog.add_response("cancel", &crate::i18n::gettext("_Cancel"));
+        dialog.add_response("reset", &crate::i18n::gettext("_Reset"));
         dialog.set_response_appearance("reset", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
@@ -967,9 +1259,10 @@ impl SessionWindow {
             let reason = match reset {
                 Ok(Ok(moved)) => {
                     banner.set_revealed(false);
-                    toasts.add_toast(crate::ui::plain_toast(
-                        &crate::ui::connection_list_banner::reset_toast_text(&moved),
-                    ));
+                    crate::ui::add_page_toast(
+                        &toasts,
+                        crate::ui::plain_toast(&crate::ui::connection_list_banner::reset_toast_text(&moved)),
+                    );
                     return;
                 }
                 Ok(Err(error)) => {
@@ -981,7 +1274,7 @@ impl SessionWindow {
                     Some(crate::ui::error_text::task_failure_message(&failure))
                 }
             };
-            toasts.add_toast(crate::ui::plain_toast(&reset_failure_text(reason.as_deref())));
+            crate::ui::add_page_toast(&toasts, crate::ui::plain_toast(&reset_failure_text(reason.as_deref())));
         });
     }
 }
@@ -1041,6 +1334,38 @@ fn import_failure_message(error: tablepro_storage::StorageError, file: &std::pat
     }
 }
 
+// The toast and how the import ends (core ADR 0057): a file anyone could have sent only shows what it wrote.
+fn applied_import(
+    imported: Result<tablepro_storage::ImportReport, tablepro_storage::StorageError>,
+) -> (String, SetupEnding) {
+    match imported {
+        Ok(report) if report.total() == 0 => (
+            crate::i18n::gettext("Imported the projects and groups in that file."),
+            SetupEnding::Stay,
+        ),
+        Ok(report) => (
+            crate::i18n::ngettext_f(
+                "Imported {n} connection.",
+                "Imported {n} connections.",
+                report.total(),
+                &[("n", &report.total().to_string())],
+            ),
+            handoff(&report.connection_ids, ImportSource::FileOrLink),
+        ),
+        Err(tablepro_storage::StorageError::ImportOutdated) => (
+            crate::i18n::gettext("The saved connections changed while you were deciding. Import the file again."),
+            SetupEnding::Stay,
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "could not import the connections");
+            (
+                crate::ui::error_text::saved_connection_error_message(&SavedConnectionError::Storage(error)),
+                SetupEnding::Stay,
+            )
+        }
+    }
+}
+
 /// An export holds names, hosts and options, never secrets, so even
 /// thousands of connections come to well under this.
 const MAX_CONNECTIONS_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -1087,6 +1412,8 @@ fn json_filters() -> gio::ListStore {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "a test makes its FIFO with mkfifo")]
+
     use std::time::Duration;
 
     use secrecy::SecretString;
@@ -1097,6 +1424,7 @@ mod tests {
     use super::*;
     use crate::test_support::{drain_main_context, finish_on_main, respond, wait_until};
     use crate::ui::session_window::tests::{TestWindow, WAIT};
+    use crate::workspace::{answer, visible_alert};
 
     fn read(path: &std::path::Path) -> Result<Vec<u8>, String> {
         let file = gio::File::for_path(path);
@@ -1105,6 +1433,189 @@ mod tests {
             async move { read_connections_file(&file).await },
         )
         .expect("the read to end")
+    }
+
+    fn connected_to_duckdb(name: &str) -> (TestWindow, SavedConnection) {
+        let test = TestWindow::picker(name);
+        let sales = SavedConnection {
+            id: Uuid::new_v4(),
+            name: "Sales".to_owned(),
+            driver_id: "duckdb".to_owned(),
+            database: "/srv/sales.duckdb".to_owned(),
+            ..test.saved.clone()
+        };
+        store_of(&test).upsert_blocking(sales.clone()).expect("save it");
+        test.window.send(SessionWindowInput::OpenSaved(Box::new(sales.clone())));
+        test.wait_for_page("workspace");
+        (test, sales)
+    }
+
+    fn store_of(test: &TestWindow) -> tablepro_storage::ConnectionStore {
+        test.services.storage.connections().clone()
+    }
+
+    fn held(test: &TestWindow, id: Uuid) -> SavedConnection {
+        let list = store_of(test).load_blocking().expect("the list");
+        list.iter().find(|saved| saved.id == id).expect("the entry").clone()
+    }
+
+    fn question_about(test: &TestWindow, file: &str) -> String {
+        let mut body = String::new();
+        wait_until(WAIT, || {
+            body = visible_alert(&test.window)
+                .map(|alert| alert.body().to_string())
+                .unwrap_or_default();
+            body.contains(file)
+        })
+        .unwrap_or_else(|_| panic!("no question about {file}: {body}"));
+        body
+    }
+
+    #[gtk4::test]
+    fn file_access_is_asked_for_by_connection_and_file_and_given_to_that_file() {
+        let (test, sales) = connected_to_duckdb("AllowFileAccess");
+
+        test.window.send(SessionWindowInput::AllowFileAccess);
+        let question = question_about(&test, "/srv/sales.duckdb");
+        assert!(question.contains("Sales"), "{question}");
+        assert!(answer(&test.window, "allow"));
+
+        wait_until(WAIT, || test.connector.calls().len() == 2).expect("the reconnect");
+        assert!(held(&test, sales.id).allows_file_access());
+    }
+
+    #[gtk4::test]
+    fn file_access_is_asked_for_again_once_the_connection_names_another_file() {
+        let (test, sales) = connected_to_duckdb("AllowFileAccessMoved");
+        store_of(&test)
+            .update_blocking(sales.id, |saved| {
+                saved.set_database_file("/srv/other.duckdb".to_owned())
+            })
+            .expect("the edit");
+
+        test.window.send(SessionWindowInput::AllowFileAccess);
+        question_about(&test, "/srv/sales.duckdb");
+        assert!(answer(&test.window, "allow"));
+        question_about(&test, "/srv/other.duckdb");
+
+        assert!(!held(&test, sales.id).allows_file_access(), "given without an answer");
+        assert!(answer(&test.window, "cancel"));
+        drain_main_context();
+        assert!(!held(&test, sales.id).allows_file_access());
+        assert_eq!(test.connector.calls().len(), 1);
+    }
+
+    // The old workspace can stay in front while it reconnects, so this waits for a different session.
+    fn reopened_file(test: &TestWindow, was_open: &std::sync::Arc<tablepro_session::Session>) -> (String, bool) {
+        wait_until(WAIT, || {
+            test.window
+                .front_session()
+                .is_some_and(|(_, session)| !std::sync::Arc::ptr_eq(&session, was_open))
+        })
+        .expect("the reconnected session in front");
+        test.wait_for_page("workspace");
+        let (_, session) = test.window.front_session().expect("the session in front");
+        let file = session.file().expect("a file session");
+        let path = file.path().to_str().expect("a path as text").to_owned();
+        (path, file.allows_file_access())
+    }
+
+    #[gtk4::test]
+    fn the_reconnect_after_file_access_opens_the_file_asked_about_with_access() {
+        let (test, _) = connected_to_duckdb("AllowFileAccessReconnect");
+        let (_, was_open) = test.window.front_session().expect("the session in front");
+
+        test.window.send(SessionWindowInput::AllowFileAccess);
+        question_about(&test, "/srv/sales.duckdb");
+        assert!(answer(&test.window, "allow"));
+
+        assert_eq!(reopened_file(&test, &was_open), ("/srv/sales.duckdb".to_owned(), true));
+        assert_eq!(test.connector.calls().len(), 2);
+    }
+
+    #[gtk4::test]
+    fn a_file_moved_while_the_question_is_open_is_asked_about_before_any_access() {
+        let (test, sales) = connected_to_duckdb("AllowFileAccessMovedWhileAsked");
+        let (_, was_open) = test.window.front_session().expect("the session in front");
+
+        test.window.send(SessionWindowInput::AllowFileAccess);
+        question_about(&test, "/srv/sales.duckdb");
+        store_of(&test)
+            .update_blocking(sales.id, |saved| {
+                saved.set_database_file("/srv/other.duckdb".to_owned())
+            })
+            .expect("the edit");
+        assert!(answer(&test.window, "allow"));
+        question_about(&test, "/srv/other.duckdb");
+
+        assert!(!held(&test, sales.id).allows_file_access(), "given without an answer");
+        assert_eq!(test.connector.calls().len(), 1, "reconnected without an answer");
+        assert!(answer(&test.window, "allow"));
+        assert_eq!(reopened_file(&test, &was_open), ("/srv/other.duckdb".to_owned(), true));
+        assert!(held(&test, sales.id).allows_file_access());
+        assert_eq!(test.connector.calls().len(), 2);
+    }
+
+    #[gtk4::test]
+    fn file_access_is_not_asked_for_a_file_on_the_ssh_host() {
+        let (test, sales) = connected_to_duckdb("AllowFileAccessRemoteFile");
+
+        test.window.send(SessionWindowInput::AllowFileAccess);
+        question_about(&test, "/srv/sales.duckdb");
+        store_of(&test)
+            .update_blocking(sales.id, |saved| {
+                saved.set_database_file("/srv/other.duckdb".to_owned());
+                let mut ssh = SavedSshConfig::new("db.example.com", tablepro_storage::SavedSshAuth::Agent);
+                ssh.remote_file.path = Some("/srv/other.duckdb".to_owned());
+                saved.ssh = Some(ssh);
+            })
+            .expect("the edit");
+        assert!(answer(&test.window, "allow"));
+        wait_until(WAIT, || {
+            test.window
+                .toast_titles()
+                .iter()
+                .any(|title| title == "This connection no longer opens that file, so nothing was changed")
+        })
+        .expect("the refusal");
+        drain_main_context();
+
+        assert!(
+            visible_alert(&test.window).is_none(),
+            "asked about a file on the SSH host"
+        );
+        assert!(!held(&test, sales.id).allows_file_access());
+        assert_eq!(test.connector.calls().len(), 1);
+    }
+
+    // Another device moved the connection to a path this system cannot open, so a reconnect would fail on it.
+    #[gtk4::test]
+    fn file_access_is_not_asked_for_a_path_this_system_cannot_open() {
+        let (test, sales) = connected_to_duckdb("AllowFileAccessForeignPath");
+
+        test.window.send(SessionWindowInput::AllowFileAccess);
+        question_about(&test, "/srv/sales.duckdb");
+        store_of(&test)
+            .update_blocking(sales.id, |saved| {
+                saved.set_database_file("C:\\data\\sales.duckdb".to_owned());
+            })
+            .expect("a sync's move");
+        assert!(answer(&test.window, "allow"));
+        wait_until(WAIT, || {
+            test.window
+                .toast_titles()
+                .iter()
+                .any(|title| title == "This connection no longer opens that file, so nothing was changed")
+        })
+        .expect("the refusal");
+        drain_main_context();
+
+        assert!(
+            visible_alert(&test.window).is_none(),
+            "asked about a path it cannot open"
+        );
+        assert!(!held(&test, sales.id).allows_file_access());
+        assert_eq!(test.connector.calls().len(), 1);
     }
 
     #[gtk4::test]
@@ -1158,6 +1669,54 @@ mod tests {
         assert_eq!(
             disk_full,
             "Could not write /home/u/.local/share/tablepro/connections.json: the disk is full."
+        );
+    }
+
+    #[test]
+    fn a_written_import_shows_the_ids_it_wrote_and_a_refused_one_none() {
+        use tablepro_storage::{ImportReport, StorageError};
+
+        let ids = vec![Uuid::new_v4(), Uuid::new_v4()];
+        let written = ImportReport {
+            added: 1,
+            updated: 1,
+            connection_ids: ids.clone(),
+        };
+
+        assert_eq!(
+            applied_import(Ok(written)),
+            ("Imported 2 connections.".to_owned(), SetupEnding::Select(ids))
+        );
+        assert_eq!(
+            applied_import(Ok(ImportReport::default())),
+            (
+                "Imported the projects and groups in that file.".to_owned(),
+                SetupEnding::Stay
+            )
+        );
+        let (outdated, none) = applied_import(Err(StorageError::ImportOutdated));
+        assert_eq!(
+            outdated,
+            "The saved connections changed while you were deciding. Import the file again."
+        );
+        assert_eq!(none, SetupEnding::Stay);
+        assert_eq!(applied_import(Err(StorageError::NotInitialised)).1, SetupEnding::Stay);
+    }
+
+    #[test]
+    fn a_connections_file_of_one_connection_shows_it_and_never_opens_it() {
+        use tablepro_storage::ImportReport;
+
+        let id = Uuid::new_v4();
+        let one = ImportReport {
+            added: 1,
+            updated: 0,
+            connection_ids: vec![id],
+        };
+
+        assert_eq!(
+            applied_import(Ok(one)),
+            ("Imported 1 connection.".to_owned(), SetupEnding::Select(vec![id]))
         );
     }
 
@@ -1324,6 +1883,17 @@ mod tests {
 
         respond(&alert, crate::ui::import_preview::IMPORT);
         wait_until(WAIT, || listed(&test, lookalike.id)).expect("the import to land");
+        wait_until(WAIT, || {
+            test.window
+                .imp()
+                .toasts
+                .borrow()
+                .iter()
+                .any(|toast| toast.title().as_deref() == Some("Imported 1 connection"))
+        })
+        .expect("the import's toast");
+        drain_main_context();
+        assert_eq!(test.window.page_name(), "picker", "the imported connection was opened");
     }
 
     #[gtk4::test]
@@ -1561,7 +2131,7 @@ mod tests {
                 .toasts
                 .borrow()
                 .iter()
-                .any(|toast| toast.title().as_deref() == Some("The connection was deleted."))
+                .any(|toast| toast.title().as_deref() == Some("The connection was deleted"))
         })
         .expect("the user to be told");
 

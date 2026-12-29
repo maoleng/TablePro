@@ -32,12 +32,13 @@ enum WelcomeActiveSheet: Identifiable {
     /// leaves the sheet open with an error on Save rather than empty.
     case editGroup(ConnectionGroup)
     case importFile(URL)
-    case exportConnections([DatabaseConnection])
     case importFromApp
     case importFromAWS
     case projectFolderScan(URL)
     case deeplinkImport(ConnectionBundle)
     case teamLibraryConflicts
+    case newProject
+    case manageProjects
 
     var id: String {
         switch self {
@@ -46,7 +47,6 @@ enum WelcomeActiveSheet: Identifiable {
                 + request.movingConnectionIds.map(\.uuidString).joined(separator: ",")
         case .editGroup(let group): "editGroup-\(group.id.uuidString)"
         case .importFile(let u): "importFile-\(u.absoluteString)"
-        case .exportConnections: "exportConnections"
         case .importFromApp: "importFromApp"
         case .importFromAWS: "importFromAWS"
         case .projectFolderScan(let u): "projectFolderScan-\(u.absoluteString)"
@@ -55,6 +55,8 @@ enum WelcomeActiveSheet: Identifiable {
                 .map { "\($0.settings.type)-\($0.settings.name)-\($0.settings.host)-\($0.settings.port)" }
                 .joined(separator: ",")
         case .teamLibraryConflicts: "teamLibraryConflicts"
+        case .newProject: "newProject"
+        case .manageProjects: "manageProjects"
         }
     }
 }
@@ -69,12 +71,13 @@ internal protocol WelcomeOutlineControlling: AnyObject {
 @MainActor
 final class WelcomeViewModel: ObservableObject {
     nonisolated private static let logger = Logger(subsystem: "com.TablePro", category: "WelcomeViewModel")
-    private static let teamLibraryNamespace = UUID(uuidString: "00000000-0000-0000-0000-000000000000") ?? UUID()
     private static let searchDebounceNanoseconds: UInt64 = 150_000_000
 
     let services: AppServices
     let recentConnections: RecentConnectionsStore
     let listPreferences: ConnectionListPreferences
+    let scope: ConnectionScope
+    var projectStorage: ProjectStorage { services.projectStorage }
     weak var outlineController: WelcomeOutlineControlling?
     var storage: ConnectionStorage { services.connectionStorage }
     var groupStorage: GroupStorage { services.groupStorage }
@@ -82,6 +85,7 @@ final class WelcomeViewModel: ObservableObject {
     // MARK: - Library
 
     @Published private(set) var connections: [DatabaseConnection] = []
+    @Published private(set) var libraryReadFailure: LibraryReadFailure?
     @Published private(set) var groups: [ConnectionGroup] = []
     @Published private(set) var tags: [ConnectionTag] = []
     private(set) var connectionsById: [UUID: DatabaseConnection] = [:]
@@ -89,10 +93,19 @@ final class WelcomeViewModel: ObservableObject {
     private(set) var tagsById: [UUID: ConnectionTag] = [:]
     private(set) var groupGraph = LibraryGroupGraph(groups: [ConnectionGroup]())
     private(set) var groupConnectionCounts: [UUID: Int] = [:]
+    // The lists above hold the whole library, so an edit, a lookup by id and the device state never lose
+    // another project's records. Only what is listed reads this.
+    private(set) var scopedLibrary = LibraryScopedLibrary<DatabaseConnection, ConnectionGroup>(
+        projectId: nil,
+        connections: [],
+        groups: []
+    )
+    @Published private(set) var projects: [ConnectionProject] = []
+    @Published private(set) var activeProjectId: UUID?
     @Published var linkedConnections: [LinkedConnection] = [] {
         didSet { rebuildOutline() }
     }
-    @Published var teamLibraryConnections: [LinkedConnection] = [] {
+    @Published var teamLibraryConnections: [DatabaseConnection] = [] {
         didSet { rebuildOutline() }
     }
 
@@ -121,25 +134,25 @@ final class WelcomeViewModel: ObservableObject {
     // MARK: - Presentation
 
     @Published private(set) var hasImportableApp = false
-    @Published var presentsWelcomeSheet = false
+    // Written by the split view, which hides the panel beside the list in a narrow window.
+    @Published var isActionsPanelHidden = false
     @Published var connectionsToDelete: [DatabaseConnection] = []
     @Published var showDeleteConfirmation = false
     @Published var connectionsToExcludeFromSync: [DatabaseConnection] = []
     @Published var showExcludeFromSyncConfirmation = false
+    // The provider the Exclude question names, read when it is asked.
+    @Published var excludeFromSyncProvider: SyncProviderSetting = .iCloud
     @Published var pendingDeleteHasFavorites = false
     private var deleteRequestToken = UUID()
     @Published var showDeleteGroupConfirmation = false
     @Published var groupToDelete: ConnectionGroup?
     @Published var activeSheet: WelcomeActiveSheet?
-    @Published var pluginInstallConnection: DatabaseConnection?
-
-    @Published var databaseTypeChooser: DatabaseTypeChooserPayload?
-    @Published var urlImportPresented = false
-    @Published var pendingInstallType: DatabaseType?
-    var pendingInstallPayload: DatabaseTypeChooserPayload?
+    // Export runs through the save panel, not a sheet; the window presents it and clears this.
+    @Published var pendingExport: ConnectionExportRequest?
 
     @Published var libraryErrorMessage: String?
 
+    @Published var connectionErrorTitle = ""
     @Published var connectionError: String?
     @Published var connectionErrorRecovery: PendingConnectionRecovery?
     @Published var showConnectionError = false
@@ -147,13 +160,14 @@ final class WelcomeViewModel: ObservableObject {
 
     @Published var showImportFilePanel = false
     @Published var importOutcome: ImportOutcome?
-    /// Shown from the sheet's `onDismiss`, so the alert waits for the sheet to finish closing.
-    @Published var pendingImportOutcome: ImportOutcome?
+    // Handed off from the sheet's `onDismiss`, so an alert or a new window waits for the sheet to finish closing.
+    @Published var finishedImport: FinishedImport?
 
     // MARK: - Observers
 
     private var connectionUpdatedCancellable: AnyCancellable?
     private var listStateCancellable: AnyCancellable?
+    private var scopeCancellable: AnyCancellable?
     private var showsRecentCancellable: AnyCancellable?
     private var linkedFoldersCancellable: AnyCancellable?
     private var teamLibraryCancellable: AnyCancellable?
@@ -161,10 +175,10 @@ final class WelcomeViewModel: ObservableObject {
     private var connectionStatusCancellable: AnyCancellable?
     private var welcomeRouterTask: Task<Void, Never>?
     private var searchDebounceTask: Task<Void, Never>?
-    private let importableAppDetector: @MainActor () -> Bool
+    private var importableAppRefresh: Task<Void, Never>?
+    private let importableAppDetector: @MainActor () async -> Bool
     private let groupExpansionStore: WelcomeGroupExpansionStore
     private let hasStoredGroupExpansion: Bool
-    let isUITestSandbox: Bool
 
     // MARK: - Initialization
 
@@ -174,18 +188,18 @@ final class WelcomeViewModel: ObservableObject {
 
     init(
         services: AppServices,
-        importableAppDetector: @escaping @MainActor () -> Bool = WelcomeViewModel.detectImportableApp,
+        importableAppDetector: @escaping @MainActor () async -> Bool = { await !ForeignSourceScanner.probe().isEmpty },
         groupExpansionStore: WelcomeGroupExpansionStore = WelcomeGroupExpansionStore(),
         recentConnections: RecentConnectionsStore = .shared,
         listPreferences: ConnectionListPreferences = .shared,
-        isUITestSandbox: Bool = AppStorageEnvironment.shared.isIsolated
+        scope: ConnectionScope = .shared
     ) {
         self.services = services
         self.importableAppDetector = importableAppDetector
         self.groupExpansionStore = groupExpansionStore
         self.recentConnections = recentConnections
         self.listPreferences = listPreferences
-        self.isUITestSandbox = isUITestSandbox
+        self.scope = scope
         self.sortMode = listPreferences.sortMode
         self.showsRecent = listPreferences.showsRecent
         let storedExpansion = groupExpansionStore.load()
@@ -193,22 +207,25 @@ final class WelcomeViewModel: ObservableObject {
         self.expandedGroupIds = storedExpansion ?? []
     }
 
-    static func detectImportableApp() -> Bool {
-        ForeignAppImporterRegistry.all.contains { importer in
-            importer.importFileTypes == nil && importer.isAvailable()
-        }
-    }
-
     deinit {
         welcomeRouterTask?.cancel()
         searchDebounceTask?.cancel()
+        importableAppRefresh?.cancel()
     }
 
     // MARK: - Derived State
 
     var availableTags: [ConnectionTag] {
-        let usedIds = Set(connections.flatMap(\.tagIds))
+        let usedIds = Set(scopedLibrary.connections.flatMap(\.tagIds))
         return tags.filter { usedIds.contains($0.id) }
+    }
+
+    var scopedGroups: [ConnectionGroup] {
+        scopedLibrary.groups
+    }
+
+    var activeProject: ConnectionProject? {
+        activeProjectId.flatMap { id in projects.first { $0.id == id } }
     }
 
     func tagSuggestions(matching text: String) -> [ConnectionTag] {
@@ -250,14 +267,15 @@ final class WelcomeViewModel: ObservableObject {
         return linkedConnections
     }
 
-    var presentableTeamLibraryConnections: [LinkedConnection] {
+    var presentableTeamLibraryConnections: [DatabaseConnection] {
         guard services.featureAccess.isAvailable(.teamLibrary) else { return [] }
         return teamLibraryConnections
     }
 
-    var sharedConnectionsById: [UUID: LinkedConnection] {
+    var sharedConnectionsById: [UUID: WelcomeSharedConnection] {
         Dictionary(
-            (presentableLinkedConnections + presentableTeamLibraryConnections).map { ($0.id, $0) },
+            presentableLinkedConnections.map { ($0.id, WelcomeSharedConnection.linked($0)) }
+                + presentableTeamLibraryConnections.map { ($0.id, WelcomeSharedConnection.team($0)) },
             uniquingKeysWith: { first, _ in first }
         )
     }
@@ -276,10 +294,12 @@ final class WelcomeViewModel: ObservableObject {
 
     var listState: WelcomeListState {
         WelcomeListState.resolve(WelcomeListState.Input(
+            libraryUnreadable: libraryReadFailure != nil,
             hasAnyConnection: hasAnyConnection,
             hasVisibleContent: !outline.isEmpty,
             searchText: query.trimmedText,
-            isTagFiltered: !tagFilterIds.isEmpty
+            isTagFiltered: !tagFilterIds.isEmpty,
+            activeProjectName: activeProject?.name
         ))
     }
 
@@ -299,6 +319,7 @@ final class WelcomeViewModel: ObservableObject {
     // MARK: - Outline
 
     func rebuildOutline() {
+        refreshScope()
         guard filtersStillApply() else { return }
         connectionsById = Dictionary(connections.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         groupsById = Dictionary(groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -321,8 +342,8 @@ final class WelcomeViewModel: ObservableObject {
 
     func outlineRequest(query: LibraryQuery) -> LibraryOutlineRequest<DatabaseConnection, ConnectionGroup, ConnectionTag> {
         LibraryOutlineRequest(
-            connections: connections,
-            groups: groups,
+            connections: scopedLibrary.connections,
+            groups: scopedLibrary.groups,
             tags: tags,
             sortMode: sortMode,
             query: query,
@@ -331,7 +352,7 @@ final class WelcomeViewModel: ObservableObject {
             includesRecent: showsRecent,
             externalSections: [
                 LibraryExternalSection(kind: .linkedFolders, entries: presentableLinkedConnections.map(\.libraryEntry)),
-                LibraryExternalSection(kind: .teamLibrary, entries: presentableTeamLibraryConnections.map(\.libraryEntry)),
+                LibraryExternalSection(kind: .teamLibrary, entries: presentableTeamLibraryConnections.map(\.libraryExternalEntry)),
             ]
         )
     }
@@ -379,7 +400,7 @@ final class WelcomeViewModel: ObservableObject {
             searchText = ""
             return false
         }
-        let usedTagIds = Set(connections.flatMap(\.tagIds))
+        let usedTagIds = Set(scopedLibrary.connections.flatMap(\.tagIds))
         let keptTagIds = tagFilterIds.filter { usedTagIds.contains($0) }
         guard keptTagIds.count == tagFilterIds.count else {
             tagFilterIds = keptTagIds
@@ -414,6 +435,18 @@ final class WelcomeViewModel: ObservableObject {
         focusList(selectFirstRow: true)
     }
 
+    // Read on every rebuild: the active project and the project list change outside this window.
+    private func refreshScope() {
+        scopedLibrary = scope.scoped(connections: connections, groups: groups)
+        let stored = projectStorage.loadProjects()
+        if projects != stored {
+            projects = stored
+        }
+        if activeProjectId != scopedLibrary.projectId {
+            activeProjectId = scopedLibrary.projectId
+        }
+    }
+
     func setSortMode(_ mode: LibrarySortMode) {
         listPreferences.setSortMode(mode)
         guard sortMode != mode else { return }
@@ -438,8 +471,18 @@ final class WelcomeViewModel: ObservableObject {
 
     // MARK: - Setup
 
-    func refreshImportableApp() {
-        hasImportableApp = importableAppDetector()
+    // The probe runs off the main actor; an answer a newer refresh replaced is dropped.
+    @discardableResult
+    func refreshImportableApp() -> Task<Void, Never> {
+        importableAppRefresh?.cancel()
+        let detector = importableAppDetector
+        let refresh = Task { @MainActor [weak self] in
+            let found = await detector()
+            guard !Task.isCancelled, let self else { return }
+            hasImportableApp = found
+        }
+        importableAppRefresh = refresh
+        return refresh
     }
 
     func setUp() {
@@ -463,6 +506,12 @@ final class WelcomeViewModel: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.listStateDidChange()
+            }
+
+        // Sent on the main actor. The outline view holds the reload back while a drag or a rename runs.
+        scopeCancellable = scope.scopedSetChanged
+            .sink { [weak self] _ in
+                self?.loadConnections()
             }
 
         showsRecentCancellable = listPreferences.$showsRecent
@@ -505,7 +554,6 @@ final class WelcomeViewModel: ObservableObject {
         teamLibraryConnections = Self.buildTeamLibraryConnections()
 
         consumePendingRouterActions()
-        presentWelcomeSheetIfFirstLaunch()
         startWelcomeRouterObservation()
     }
 
@@ -521,10 +569,6 @@ final class WelcomeViewModel: ObservableObject {
         }
         if let pendingImport = router.consumePendingImport() {
             activeSheet = .deeplinkImport(pendingImport)
-            return
-        }
-        if let pendingInstall = router.consumePendingPluginInstall() {
-            pluginInstallConnection = pendingInstall
             return
         }
         if let pendingError = router.consumePendingError() {
@@ -592,10 +636,26 @@ final class WelcomeViewModel: ObservableObject {
 
     func loadConnections() {
         connections = storage.loadConnections()
+        libraryReadFailure = storage.loadFailure
         tags = services.tagStorage.loadTags()
         groups = groupStorage.loadGroups()
         pruneDeviceState()
         rebuildOutline()
+    }
+
+    func retryLibraryRead() {
+        storage.invalidateCache()
+        loadConnections()
+    }
+
+    // The file the failure is about. Finder selects nothing for a file that is not there, so then its folder.
+    var libraryFileToReveal: URL {
+        let file = libraryReadFailure == .legacyFileUnreadable ? storage.library.mirror.file.fileURL : storage.library.coreFileURL
+        return FileManager.default.fileExists(atPath: file.path) ? file : file.deletingLastPathComponent()
+    }
+
+    func showLibraryInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([libraryFileToReveal])
     }
 
     // A library that did not load, or a record this build cannot read, keeps its place.
@@ -610,6 +670,13 @@ final class WelcomeViewModel: ObservableObject {
         recentConnections.retain(only: Set(connections.map(\.id)).union(unreadableIds))
     }
 
+    // The list shows one project and the saved order holds every project's, so a change made here is merged in.
+    func saveFavoritesOrder(_ updated: [UUID], replacing displayed: [UUID]) {
+        listPreferences.setFavoritesOrder(
+            LibraryOrdering.favoritesOrder(listPreferences.favoritesOrder, scoped: displayed, reorderedTo: updated)
+        )
+    }
+
     // MARK: - Connecting
 
     func connectToDatabase(_ connection: DatabaseConnection) {
@@ -622,15 +689,9 @@ final class WelcomeViewModel: ObservableObject {
         }
     }
 
-    func connectAfterInstall(_ connection: DatabaseConnection) {
-        connectToDatabase(connection)
-    }
-
-    func connectToLinkedConnection(_ linked: LinkedConnection) {
-        let connection = linked.databaseConnection(
-            origin: linked.folderId == Self.teamLibraryNamespace ? .teamLibrary : .linkedFolder
-        )
+    func connectToSharedConnection(_ shared: WelcomeSharedConnection) {
         Task {
+            let connection = await signInReady(shared)
             do {
                 try await TabRouter.shared.openTransientConnection(connection)
             } catch {
@@ -639,27 +700,27 @@ final class WelcomeViewModel: ObservableObject {
         }
     }
 
-    private static func buildTeamLibraryConnections() -> [LinkedConnection] {
-        guard FeatureAccess.shared.isAvailable(.teamLibrary) else { return [] }
-        let placeholderURL = URL(fileURLWithPath: "/")
-        var seen: Set<UUID> = []
-        return TeamLibrarySync.shared.content.connections.compactMap { connection in
-            let id = LinkedFolderWatcher.stableId(namespace: teamLibraryNamespace, key: connection.id)
-            guard seen.insert(id).inserted else { return nil }
-            return LinkedConnection(
-                id: id,
-                connection: connection.settings,
-                folderId: teamLibraryNamespace,
-                sourceFileURL: placeholderURL
-            )
+    // A team row signs in with what the team's envelopes hold for where it points now, read at each connect so a
+    // password a teammate changed since is the one used.
+    private func signInReady(_ shared: WelcomeSharedConnection) async -> DatabaseConnection {
+        guard case .team(let row) = shared, let team = TeamLibrary.shared.content.connection(rowID: row.id) else {
+            return shared.databaseConnection()
         }
+        let secrets = await TeamLibrary.shared.secrets(for: team) ?? [:]
+        storage.setSharedRowSecrets(secrets, for: row.id)
+        return row.sharedCopy(from: .teamLibrary, holdsPassword: secrets[.password] != nil)
+    }
+
+    private static func buildTeamLibraryConnections() -> [DatabaseConnection] {
+        guard FeatureAccess.shared.isAvailable(.teamLibrary) else { return [] }
+        return TeamLibrary.shared.content.connections.map(\.connection)
     }
 
     // MARK: - Import / Export
 
     func exportConnections(_ connectionsToExport: [DatabaseConnection]) {
         guard !connectionsToExport.isEmpty else { return }
-        activeSheet = .exportConnections(connectionsToExport)
+        pendingExport = ConnectionExportRequest(connections: connectionsToExport)
     }
 
     func importConnectionsFromApp() {
@@ -674,9 +735,97 @@ final class WelcomeViewModel: ObservableObject {
         showImportFilePanel = true
     }
 
-    func finishImport(_ outcome: ImportOutcome) {
-        pendingImportOutcome = outcome
+    func finishImport(_ outcome: ImportOutcome, from origin: ImportOrigin) {
+        finishedImport = FinishedImport(outcome: outcome, origin: origin)
         activeSheet = nil
+    }
+
+    internal struct FinishedImport: Equatable {
+        let outcome: ImportOutcome
+        let origin: ImportOrigin
+    }
+
+    internal enum ImportEnding: Equatable {
+        case open(UUID)
+        case select([UUID])
+        case report(ImportOutcome, selecting: [UUID])
+    }
+
+    // A clean import hands off like the setup guide; anything failed or not kept is reported, and nothing opens.
+    internal static func importEnding(for outcome: ImportOutcome, from origin: ImportOrigin) -> ImportEnding {
+        let notKept = outcome.failure != nil || outcome.passwordsNotKept > 0 || outcome.savedQueriesNotImported > 0
+        switch outcome.handoff(from: origin) {
+        case .open(let id) where !notKept:
+            return .open(id)
+        case .select(let ids) where !notKept:
+            return .select(ids)
+        default:
+            return .report(outcome, selecting: outcome.connectionIds)
+        }
+    }
+
+    // A presentation a routed request or a failed connect opened; the setup guide stays out of its way.
+    var hasRoutedPresentation: Bool {
+        activeSheet != nil
+            || ConnectionEditorSheetController.isPresentingOnWelcome
+            || pluginDiagnostic != nil
+            || showConnectionError
+            || showImportFilePanel
+    }
+
+    // The setup guide's ending, run here so a failed connect reports on Welcome as a list open does.
+    func handOff(_ handoff: ImportHandoff) {
+        switch handoff {
+        case .open(let id):
+            loadConnections()
+            guard let connection = connectionsById[id] else { return }
+            connectToDatabase(connection)
+        case .select(let ids):
+            revealConnections(ids)
+        case .stay:
+            return
+        }
+    }
+
+    func importSheetDidDismiss() {
+        guard let finished = finishedImport else { return }
+        finishedImport = nil
+        let outcome = finished.outcome
+        switch Self.importEnding(for: outcome, from: finished.origin) {
+        case .open(let id):
+            loadConnections()
+            guard let connection = connectionsById[id] else {
+                importOutcome = outcome
+                return
+            }
+            connectToDatabase(connection)
+        case .select(let ids):
+            revealConnections(ids)
+        case .report(let reported, let ids):
+            revealConnections(ids)
+            importOutcome = reported
+        }
+    }
+
+    // A search, a tag filter or a collapsed group would hide the rows, and the outline drops a hidden row's selection.
+    private func revealConnections(_ ids: [UUID]) {
+        loadConnections()
+        let present = ids.filter { connectionsById[$0] != nil }
+        guard !present.isEmpty else { return }
+        if !searchText.isEmpty {
+            searchText = ""
+        }
+        if !tagFilterIds.isEmpty {
+            tagFilterIds = []
+        }
+        for id in present {
+            if let groupId = connectionsById[id]?.groupId {
+                expandedGroupIds.formUnion(groupGraph.pathIds(to: groupId))
+            }
+        }
+        rebuildOutline()
+        selection = present.map { .connection($0, section: .connections) }
+        focusList()
     }
 
     func connectionString(for connection: DatabaseConnection) -> String {
@@ -703,7 +852,6 @@ final class WelcomeViewModel: ObservableObject {
     internal enum ConnectErrorRoute: Equatable {
         case ignore
         case window
-        case pluginInstall
         case alert
     }
 
@@ -712,7 +860,6 @@ final class WelcomeViewModel: ObservableObject {
     internal static func route(for error: Error, isShownInWindow: Bool) -> ConnectErrorRoute {
         if error.isUserCancellation { return .ignore }
         if isShownInWindow { return .window }
-        if case PluginError.pluginNotInstalled = error { return .pluginInstall }
         return .alert
     }
 
@@ -722,9 +869,6 @@ final class WelcomeViewModel: ObservableObject {
             Self.logger.info("Connection attempt cancelled for \(connection.name, privacy: .private(mask: .hash))")
         case .window:
             Self.logger.info("Connect failed in its window: \(error.publicLogShape, privacy: .public)")
-        case .pluginInstall:
-            Self.logger.info("Plugin not installed for \(connection.type.rawValue, privacy: .public)")
-            pluginInstallConnection = connection
         case .alert:
             Self.logger.error("Failed to open the connection: \(error.publicLogShape, privacy: .public)")
             presentConnectionFailure(error, connection: connection)
@@ -732,6 +876,7 @@ final class WelcomeViewModel: ObservableObject {
     }
 
     private func presentConnectionFailure(_ error: Error, connection: DatabaseConnection) {
+        connectionErrorTitle = ConnectionFailureClassifier.alertTitle(connectionName: connection.name)
         if let item = PluginDiagnosticItem.classify(
             error: error, connection: connection, username: connection.username
         ) {
@@ -756,13 +901,8 @@ final class WelcomeViewModel: ObservableObject {
         showConnectionError = true
     }
 
-    func performConnectionErrorRecovery() {
-        guard let recovery = connectionErrorRecovery else { return }
-        dismissConnectionError()
-        ConnectionRecoveryPerformer.perform(recovery.action, for: recovery.connection)
-    }
-
     func dismissConnectionError() {
+        showConnectionError = false
         connectionError = nil
         connectionErrorRecovery = nil
     }
@@ -823,7 +963,9 @@ final class WelcomeViewModel: ObservableObject {
         parentId: UUID?,
         moving connectionIds: [UUID]
     ) throws {
-        let group = ConnectionGroup(name: name, color: color, iconName: iconName, parentId: parentId)
+        let group = scope.placingInActiveProject(
+            ConnectionGroup(name: name, color: color, iconName: iconName, parentId: parentId)
+        )
         try groupStorage.addGroup(group)
         expandedGroupIds.insert(group.id)
         if let parentId {
@@ -831,7 +973,7 @@ final class WelcomeViewModel: ObservableObject {
         }
         groups = groupStorage.loadGroups()
         if !connectionIds.isEmpty,
-           !storage.moveConnections(connectionIds, toGroup: group.id, before: nil, validGroupIds: Set(groups.map(\.id))) {
+           !storage.moveConnections(connectionIds, toGroup: group.id, before: nil, groups: groups) {
             reportLibraryWriteFailure()
         }
         loadConnections()

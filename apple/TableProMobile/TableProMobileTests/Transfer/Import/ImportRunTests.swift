@@ -9,7 +9,7 @@ import Testing
 @testable import TableProMobile
 
 @MainActor
-private final class FakeSessionHost: TransferSessionHost {
+final class FakeSessionHost: TransferSessionHost {
     let driver: any DatabaseDriver
     private(set) var trackedRuns = 0
     private(set) var sessionChecks = 0
@@ -56,7 +56,11 @@ private final class FakeSessionHost: TransferSessionHost {
         placementFollows.append([movesDatabase, movesSchema])
     }
 
-    func abandonTransferSession() async {}
+    private(set) var abandonedSessions = 0
+
+    func abandonTransferSession() async {
+        abandonedSessions += 1
+    }
 
     private(set) var catalogHolds = 0
     private(set) var catalogReleases = 0
@@ -385,6 +389,40 @@ struct ImportRunTests {
         #expect(try await driver.execute(query: "SELECT count(*) FROM t").rows.first?.first == "0")
     }
 
+    @Test("An import confirmed without proof is refused once the level asks for proof", arguments: [
+        SafeModeLevel.confirmWritesWithProof, .confirmAllWithProof
+    ])
+    func proofLevelAtAdmissionRefuses(_ live: SafeModeLevel) async throws {
+        let driver = try await database()
+        _ = try await driver.execute(query: "CREATE TABLE t (a INTEGER)")
+        let host = await FakeSessionHost(driver: driver)
+        await MainActor.run { host.admittedLevel = live }
+        let file = try staged("seed.sql", "INSERT INTO t VALUES (1);\n")
+        let confirmed = request(file, formatId: "sql").confirmed(under: .confirmWrites)
+        let run = ImportRun(request: confirmed, plugin: MobileImportFormats.sql, host: host)
+
+        await #expect(throws: MobileTransferRefusal.self) {
+            _ = try await run.run { _ in }
+        }
+        #expect(try await driver.execute(query: "SELECT count(*) FROM t").rows.first?.first == "0")
+    }
+
+    @Test("An import confirmed under a proof level runs at that level")
+    func proofLevelConfirmedRuns() async throws {
+        let driver = try await database()
+        _ = try await driver.execute(query: "CREATE TABLE t (a INTEGER)")
+        let host = await FakeSessionHost(driver: driver)
+        await MainActor.run { host.admittedLevel = .confirmAllWithProof }
+        let file = try staged("seed.sql", "INSERT INTO t VALUES (1);\n")
+        let confirmed = request(file, formatId: "sql").confirmed(under: .confirmAllWithProof)
+        let run = ImportRun(request: confirmed, plugin: MobileImportFormats.sql, host: host)
+
+        let outcome = try await run.run { _ in }
+
+        #expect(outcome.ending == .completed)
+        #expect(try await driver.execute(query: "SELECT count(*) FROM t").rows.first?.first == "1")
+    }
+
     @Test("A SQL file's temporary table is recorded on the session and the window follows where the file left it")
     func sqlFileSessionEffectsReachTheWindow() async throws {
         let driver = try await database()
@@ -488,6 +526,76 @@ struct ImportRunTests {
         #expect(outcome.ending == .completed)
         #expect(outcome.transaction == .committed)
         #expect(try await driver.execute(query: "SELECT group_concat(a) FROM t").rows.first?.first == "2")
+    }
+
+    // MARK: - What a failed import offers
+
+    @MainActor
+    private func controller(for source: URL, driver: any DatabaseDriver) -> ImportRunController {
+        ImportRunController(
+            sourceURL: source,
+            plugin: MobileImportFormats.sql,
+            context: ImportTargetContext(
+                connectionId: UUID(), connectionName: "Local", databaseType: .sqlite, database: nil, schema: nil,
+                catalogDatabase: "", safeModeLevel: .off, serverVersion: nil
+            ),
+            host: FakeSessionHost(driver: driver),
+            connectionManager: ConnectionManager(driverFactory: IOSDriverFactory(), secureStore: EphemeralSecureStore())
+        )
+    }
+
+    @MainActor
+    @Test("A file that cannot be read offers another file, and there are no options to go back to")
+    func unreadableFileOffersAnother() async throws {
+        let runner = controller(for: directory.appendingPathComponent("gone.sql"), driver: try await database())
+
+        #expect(await runner.stageIfNeeded() == false)
+        #expect(runner.recovery == .chooseAnotherFile)
+
+        runner.reconfigure()
+        #expect(!runner.isConfiguring)
+    }
+
+    @MainActor
+    @Test("A failed import goes back to its options with the file it had")
+    func failedImportGoesBackToItsOptions() async throws {
+        let source = directory.appendingPathComponent("seed.sql")
+        try Data("CREATE TABLE t (a INTEGER);\n".utf8).write(to: source)
+        let runner = controller(for: source, driver: try await database())
+        defer { runner.close() }
+        #expect(await runner.stageIfNeeded())
+        let file = try #require(runner.file)
+        #expect(runner.recovery == nil)
+
+        // Refused before anything runs, so the run throws and the sheet shows Import Failed.
+        runner.requestImport(ImportRequest(
+            formatId: "sql", file: file, connectionId: UUID(), connectionName: "Local", databaseType: .mongodb,
+            database: nil, safeModeLevel: .off, target: nil
+        ))
+        await ObservedCondition.wait { !runner.isRunning }
+        #expect(runner.recovery == .changeOptions)
+
+        runner.reconfigure()
+        #expect(runner.isConfiguring)
+        #expect(runner.file == file)
+        #expect(FileManager.default.fileExists(atPath: file.url.path))
+    }
+
+    @MainActor
+    @Test("An import that ended early offers its options again, and a complete one does not", arguments: [
+        (DataImportOutcome.Ending.completed, ImportRunController.Recovery?.none),
+        (.stopped, .changeOptions),
+        (.expired, .changeOptions),
+        (.failed("no such table: missing"), .changeOptions)
+    ])
+    func endedImportRecovery(ending: DataImportOutcome.Ending, expected: ImportRunController.Recovery?) {
+        let outcome = DataImportOutcome(
+            ending: ending, transaction: .none, tally: nil, executedStatements: 1, skippedStatements: 0, errors: [],
+            createdTable: false, catalogChanges: []
+        )
+        let phase = ImportRunController.Phase.finished(ImportFinishedSummary(outcome))
+
+        #expect(ImportRunController.recovery(after: phase, hasFile: true) == expected)
     }
 }
 

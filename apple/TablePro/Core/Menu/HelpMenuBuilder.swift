@@ -5,29 +5,19 @@
 
 import AppKit
 
-/// AppKit installs its own search field into whichever menu is assigned to
-/// `NSApp.helpMenu`. The stock "TablePro Help" item is deliberately absent: it
-/// calls `showHelp:` and fails with "Help isn't available" when no Help Book is
-/// registered.
+// The stock "TablePro Help" item is left out: `showHelp:` says "Help isn't available" with no Help Book registered.
+// Website, GitHub and Acknowledgements live in the About panel's credits line.
 @MainActor
 enum HelpMenuBuilder {
     static func build() -> NSMenuItem {
         MenuItemFactory.menu(String(localized: "Help"), items: [
             MenuItemFactory.item(
-                String(localized: "TablePro Website"),
-                action: #selector(AppDelegate.openWebsite(_:))
+                String(localized: "Getting Started"),
+                action: #selector(AppDelegate.openGettingStarted(_:))
             ),
             MenuItemFactory.item(
                 String(localized: "Documentation"),
                 action: #selector(AppDelegate.openDocumentation(_:))
-            ),
-            MenuItemFactory.item(
-                String(localized: "Integrations"),
-                action: #selector(AppDelegate.openIntegrationsDirectory(_:))
-            ),
-            MenuItemFactory.item(
-                String(localized: "GitHub Repository"),
-                action: #selector(AppDelegate.openGitHubRepository(_:))
             ),
             MenuItemFactory.item(
                 String(localized: "What's New"),
@@ -35,30 +25,21 @@ enum HelpMenuBuilder {
             ),
             MenuItemFactory.separator,
             MenuItemFactory.item(
-                String(localized: "Getting Started"),
-                action: #selector(AppDelegate.showWelcomeSheet(_:))
+                String(localized: "Set Up TablePro…"),
+                action: #selector(AppDelegate.showSetupGuide(_:))
             ),
             MenuItemFactory.item(
                 String(localized: "Open Sample Database"),
                 action: #selector(AppDelegate.openSampleDatabase(_:))
             ),
             MenuItemFactory.item(
-                String(localized: "Reset Sample Database…"),
-                action: #selector(AppDelegate.resetSampleDatabase(_:))
+                String(localized: "Keyboard Shortcuts"),
+                action: #selector(AppDelegate.showKeyboardShortcuts(_:))
             ),
             MenuItemFactory.separator,
             MenuItemFactory.item(
                 String(localized: "Report an Issue"),
                 action: #selector(AppDelegate.reportAnIssue(_:))
-            ),
-            MenuItemFactory.separator,
-            MenuItemFactory.item(
-                String(localized: "Support TablePro"),
-                action: #selector(AppDelegate.showSupport(_:))
-            ),
-            MenuItemFactory.item(
-                String(localized: "Acknowledgements"),
-                action: #selector(AppDelegate.showAcknowledgements(_:))
             )
         ])
     }

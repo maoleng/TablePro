@@ -36,7 +36,7 @@ extension ConnectionEditorEngine {
         originalTraits: ConnectionTypeTraits?,
         _ context: EditorContext
     ) -> ConnectionFormEdits {
-        let draft = normalized(draft, traits)
+        let draft = normalized(draft, traits, context)
         let secretIds = secretFieldIds(traits, originalTraits: originalTraits)
         var fields = draft.fieldValues.filter { !secretIds.contains($0.key) }
         // Validation reads a number field trimmed, so the driver gets the number it approved.
@@ -160,6 +160,16 @@ extension ConnectionEditorEngine {
         let secrets: [String]
         // Socket with no path writes what Host and Port did, yet a result earned on Host and Port no longer applies.
         var endpoint: ConnectionDraft.Endpoint?
+
+        // A file picked in its other spelling of é is another file, which `==` alone would read as this one.
+        static func == (lhs: TestFingerprint, rhs: TestFingerprint) -> Bool {
+            lhs.edits == rhs.edits
+                && StoredFilePath.sameText(lhs.edits.database, rhs.edits.database)
+                && StoredFilePath.sameText(lhs.edits.additionalFields, rhs.edits.additionalFields)
+                && StoredFilePath.sameText(lhs.edits.namedFiles, rhs.edits.namedFiles)
+                && lhs.secrets == rhs.secrets
+                && lhs.endpoint == rhs.endpoint
+        }
     }
 
     static func testFingerprint(

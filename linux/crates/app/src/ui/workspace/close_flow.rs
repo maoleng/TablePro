@@ -25,9 +25,12 @@ fn take_editor_sessions(tabs: &WorkspaceTabs) -> Vec<Arc<dyn EditorSession>> {
         .values()
         .filter_map(|tab| match tab {
             WorkspaceTab::Editor(slot) => slot.editor.take_editor_session(),
-            WorkspaceTab::Structure(_) | WorkspaceTab::Table(_) | WorkspaceTab::Key(_) | WorkspaceTab::Diagram(_) => {
-                None
-            }
+            WorkspaceTab::Structure(_)
+            | WorkspaceTab::Table(_)
+            | WorkspaceTab::Key(_)
+            | WorkspaceTab::Diagram(_)
+            | WorkspaceTab::Processes(_)
+            | WorkspaceTab::Terminal(_) => None,
         })
         .collect()
 }
@@ -94,7 +97,9 @@ impl WorkspaceModel {
                 WorkspaceTab::Editor(_)
                 | WorkspaceTab::Structure(_)
                 | WorkspaceTab::Key(_)
-                | WorkspaceTab::Diagram(_) => None,
+                | WorkspaceTab::Diagram(_)
+                | WorkspaceTab::Processes(_)
+                | WorkspaceTab::Terminal(_) => None,
             })
             .collect()
     }
@@ -247,6 +252,7 @@ mod tests {
             hold: hold.clone(),
             close_timeout: Duration::from_secs(5),
             snippets: crate::test_support::builtin_snippets_only(),
+            explain_variant: None,
         });
         editor.run();
         wait_until(WAIT, || !editor.is_running()).expect("the run to end");

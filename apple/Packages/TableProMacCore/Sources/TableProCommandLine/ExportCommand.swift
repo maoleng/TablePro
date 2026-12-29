@@ -10,7 +10,7 @@ struct ExportCommand: ParsableCommand, CLIRunnable {
         Writes to standard output; redirect it to save a file:
           tablepro export -c Staging --format sql users > users.sql
 
-        Each table stops at Default row limit in Settings > MCP unless --limit asks for more, up to \
+        Each table stops at Default row limit in Settings > AI unless --limit asks for more, up to \
         Maximum row limit. A cut-short table is named on standard error.
         """
     )
@@ -48,6 +48,9 @@ struct ExportCommand: ParsableCommand, CLIRunnable {
             let count = export["row_count"]?.intValue ?? 0
             let shown = count == 1 ? "row" : "\(count) rows"
             session.writeError("tablepro: \(label): exported the first \(shown). Pass --limit to change it.")
+        }
+        for warning in (result["warnings"]?.arrayValue ?? []).compactMap(\.stringValue) {
+            session.writeError("tablepro: \(warning)")
         }
     }
 

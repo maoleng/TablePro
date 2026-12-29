@@ -313,3 +313,25 @@ public enum KafkaErrorCode {
         throw KafkaError.broker(code: code, api: api)
     }
 }
+
+public extension KafkaError {
+    // The offset asked for is not in the log: retention removed it, or the log lost its end.
+    var reportsOffsetOutOfRange: Bool {
+        switch self {
+        case .broker(let code, _), .partitionsRejected(_, _, _, let code):
+            return code == KafkaErrorCode.offsetOutOfRange
+        default:
+            return false
+        }
+    }
+
+    // A read pinned to a leader epoch reached the partition at another one, so the metadata it started from is stale.
+    var reportsStaleLeaderEpoch: Bool {
+        switch self {
+        case .broker(let code, _), .partitionsRejected(_, _, _, let code):
+            return code == KafkaErrorCode.fencedLeaderEpoch || code == KafkaErrorCode.unknownLeaderEpoch
+        default:
+            return false
+        }
+    }
+}

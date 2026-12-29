@@ -1,37 +1,36 @@
-use gtk4 as gtk;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use libadwaita as adw;
-use libadwaita::prelude::{AdwDialogExt, AlertDialogExt, PreferencesGroupExt};
+use libadwaita::prelude::{AdwDialogExt, AlertDialogExt};
 use tablepro_storage::StorageError;
 use tablepro_storage::saved_queries::{SavedQuery, SavedQueryFolder};
 use uuid::Uuid;
 
 use super::WorkspaceShell;
 use crate::i18n::{gettext, gettext_f};
+use crate::ui::name_prompt::{NameCheck, NamePrompt};
+use crate::ui::saved_query_commands::{self, QueryChange, unavailable_text};
 
 impl WorkspaceShell {
-    pub(crate) fn move_favorite(&self, id: i64, folder: Option<i64>) {
-        self.change_favorites_with(
-            async move |history| history.saved_queries().set_folder(id, folder).await,
-            gettext("Could not move that saved query."),
-            move_failure_text,
-        );
+    pub(crate) fn move_favorite(&self, id: Uuid, folder: Option<Uuid>) {
+        self.change_favorite(QueryChange::Move, async move |saved| {
+            saved.saved_queries().set_folder(id, folder).await
+        });
     }
 
     #[cfg(test)]
-    pub(crate) fn create_folder(&self, name: String, parent: Option<i64>) {
+    pub(crate) fn create_folder(&self, name: String, parent: Option<Uuid>) {
         if let Some(connection) = self.front().and_then(|front| front.connection_id()) {
             self.create_folder_for(connection, name, parent);
         }
     }
 
-    fn create_folder_for(&self, connection: Uuid, name: String, parent: Option<i64>) {
+    fn create_folder_for(&self, connection: Uuid, name: String, parent: Option<Uuid>) {
         self.change_favorites_with(
-            async move |history| {
-                history
+            async move |saved| {
+                saved
                     .saved_query_folders()
-                    .create(connection, &name, parent)
+                    .create(Some(connection), &name, parent)
                     .await
                     .map(drop)
             },
@@ -40,27 +39,28 @@ impl WorkspaceShell {
         );
     }
 
-    fn rename_folder(&self, id: i64, name: String) {
+    fn rename_folder(&self, id: Uuid, name: String) {
         self.change_favorites_with(
-            async move |history| history.saved_query_folders().rename(id, &name).await,
+            async move |saved| saved.saved_query_folders().rename(id, &name).await,
             gettext("Could not rename that folder."),
             folder_failure_text,
         );
     }
 
-    pub(crate) fn delete_folder(&self, id: i64) {
+    pub(crate) fn delete_folder(&self, id: Uuid) {
         self.change_favorites_with(
-            async move |history| history.saved_query_folders().delete(id).await,
+            async move |saved| saved.saved_query_folders().delete(id).await,
             gettext("Could not delete that folder."),
             folder_failure_text,
         );
     }
 
     pub(super) fn ask_folder_name(&self, parent: Option<SavedQueryFolder>, rename: Option<SavedQueryFolder>) {
+        // A folder with no connection shows in every connection; one made inside it belongs to this one.
         let Some(connection) = rename
             .as_ref()
             .or(parent.as_ref())
-            .map(|folder| folder.connection_id)
+            .and_then(|folder| folder.connection_id)
             .or_else(|| self.front().and_then(|front| front.connection_id()))
         else {
             return;
@@ -71,32 +71,25 @@ impl WorkspaceShell {
             (None, None) => gettext("New Folder"),
         };
         let verb = if rename.is_some() {
-            gettext("Rename")
+            gettext("_Rename")
         } else {
-            gettext("Create")
+            gettext("C_reate")
         };
-        let dialog = adw::AlertDialog::new(Some(&title), None);
-        let entry = adw::EntryRow::builder()
-            .title(gettext("Name"))
-            .activates_default(true)
-            .build();
-        if let Some(folder) = &rename {
-            entry.set_text(&folder.name);
-        }
-        let group = adw::PreferencesGroup::new();
-        group.add(&entry);
-        dialog.set_extra_child(Some(&group));
-        dialog.add_response("cancel", &gettext("Cancel"));
-        dialog.add_response("ok", &verb);
-        dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
-        dialog.set_default_response(Some("ok"));
-        dialog.set_close_response("cancel");
-        crate::ui::name_entry::require_name(&dialog, "ok", &entry);
-        dialog.set_focus(Some(&entry));
+        let current = rename.as_ref().map_or("", |folder| folder.name.as_str());
+        let (owner, beside) = match &rename {
+            Some(folder) => (folder.connection_id, folder.parent_id),
+            None => (Some(connection), parent.as_ref().map(|folder| folder.id)),
+        };
+        let taken = self.imp().favorites.get().map_or_else(Vec::new, |pane| {
+            pane.folder_names(owner, beside, rename.as_ref().map(|folder| folder.id))
+        });
+        let unchanged = rename.as_ref().map(|folder| folder.name.clone());
+        let prompt = NamePrompt::new(&title, &verb, current, move |typed| {
+            folder_name_check(typed, &taken, unchanged.as_deref())
+        });
         let shell = self.downgrade();
-        dialog.connect_response(None, move |_, response| {
-            let name = entry.text().trim().to_owned();
-            let Some(shell) = shell.upgrade().filter(|_| response == "ok" && !name.is_empty()) else {
+        prompt.present(self.imp().window.upgrade().as_ref(), move |name| {
+            let Some(shell) = shell.upgrade() else {
                 return;
             };
             match &rename {
@@ -105,7 +98,6 @@ impl WorkspaceShell {
                 None => shell.create_folder_for(connection, name, parent.as_ref().map(|folder| folder.id)),
             }
         });
-        dialog.present(self.imp().window.upgrade().as_ref());
     }
 
     pub(super) fn ask_folder_deletion(&self, folder: SavedQueryFolder) {
@@ -115,8 +107,8 @@ impl WorkspaceShell {
                 "This folder and its subfolders will be deleted. Their saved queries will move to the top level.",
             )),
         );
-        dialog.add_response("cancel", &gettext("Cancel"));
-        dialog.add_response("delete", &gettext("Delete"));
+        dialog.add_response("cancel", &gettext("_Cancel"));
+        dialog.add_response("delete", &gettext("_Delete"));
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
@@ -133,69 +125,30 @@ impl WorkspaceShell {
         let Some(pane) = self.imp().favorites.get() else {
             return;
         };
-        let folders = pane.folder_destinations();
-        let top = gettext("No Folder");
-        let names: Vec<&str> = std::iter::once(top.as_str())
-            .chain(folders.iter().map(|(_, path)| path.as_str()))
-            .collect();
-        let choice = gtk::DropDown::from_strings(&names);
-        choice.set_enable_search(true);
-        choice.update_property(&[gtk::accessible::Property::Label(&gettext("Folder"))]);
-        let at = match favorite.folder_id {
-            None => 0,
-            Some(id) => folders
-                .iter()
-                .position(|(held, _)| *held == id)
-                .and_then(|position| u32::try_from(position + 1).ok())
-                .unwrap_or(gtk::INVALID_LIST_POSITION),
-        };
-        choice.set_selected(at);
-        choice.set_tooltip_text(names.get(at as usize).copied());
-        let dialog = adw::AlertDialog::new(Some(&gettext_f("Move “{name}”", &[("name", &favorite.name)])), None);
-        dialog.set_extra_child(Some(&choice));
-        dialog.add_response("cancel", &gettext("Cancel"));
-        dialog.add_response("move", &gettext("Move"));
-        dialog.set_response_appearance("move", adw::ResponseAppearance::Suggested);
-        dialog.set_default_response(Some("move"));
-        dialog.set_close_response("cancel");
-        dialog.set_response_enabled("move", false);
-        choice.connect_selected_notify(gtk::glib::clone!(
-            #[weak]
-            dialog,
-            move |choice| {
-                dialog.set_response_enabled(
-                    "move",
-                    choice.selected() != gtk::INVALID_LIST_POSITION && choice.selected() != at,
-                );
-                let label = choice
-                    .selected_item()
-                    .and_downcast::<gtk::StringObject>()
-                    .map(|item| item.string());
-                choice.set_tooltip_text(label.as_deref());
-            }
-        ));
-        dialog.set_focus(Some(&choice));
+        let folders = pane.folder_destinations(favorite.connection_id);
         let shell = self.downgrade();
-        dialog.connect_response(None, move |_, response| {
-            let Some(shell) = shell.upgrade().filter(|_| response == "move") else {
-                return;
-            };
-            let Some(folder) = destination(&folders, choice.selected()) else {
-                return;
-            };
-            if folder != favorite.folder_id {
-                shell.move_favorite(favorite.id, folder);
-            }
-        });
-        dialog.present(self.imp().window.upgrade().as_ref());
+        saved_query_commands::ask_folder(
+            self.imp().window.upgrade().as_ref(),
+            &favorite,
+            folders,
+            move |folder| {
+                if let Some(shell) = shell.upgrade() {
+                    shell.move_favorite(favorite.id, folder);
+                }
+            },
+        );
     }
 }
 
-fn destination(folders: &[(i64, String)], selected: u32) -> Option<Option<i64>> {
-    if selected == 0 {
-        Some(None)
-    } else {
-        folders.get(selected as usize - 1).map(|(id, _)| Some(*id))
+// Refuses what the store would, so the prompt never closes on such a name. `taken` holds the folders beside this one.
+fn folder_name_check(typed: &str, taken: &[String], current: Option<&str>) -> NameCheck {
+    if current == Some(typed.trim()) {
+        return NameCheck::Waiting;
+    }
+    match SavedQueryFolder::check_name(typed, taken.iter().map(String::as_str)) {
+        Ok(()) => NameCheck::Usable,
+        Err(StorageError::EmptyName) => NameCheck::Waiting,
+        Err(error) => NameCheck::Refused(folder_failure_text(&error, "")),
     }
 }
 
@@ -207,15 +160,7 @@ fn folder_failure_text(error: &StorageError, fallback: &str) -> String {
         StorageError::EmptyName => gettext("Enter a name for the folder."),
         StorageError::FolderCycle { .. } => gettext("A folder cannot be moved inside itself or one of its subfolders."),
         StorageError::NotFound => gettext("That folder was deleted elsewhere."),
-        StorageError::NotInitialised => gettext("Favorites are unavailable. Restart TablePro to try again."),
-        _ => fallback.to_owned(),
-    }
-}
-
-fn move_failure_text(error: &StorageError, fallback: &str) -> String {
-    match error {
-        StorageError::NotFound => gettext("The saved query or destination folder was deleted elsewhere."),
-        StorageError::NotInitialised => gettext("Favorites are unavailable. Restart TablePro to try again."),
+        StorageError::NotInitialised => unavailable_text(),
         _ => fallback.to_owned(),
     }
 }
@@ -223,19 +168,20 @@ fn move_failure_text(error: &StorageError, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{descendants, finish_on_main, wait_until};
+    use crate::test_support::{finish_on_main, wait_until};
+    use crate::ui::name_prompt::tests::ShownPrompt;
     use crate::ui::session_window::tests::{TestWindow, WAIT};
     use crate::workspace::{answer, visible_alert};
 
-    fn ready(test: &TestWindow) -> tablepro_storage::QueryHistory {
+    fn ready(test: &TestWindow) -> tablepro_storage::SavedQueryDatabase {
         let availability = test.services.history().availability();
         wait_until(WAIT, || availability.borrow().is_ready()).expect("history ready");
         wait_until(WAIT, || test.hold.live() == 0).expect("initial work finished");
-        test.services.history().store().expect("history")
+        test.services.history().saved().expect("saved queries")
     }
 
     fn folders(test: &TestWindow, owner: Uuid) -> Vec<SavedQueryFolder> {
-        let history = test.services.history().store().expect("history");
+        let history = test.services.history().saved().expect("saved queries");
         let task = test
             .services
             .tasks
@@ -254,11 +200,11 @@ mod tests {
         let shell = test.window.shell().expect("shell");
         let (release, released) = tokio::sync::oneshot::channel();
         shell.change_favorites_with(
-            move |history| async move {
+            move |saved| async move {
                 released.await.expect("release write");
-                history
+                saved
                     .saved_query_folders()
-                    .create(owner, "Reports", None)
+                    .create(Some(owner), "Reports", None)
                     .await
                     .map(drop)
             },
@@ -282,23 +228,61 @@ mod tests {
         let owner = test.workspace().connection_id().expect("owner");
         let shell = test.window.shell().expect("shell");
         shell.ask_folder_name(None, None);
-        let dialog = visible_alert(&test.window).expect("new folder prompt");
-        let entry = descendants(&dialog)
-            .into_iter()
-            .find_map(|widget| widget.downcast::<adw::EntryRow>().ok())
-            .expect("entry");
-        assert!(!dialog.is_response_enabled("ok"));
-        entry.set_text("Reports");
-        assert!(dialog.is_response_enabled("ok"));
+        let prompt = ShownPrompt::wait(&test.window);
+        assert!(!prompt.can_submit());
+        prompt.entry.set_text("Reports");
+        assert!(prompt.can_submit());
         shell.imp().front.replace(None);
         shell.reload_favorites();
-        answer(&test.window, "ok");
+        prompt.submit();
         assert_eq!(test.hold.live(), 1);
         wait_until(WAIT, || test.hold.live() == 0).expect("create finished");
         let saved = folders(&test, owner);
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].name, "Reports");
-        assert_eq!(saved[0].connection_id, owner);
+        assert_eq!(saved[0].connection_id, Some(owner));
+    }
+
+    #[gtk4::test]
+    fn a_taken_folder_name_is_refused_while_the_prompt_is_open() {
+        let test = TestWindow::connected("FolderNameTaken");
+        let history = ready(&test);
+        let owner = test.workspace().connection_id().expect("owner");
+        let task = test.services.tasks.spawn_task(async move {
+            let folders = history.saved_query_folders();
+            folders.create(Some(owner), "Reports", None).await.expect("folder");
+            folders.create(Some(owner), "Archive", None).await.expect("folder");
+            history.saved_queries().snapshot(owner).await.expect("snapshot")
+        });
+        let snapshot = finish_on_main(WAIT, task).expect("read finished").expect("task");
+        let archive = snapshot
+            .folders
+            .iter()
+            .find(|folder| folder.name == "Archive")
+            .expect("archive")
+            .clone();
+        let shell = test.window.shell().expect("shell");
+        shell.imp().favorites.get().expect("pane").show(snapshot);
+
+        shell.ask_folder_name(None, None);
+        let prompt = ShownPrompt::wait(&test.window);
+        prompt.entry.set_text("reports");
+        assert!(!prompt.can_submit(), "a taken name can be submitted");
+        assert!(prompt.entry.has_css_class("error"));
+        prompt.entry.set_text("Reports 2");
+        assert!(prompt.can_submit());
+        prompt.cancel();
+        wait_until(WAIT, || ShownPrompt::find(&test.window).is_none()).expect("the prompt to close");
+
+        shell.ask_folder_name(None, Some(archive));
+        let prompt = ShownPrompt::wait(&test.window);
+        assert!(!prompt.can_submit(), "the name it has can be submitted");
+        assert!(!prompt.entry.has_css_class("error"));
+        prompt.entry.set_text("Reports");
+        assert!(!prompt.can_submit(), "a taken name can be submitted");
+        prompt.entry.set_text("ARCHIVE");
+        assert!(prompt.can_submit(), "a folder cannot change the case of its own name");
+        prompt.cancel();
     }
 
     #[gtk4::test]
@@ -313,7 +297,7 @@ mod tests {
                     .save(tablepro_storage::saved_queries::NewSavedQuery {
                         name: name.to_owned(),
                         query: "SELECT 1".to_owned(),
-                        connection_id: owner,
+                        connection_id: Some(owner),
                         connection_name: "local".to_owned(),
                     })
                     .await
@@ -325,7 +309,7 @@ mod tests {
         let favorite = before.queries[0].clone();
         let shell = test.window.shell().expect("shell");
         shell.imp().favorites.get().expect("pane").show(before.clone());
-        let history = test.services.history().store().expect("history");
+        let history = test.services.history().saved().expect("saved queries");
         let changes = history.saved_queries().changes();
         shell.ask_folder_for(favorite.clone());
         let dialog = visible_alert(&test.window).expect("move prompt");
@@ -354,14 +338,17 @@ mod tests {
         let owner = test.workspace().connection_id().expect("owner");
         let task = test.services.tasks.spawn_task(async move {
             let folders = history.saved_query_folders();
-            let parent = folders.create(owner, "Reports", None).await.expect("parent");
-            let child = folders.create(owner, "Monthly", Some(parent)).await.expect("child");
+            let parent = folders.create(Some(owner), "Reports", None).await.expect("parent");
+            let child = folders
+                .create(Some(owner), "Monthly", Some(parent))
+                .await
+                .expect("child");
             let saved = history
                 .saved_queries()
                 .save(tablepro_storage::saved_queries::NewSavedQuery {
                     name: "Report".to_owned(),
                     query: "SELECT 1".to_owned(),
-                    connection_id: owner,
+                    connection_id: Some(owner),
                     connection_name: "local".to_owned(),
                 })
                 .await
@@ -396,7 +383,7 @@ mod tests {
         assert_eq!(test.hold.live(), 1);
         wait_until(WAIT, || test.hold.live() == 0).expect("deleted");
         assert!(folders(&test, owner).is_empty());
-        let history = test.services.history().store().expect("history");
+        let history = test.services.history().saved().expect("saved queries");
         let task = test
             .services
             .tasks
@@ -411,24 +398,10 @@ mod tests {
     }
 
     #[test]
-    fn a_destination_never_converts_an_invalid_selection_into_the_root() {
-        let choices = vec![(42, "/No Folder".to_owned()), (7, "/Reports/Monthly".to_owned())];
-        assert_eq!(destination(&choices, 0), Some(None));
-        assert_eq!(destination(&choices, 1), Some(Some(42)));
-        assert_eq!(destination(&choices, 2), Some(Some(7)));
-        assert_eq!(destination(&choices, 3), None);
-        assert_eq!(destination(&choices, gtk::INVALID_LIST_POSITION), None);
-    }
-
-    #[test]
-    fn folder_and_move_failures_name_the_missing_record() {
+    fn a_folder_failure_names_the_missing_record() {
         assert_eq!(
             folder_failure_text(&StorageError::NotFound, "fallback"),
             "That folder was deleted elsewhere."
-        );
-        assert_eq!(
-            move_failure_text(&StorageError::NotFound, "fallback"),
-            "The saved query or destination folder was deleted elsewhere."
         );
         assert_eq!(
             folder_failure_text(&StorageError::FolderNameTaken, "fallback"),

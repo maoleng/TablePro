@@ -11,6 +11,7 @@ use gtk4::subclass::prelude::*;
 use libadwaita as adw;
 use tablepro_ai::{ChatRequest, ReplyEnd, ReplyEvent, StopReason};
 use tablepro_linux_platform::settings::keys;
+use tablepro_session::SessionKey;
 use tokio_util::sync::CancellationToken;
 
 use super::AssistantRequest;
@@ -49,6 +50,8 @@ mod imp {
         #[template_child]
         pub conversation_stack: TemplateChild<gtk::Stack>,
         #[template_child]
+        pub edit_connection_button: TemplateChild<gtk::Button>,
+        #[template_child]
         pub empty_page: TemplateChild<adw::StatusPage>,
         #[template_child]
         pub scroller: TemplateChild<gtk::ScrolledWindow>,
@@ -75,7 +78,7 @@ mod imp {
         /// to the reply's last event.
         pub(super) work: RefCell<Option<glib::JoinHandle<()>>>,
         pub(super) cancel: RefCell<Option<CancellationToken>>,
-        /// The Retry of the last turn, while it failed. A new question
+        /// The Try Again of the last turn, while it failed. A new question
         /// takes it away, since a retry asks for the last turn.
         pub(super) retry: RefCell<Option<gtk::Button>>,
         pub(super) busy: Cell<bool>,
@@ -137,7 +140,7 @@ pub(super) struct TurnRow {
     statement: Option<Rc<CodeBlock>>,
 }
 
-/// A turn as its Retry holds it: the button sits in the turn's footer,
+/// A turn as its Try Again holds it: the button sits in the turn's footer,
 /// so a strong hold would keep the turn alive after it left the pane.
 struct WeakTurnRow {
     reply: std::rc::Weak<MessageView>,
@@ -195,6 +198,14 @@ impl AssistantPane {
         self.refresh();
     }
 
+    /// What the button beside "Off for This Connection" edits.
+    pub(crate) fn set_connection(&self, key: &SessionKey) {
+        let button = &self.imp().edit_connection_button;
+        // The target first, or GTK warns that the action takes one.
+        button.set_action_target_value(Some(&crate::ui::session_target::to_variant(key)));
+        button.set_action_name(Some("win.edit-assistant-setting"));
+    }
+
     /// Show what the assistant can do here now: off, kept from this
     /// connection, or the conversation.
     pub(crate) fn refresh(&self) {
@@ -215,11 +226,10 @@ impl AssistantPane {
         }
         imp.stack.set_visible_child_name(page);
         imp.toolbar.set_reveal_bottom_bars(availability == Availability::Ready);
-        let settings = access.ai().settings();
         let model = access
             .ai()
             .provider()
-            .map(|provider| settings.ai_model(provider))
+            .map(|provider| access.ai().model(provider))
             .unwrap_or_default();
         imp.title.set_subtitle(&model);
         imp.empty_page.set_description(Some(&glib::markup_escape_text(&crate::i18n::gettext_f(
@@ -584,6 +594,8 @@ impl AssistantPane {
             };
             match event {
                 ReplyEvent::Text(part) => painter.push(&part),
+                // The agent loop that runs a tool call is a later phase; chat offers none.
+                ReplyEvent::ToolCall { .. } => {}
                 ReplyEvent::Finished(end) => {
                     painter.paint();
                     return self.finished(&row, generation, painter.text, &end);
@@ -607,7 +619,7 @@ impl AssistantPane {
         }
         clear(&row.footer);
         let note = match end.stop {
-            StopReason::Complete => None,
+            StopReason::Complete | StopReason::ToolUse => None,
             StopReason::LengthLimit => Some(crate::i18n::gettext("The reply reached its length limit.")),
             StopReason::Refused => Some(crate::i18n::gettext("The model declined to answer.")),
         };
@@ -656,7 +668,7 @@ impl AssistantPane {
             .selectable(true)
             .build();
         label.add_css_class("error");
-        let retry = gtk::Button::with_label(&crate::i18n::gettext("Retry"));
+        let retry = gtk::Button::with_mnemonic(&crate::i18n::gettext("_Try Again"));
         retry.set_valign(gtk::Align::Start);
         let pane = self.downgrade();
         let failed = row.downgrade();
@@ -1012,7 +1024,7 @@ mod tests {
             descendants(&harness.pane)
                 .into_iter()
                 .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
-                .filter(|button| button.label().as_deref() == Some("Insert"))
+                .filter(|button| button.label().as_deref() == Some("_Insert"))
                 .collect::<Vec<_>>()
         };
         wait_until(WAIT, || inserts().len() == 2).expect("the reply's code block");

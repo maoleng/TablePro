@@ -138,13 +138,18 @@ pub(crate) fn show_icon(image: &gtk::Image, icon: Option<ConnectionIcon>) {
 /// so it reads in both styles.
 pub(crate) fn tag_pill(tag: &ConnectionTag) -> gtk::Label {
     let pill = gtk::Label::builder()
-        .label(tag.name.as_str())
+        .label(tag.name.shown())
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .max_width_chars(16)
         .valign(gtk::Align::Center)
-        .tooltip_text(tag.name.as_str())
+        .tooltip_text(tag.name.shown())
         .build();
-    pill.set_css_classes(&["tp-tag-pill", "caption", color_class(tag.color)]);
+    // A tag with no colour, which macOS can hold, takes the neutral one.
+    pill.set_css_classes(&[
+        "tp-tag-pill",
+        "caption",
+        color_class(tag.color.unwrap_or(ConnectionColor::Slate)),
+    ]);
     pill
 }
 
@@ -167,7 +172,7 @@ pub(crate) fn tag_pills<'a>(tags: impl IntoIterator<Item = &'a ConnectionTag>) -
 
 /// "Tags: production, acme", or nothing for a connection with none.
 pub(crate) fn tags_description<'a>(tags: impl IntoIterator<Item = &'a ConnectionTag>) -> Option<String> {
-    let names: Vec<&str> = tags.into_iter().map(|tag| tag.name.as_str()).collect();
+    let names: Vec<String> = tags.into_iter().map(|tag| tag.name.shown()).collect();
     if names.is_empty() {
         return None;
     }
@@ -200,13 +205,28 @@ mod tests {
 
         for color in ConnectionColor::ALL {
             let class = color_class(color);
-            for widget in ["tp-connection-tag", "tp-tag-pill"] {
+            for widget in ["tp-connection-tag", "tp-connection-icon", "tp-tag-pill"] {
                 assert!(
                     css.contains(&format!(".{widget}.{class} {{")),
                     "{widget}.{class} has no rule in style.css"
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_icons_color_is_made_legible_and_gives_way_to_high_contrast() {
+        let css = include_str!("../../../../data/resources/style.css");
+        let mut high_contrast = css
+            .split("@media (prefers-contrast: more) {\n")
+            .skip(1)
+            .filter_map(|rest| rest.split_once("\n}\n").map(|(block, _)| block));
+
+        // At the start of a line, so in no media block.
+        assert!(css.contains(
+            "\n.tp-connection-icon {\n  color: oklab(from var(--tp-connection-color) var(--standalone-color-oklab));"
+        ));
+        assert!(high_contrast.any(|block| block.contains("  .tp-connection-icon {\n    color: inherit;")));
     }
 
     #[test]

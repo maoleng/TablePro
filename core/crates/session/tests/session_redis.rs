@@ -101,6 +101,7 @@ async fn keys_list_and_commands_run_through_openssh() {
     ));
     let credentials = redis.password_credentials();
     let request = ConnectRequest {
+        connect_timeout: None,
         metadata: ConnectionMetadata {
             id: Uuid::new_v4(),
             name: "Redis".to_owned(),
@@ -128,7 +129,7 @@ async fn keys_list_and_commands_run_through_openssh() {
             options: Default::default(),
         },
         workspace_settings: WorkspaceSettings::workspace(false),
-        safe_mode: tablepro_core::SafeModeLevel::Off,
+        safe_mode: tablepro_core::SafeModeLevel::Silent,
     };
     let pending = connector
         .establish(request, CredentialInteraction::Unattended, CancellationToken::new())

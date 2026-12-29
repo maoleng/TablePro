@@ -101,6 +101,13 @@ final class ConnectionToolbarState: ObservableObject {
         queryTimings[tabId]
     }
 
+    // A Run expands the results pane, which is usually already open, so the unguarded write woke the
+    // whole toolbar on every Run for no change.
+    func expandResults() {
+        guard isResultsCollapsed else { return }
+        isResultsCollapsed = false
+    }
+
     /// Closing a tab takes its duration with it, or the dictionary grows for the window's life.
     func forgetQueryTimings(keeping openTabIds: Set<UUID>) {
         queryTimings = queryTimings.filter { openTabIds.contains($0.key) }
@@ -127,7 +134,10 @@ final class ConnectionToolbarState: ObservableObject {
     /// the same question answered with the kind attached, written by the same one function.
     @Published var pendingChange: PendingChangeKind?
 
-    /// Whether there are pending data grid changes (for SQL preview button)
+    // How many changes Save writes, when that is one number; nil keeps the plain verb.
+    @Published var pendingChangeCount: Int?
+
+    /// Whether there are pending data grid changes (for Review Changes)
     @Published var hasDataPendingChanges: Bool = false
 
 
@@ -150,8 +160,14 @@ final class ConnectionToolbarState: ObservableObject {
     /// dashboard or diagram tab is neither, and the Run item has to be disabled on all of them.
     var isQueryTab: Bool = false
 
-    /// SQL statements rendered in the SQL preview sheet
+    /// SQL statements listed in the Review Changes sheet
     @Published var previewStatements: [String] = []
+
+    /// The rows behind `previewStatements`, nil where the review has none
+    @Published var previewChanges: ChangeReview?
+
+    /// Why some or all of the statements couldn't be built. Such a review offers no Save Changes.
+    @Published var previewFailure: String?
 
     // MARK: - Initialization
 

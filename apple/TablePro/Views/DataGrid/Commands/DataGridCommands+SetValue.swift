@@ -76,9 +76,10 @@ extension DataGridCommands {
 
     // A MySQL CHAR(32) result has no length, so its values are the one sign it takes the compact UUID form.
     private static func sampleText(ofColumn dataIndex: Int, in rows: TableRows) -> String? {
-        for row in rows.rows where dataIndex < row.values.count {
-            guard let text = row.values[dataIndex].asText,
-                  !text.isEmpty, row.values[dataIndex] != .columnDefault else { continue }
+        guard dataIndex >= 0, dataIndex < rows.columns.count else { return nil }
+        for index in 0..<rows.count {
+            let value = rows.value(at: index, column: dataIndex)
+            guard let text = value.asText, !text.isEmpty, value != .columnDefault else { continue }
             return text
         }
         return nil
@@ -139,8 +140,8 @@ extension DataGridCommands {
 
     static func setCellsToValueImpact(cells: Int, targets: Int) -> String {
         if cells < targets {
-            return String(
-                format: String(localized: "This sets %1$lld of %2$lld cells. The others cannot be edited."),
+            return String.localizedStringWithFormat(
+                String(localized: "This sets %1$lld of %2$lld cells. The others cannot be edited."),
                 Int64(cells),
                 Int64(targets)
             )
@@ -148,7 +149,7 @@ extension DataGridCommands {
         if cells == 1 {
             return String(localized: "This sets 1 cell.")
         }
-        return String(format: String(localized: "This sets %lld cells."), Int64(cells))
+        return String.localizedStringWithFormat(String(localized: "This sets %lld cells."), Int64(cells))
     }
 
     // MARK: - Remove Field

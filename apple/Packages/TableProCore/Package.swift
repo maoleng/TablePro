@@ -25,6 +25,7 @@ let package = Package(
         .library(name: "TableProDatabase", targets: ["TableProDatabase"]),
         .library(name: "TableProQuery", targets: ["TableProQuery"]),
         .library(name: "TableProSyncTransport", targets: ["TableProSyncTransport"]),
+        .library(name: "TableProUIModels", targets: ["TableProUIModels"]),
         .library(name: "TableProSync", targets: ["TableProSync"]),
         .library(name: "TableProMSSQLCore", targets: ["TableProMSSQLCore"]),
         .library(name: "TableProKerberos", targets: ["TableProKerberos"]),
@@ -150,6 +151,11 @@ let package = Package(
             path: "Sources/TableProSyncTransport"
         ),
         .target(
+            name: "TableProUIModels",
+            dependencies: [],
+            path: "Sources/TableProUIModels"
+        ),
+        .target(
             name: "TableProSync",
             dependencies: ["TableProSyncTransport", "TableProModels", "TableProCoreTypes", "TableProConnectionLibrary"],
             path: "Sources/TableProSync"
@@ -171,7 +177,7 @@ let package = Package(
         ),
         .target(
             name: "TableProTrinoCore",
-            dependencies: ["TableProSQLGrammar", "TableProSQLQuoting", "TableProTLSClientIdentity"],
+            dependencies: ["TableProSQLGrammar", "TableProSQLQuoting", "TableProTLSClientIdentity", "TableProHTTP"],
             path: "Sources/TableProTrinoCore"
         ),
         .target(
@@ -197,7 +203,7 @@ let package = Package(
         ),
         .target(
             name: "TableProGoogleCloud",
-            dependencies: ["TableProSQLQuoting"],
+            dependencies: ["TableProHTTP", "TableProSQLQuoting", "TableProWireIO"],
             path: "Sources/TableProGoogleCloud"
         ),
         .target(
@@ -225,13 +231,13 @@ let package = Package(
         // Only the plugin links this; the app tiers statements with TableProQdrantCore alone.
         .target(
             name: "TableProQdrantClient",
-            dependencies: ["TableProQdrantCore"],
+            dependencies: ["TableProQdrantCore", "TableProWireIO"],
             path: "Sources/TableProQdrantClient",
             swiftSettings: pluginCoreSettings
         ),
         .target(
             name: "TableProInfluxDBCore",
-            dependencies: [],
+            dependencies: ["TableProWireIO"],
             path: "Sources/TableProInfluxDBCore"
         ),
         .target(
@@ -252,17 +258,17 @@ let package = Package(
         // Only the plugin links this; the app tiers statements with TableProFirebaseCore alone.
         .target(
             name: "TableProFirebaseClient",
-            dependencies: ["TableProFirebaseCore", "TableProGoogleCloud"],
+            dependencies: ["TableProFirebaseCore", "TableProGoogleCloud", "TableProWireIO"],
             path: "Sources/TableProFirebaseClient"
         ),
         .target(
             name: "TableProR2SQLCore",
-            dependencies: ["TableProSQLQuoting"],
+            dependencies: ["TableProHTTP", "TableProSQLQuoting", "TableProWireIO"],
             path: "Sources/TableProR2SQLCore"
         ),
         .target(
             name: "TableProConnectionLibrary",
-            dependencies: [],
+            dependencies: ["TableProDuckDBCore"],
             path: "Sources/TableProConnectionLibrary"
         ),
         .target(
@@ -273,7 +279,7 @@ let package = Package(
         // Reads a .sql file for both apps' imports, so never TableProPluginKit.
         .target(
             name: "TableProSQLFile",
-            dependencies: ["TableProSQLGrammar", "TableProTabularIO"],
+            dependencies: ["TableProSQLGrammar", "TableProTabularIO", "TableProGzip"],
             path: "Sources/TableProSQLFile",
             swiftSettings: pluginCoreSettings
         ),
@@ -324,10 +330,10 @@ let package = Package(
             dependencies: ["TableProTabularIO", "TableProNumberFormatting"],
             path: "Sources/TableProTabular"
         ),
-        // The plugins link the vendored SQLite through CSQLite; the iOS app has no vendored build and uses the SDK's.
+        // CSQLite carries the headers only. The plugins and the iOS app link the vendored SQLite.
         .target(
             name: "TableProSQLiteCore",
-            dependencies: [.target(name: "CSQLite", condition: .when(platforms: [.macOS]))],
+            dependencies: ["CSQLite"],
             path: "Sources/TableProSQLiteCore"
         ),
         // Linked by a plugin bundle, so never TableProPluginKit: the plugin would carry its own copy of PluginKit's types.
@@ -346,7 +352,7 @@ let package = Package(
         // Linked by a plugin bundle, so never TableProPluginKit.
         .target(
             name: "TableProElasticsearchCore",
-            dependencies: [],
+            dependencies: ["TableProWireIO"],
             path: "Sources/TableProElasticsearchCore",
             swiftSettings: pluginCoreSettings
         ),
@@ -365,7 +371,7 @@ let package = Package(
         // Linked by the macOS app, a plugin bundle and the iOS app, so never TableProPluginKit.
         .target(
             name: "TableProHTTP",
-            dependencies: [],
+            dependencies: ["TableProWireIO"],
             path: "Sources/TableProHTTP",
             swiftSettings: pluginCoreSettings
         ),
@@ -413,13 +419,13 @@ let package = Package(
         // Linked by a plugin bundle, so never TableProPluginKit.
         .target(
             name: "TableProDuckDBCore",
-            dependencies: ["TableProSQLQuoting"],
+            dependencies: ["TableProSQLGrammar", "TableProSQLQuoting"],
             path: "Sources/TableProDuckDBCore",
             swiftSettings: pluginCoreSettings
         ),
         .testTarget(
             name: "TableProBigtableCoreTests",
-            dependencies: ["TableProBigtableCore", "TableProGoogleCloud"],
+            dependencies: ["TableProBigtableCore", "TableProGoogleCloud", "TableProWireIO"],
             path: "Tests/TableProBigtableCoreTests"
         ),
         .testTarget(
@@ -434,8 +440,13 @@ let package = Package(
         ),
         .testTarget(
             name: "TableProFirebaseCoreTests",
-            dependencies: ["TableProFirebaseCore", "TableProFirebaseClient", "TableProGoogleCloud"],
+            dependencies: ["TableProFirebaseCore", "TableProFirebaseClient", "TableProGoogleCloud", "TableProWireIO"],
             path: "Tests/TableProFirebaseCoreTests"
+        ),
+        .testTarget(
+            name: "TableProR2SQLCoreTests",
+            dependencies: ["TableProR2SQLCore", "TableProWireIO"],
+            path: "Tests/TableProR2SQLCoreTests"
         ),
         .testTarget(
             name: "TableProSpannerCoreTests",
@@ -449,7 +460,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TableProQdrantCoreTests",
-            dependencies: ["TableProQdrantCore", "TableProQdrantClient"],
+            dependencies: ["TableProQdrantCore", "TableProQdrantClient", "TableProWireIO"],
             path: "Tests/TableProQdrantCoreTests",
             swiftSettings: pluginCoreSettings
         ),
@@ -505,6 +516,11 @@ let package = Package(
             path: "Tests/TableProThemeTests"
         ),
         .testTarget(
+            name: "TableProUIModelsTests",
+            dependencies: ["TableProUIModels"],
+            path: "Tests/TableProUIModelsTests"
+        ),
+        .testTarget(
             name: "TableProNumberFormattingTests",
             dependencies: ["TableProNumberFormatting"],
             path: "Tests/TableProNumberFormattingTests"
@@ -546,7 +562,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TableProSQLFileTests",
-            dependencies: ["TableProSQLFile", "TableProSQLGrammar", "TableProTabularIO"],
+            dependencies: ["TableProSQLFile", "TableProSQLGrammar", "TableProTabularIO", "TableProGzip"],
             path: "Tests/TableProSQLFileTests",
             swiftSettings: pluginCoreSettings
         ),
@@ -592,7 +608,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TableProGoogleCloudTests",
-            dependencies: ["TableProGoogleCloud", "TableProTestSupport"],
+            dependencies: ["TableProGoogleCloud", "TableProTestSupport", "TableProWireIO"],
             path: "Tests/TableProGoogleCloudTests"
         ),
         .testTarget(
@@ -602,7 +618,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TableProPluginKitTests",
-            dependencies: ["TableProPluginKit", "TableProSQLQuoting"],
+            dependencies: ["TableProPluginKit", "TableProSQLQuoting", "TableProTLSTestFixtures"],
             path: "Tests/TableProPluginKitTests"
         ),
         .testTarget(
@@ -636,7 +652,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TableProHTTPTests",
-            dependencies: ["TableProHTTP", "TableProTestSupport"],
+            dependencies: ["TableProHTTP", "TableProTestSupport", "TableProWireIO"],
             path: "Tests/TableProHTTPTests",
             swiftSettings: pluginCoreSettings
         ),
@@ -670,7 +686,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TableProElasticsearchCoreTests",
-            dependencies: ["TableProElasticsearchCore"],
+            dependencies: ["TableProElasticsearchCore", "TableProWireIO"],
             path: "Tests/TableProElasticsearchCoreTests",
             swiftSettings: pluginCoreSettings
         ),

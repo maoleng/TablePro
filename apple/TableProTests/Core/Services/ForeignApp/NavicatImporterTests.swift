@@ -97,15 +97,16 @@ struct NavicatImporterTests {
 
     // MARK: - inventory
 
-    @Test("inventory is empty without a file")
-    func connectionCountZeroWithoutFile() {
-        #expect(NavicatImporter().inventory() == ForeignAppInventory(connections: 0, savedQueries: 0))
+    @Test("inventory is empty without a file, and the probe never counts Navicat")
+    func connectionCountZeroWithoutFile() throws {
+        #expect(try NavicatImporter().inventory() == ForeignAppInventory(connections: 0, savedQueries: 0))
+        #expect(!NavicatImporter().hasDataAtDefaultLocation())
     }
 
     @Test("inventory counts the file's connections and never any saved queries")
     func connectionCountReflectsFile() throws {
         try writeNCX([conn(name: "A"), conn(name: "B")])
-        #expect(importer.inventory() == ForeignAppInventory(connections: 2, savedQueries: 0))
+        #expect(try importer.inventory() == ForeignAppInventory(connections: 2, savedQueries: 0))
     }
 
     // MARK: - Saved queries
@@ -229,6 +230,20 @@ struct NavicatImporterTests {
         let ssl = try importer.collect(.connectionsOnly).connections[0].sslConfig
         #expect(ssl?.mode == "Verify CA")
         #expect(ssl?.caCertificatePath == "/certs/ca.pem")
+    }
+
+    @Test("An unknown SSL mode reaches the review as written")
+    func keepsUnknownSSLMode() throws {
+        try writeNCX([conn(extra: ["SSL": "true", "SSL_PGSSLMode": "VERIFY-PINNED"])])
+        let ssl = try importer.collect(.connectionsOnly).connections[0].sslConfig
+        #expect(ssl?.mode == "VERIFY-PINNED")
+        #expect(ssl?.portableMode == nil)
+    }
+
+    @Test("SSL that is on never imports as off")
+    func keepsSSLOnWhateverItsMode() throws {
+        try writeNCX([conn(extra: ["SSL": "true", "SSL_PGSSLMode": "DISABLE"])])
+        #expect(try importer.collect(.connectionsOnly).connections[0].sslConfig?.portableMode == .required)
     }
 
     // MARK: - Passwords

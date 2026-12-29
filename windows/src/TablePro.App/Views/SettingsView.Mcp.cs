@@ -1,11 +1,10 @@
 using System.Globalization;
-using System.Runtime.InteropServices;
 using CommunityToolkit.WinUI.Controls;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using TablePro.App.Services;
+using TablePro.Graphics;
 using TablePro.Interop;
-using Windows.ApplicationModel.DataTransfer;
 
 namespace TablePro.App.Views;
 
@@ -54,11 +53,11 @@ public sealed partial class SettingsView
 
     private void ShowClients(IReadOnlyList<McpClientSighting> clients)
     {
-        McpClientsExpander.Items.Clear();
+        _mcpClients.Clear();
         McpClientsExpander.Description = Strings.Get(clients.Count == 0 ? "McpClientsNone" : "McpClientsSeen");
         foreach (var client in clients.Reverse())
         {
-            McpClientsExpander.Items.Add(new SettingsCard
+            _mcpClients.Add(new SettingsCard
             {
                 Header = client.Title ?? client.Name,
                 Description = Strings.Format(
@@ -149,19 +148,6 @@ public sealed partial class SettingsView
         }
     }
 
-    private void CopyMcp(string text, string done)
-    {
-        var package = new DataPackage();
-        package.SetText(text);
-        try
-        {
-            Clipboard.SetContent(package);
-            Clipboard.Flush();
-            McpNoteText.Text = Strings.Get(done);
-        }
-        catch (COMException)
-        {
-            McpNoteText.Text = Strings.Get("McpCopyFailed");
-        }
-    }
+    private void CopyMcp(string text, string done) =>
+        McpNoteText.Text = Strings.Get(ClipboardText.TrySet(text) ? done : "McpCopyFailed");
 }

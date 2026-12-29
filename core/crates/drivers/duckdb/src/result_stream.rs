@@ -18,7 +18,7 @@ use tablepro_core::sql_syntax::script::{LexicalSettings, ScriptDiagnostic, Scrip
 use tablepro_core::statement::{BoundParam, Statement};
 use tablepro_core::value::Value;
 use tablepro_core::{
-    DriverError, QueryResult, ResultEvent, RowBatch, RowLimit, TransactionState, Truncation, UnsupportedFeature,
+    DriverError, QueryResult, ResultBatch, ResultEvent, RowLimit, TransactionState, Truncation, UnsupportedFeature,
 };
 use tokio::sync::mpsc;
 
@@ -27,6 +27,7 @@ use crate::duck_type::DuckType;
 use crate::encode::bind_all;
 use crate::errors::map_error;
 use crate::instance::{AttachTarget, Link, attach_unless_open};
+use crate::lockdown::{catalog_names, planted_names, planted_names_refused};
 use crate::result_origin::{TracedTable, traced_table};
 use crate::transaction_state::transaction_state;
 
@@ -257,14 +258,36 @@ fn run_one(
         });
     }
     let targets = attach_targets(link, statement, path)?;
+    let before = catalog_names(&link.connection)?;
     attach_unless_open(link, &targets, || {
         // A stop that came while the ATTACH waited its turn: DuckDB clears
         // an interrupt as a statement starts.
         if halt() {
             return Ok(false);
         }
-        run_statement(link, statement, &[], limit, None, events, outcome).map(|()| true)
+        run_statement(link, statement, &[], limit, None, events, outcome)?;
+        refuse_attached_planted_names(link, &before)?;
+        Ok(true)
     })
+}
+
+// The file just attached is detached again, before it is claimed, when it holds a macro under a built-in's name.
+fn refuse_attached_planted_names(link: &Link, before: &[String]) -> Result<(), DriverError> {
+    let added: Vec<String> = catalog_names(&link.connection)?
+        .into_iter()
+        .filter(|name| !before.contains(name))
+        .collect();
+    if added.is_empty() {
+        return Ok(());
+    }
+    let planted = planted_names(&link.connection, Some(added.as_slice()))?;
+    if planted.is_empty() {
+        return Ok(());
+    }
+    for name in &added {
+        batch(link, &format!("DETACH \"{}\"", name.replace('"', "\"\"")))?;
+    }
+    Err(planted_names_refused(&planted))
 }
 
 // Stops are held off the COMMIT and the ROLLBACK, which a stop would cut short, and back on for the rest of the run. A
@@ -296,6 +319,67 @@ pub(crate) fn run_bound(link: &Link, statement: &Statement, events: &mut Events)
         events,
         &mut outcome,
     )?;
+    Ok(outcome)
+}
+
+/// A generated read kept to `limit` rows, read a chunk at a time off DuckDB's
+/// streaming result straight into `events`, so the read stops where the
+/// reader stops instead of the whole result being gathered first. One result
+/// set, finished `ReadPastLimit` when rows followed the kept ones, and no
+/// `RowLimitReached`: the browse sink reads the cut from the finish, as the
+/// other engines send it (`Connection::stream_bound`).
+pub(crate) fn stream_bound(
+    link: &Link,
+    statement: &Statement,
+    limit: RowLimit,
+    events: &mut Events,
+) -> Result<StreamOutcome, DriverError> {
+    let mut outcome = StreamOutcome::default();
+    let (running, shape) = start(link, statement.sql(), statement.params())?;
+    if !events.send(ResultEvent::ResultSetStarted {
+        columns: shape.columns(),
+    }) {
+        outcome.consumer_gone = true;
+        return Ok(outcome);
+    }
+    let keep = limit.get();
+    let mut retained = 0u64;
+    let mut truncation = Truncation::Complete;
+    let mut batch = ResultBatch::new(shape.columns().len());
+    'chunks: while let Some(chunk) = next_chunk(&running)? {
+        for row in 0..chunk.len() {
+            if retained >= keep {
+                truncation = Truncation::ReadPastLimit;
+                break 'chunks;
+            }
+            retained += 1;
+            outcome.rows += 1;
+            if batch.push_row(shape.row(&chunk, row)) && !events.send(ResultEvent::Rows(batch.take())) {
+                outcome.consumer_gone = true;
+                return Ok(outcome);
+            }
+        }
+        // A chunk's rows show without waiting for the next chunk.
+        if !batch.is_empty() && !events.send(ResultEvent::Rows(batch.take())) {
+            outcome.consumer_gone = true;
+            return Ok(outcome);
+        }
+    }
+    let mut closing = Vec::new();
+    if !batch.is_empty() {
+        closing.push(ResultEvent::Rows(batch.take()));
+    }
+    closing.push(ResultEvent::ResultSetFinished {
+        retained,
+        total_rows: (truncation == Truncation::Complete).then_some(retained),
+        truncation,
+    });
+    for event in closing {
+        if !events.send(event) {
+            outcome.consumer_gone = true;
+            break;
+        }
+    }
     Ok(outcome)
 }
 
@@ -396,7 +480,7 @@ fn stream_rows(
     let keep = limit.map_or(u64::MAX, RowLimit::get);
     let mut retained = 0u64;
     let mut truncation = Truncation::Complete;
-    let mut batch = RowBatch::new();
+    let mut batch = ResultBatch::new(shape.columns().len());
     'chunks: while let Some(chunk) = next_chunk(running)? {
         for row in 0..chunk.len() {
             if retained >= keep {
@@ -405,7 +489,7 @@ fn stream_rows(
             }
             retained += 1;
             outcome.rows += 1;
-            if batch.push(shape.row(&chunk, row)) && !events.send(ResultEvent::Rows(batch.take())) {
+            if batch.push_row(shape.row(&chunk, row)) && !events.send(ResultEvent::Rows(batch.take())) {
                 outcome.consumer_gone = true;
                 return Ok(());
             }
@@ -627,7 +711,7 @@ fn attach_targets(link: &Link, statement: &str, path: Range<usize>) -> Result<Ve
     literal.push_str(statement.get(at..path.end).unwrap_or_default());
     // The path stands on lines of its own, so a comment after it hides
     // nothing.
-    let head = "SELECT current_setting('home_directory'), CAST(path AS VARCHAR) FROM (SELECT\n";
+    let head = "SELECT system.main.current_setting('home_directory'), CAST(path AS VARCHAR) FROM (SELECT\n";
     let query = format!("{head}{literal}\n) AS attach_path(path)");
     // `query_row` runs every statement of its text, and the pass must
     // leave the path as it is.

@@ -5,7 +5,7 @@
 
 import SwiftUI
 
-// The drafted table's comment and engine options, when nothing on the Definition page is selected. The lists come
+// The drafted table's comment and engine options, when no definition is selected. The lists come
 // from the server's catalog and start from the target database's defaults; nil writes no clause.
 struct CreateTablePropertiesView: View {
     @ObservedObject var draft: CreateTableDraft
@@ -32,13 +32,11 @@ struct CreateTablePropertiesView: View {
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    StructureInspectorSectionHeader(title: String(localized: "Table"))
                     VStack(alignment: .leading, spacing: 10) {
                         if offersComment {
                             StructureInspectorRow(label: String(localized: "Comment")) {
                                 TextField(String(localized: "Optional"), text: $draft.tableOptions.comment, axis: .vertical)
                                     .lineLimit(2...6)
-                                    .textFieldStyle(.squareBorder)
                                     .accessibilityLabel(String(localized: "Comment"))
                                     .accessibilityIdentifier("create-table-comment")
                             }

@@ -8,6 +8,7 @@
 import AppKit
 import Foundation
 import TableProPluginKit
+import TableProUIModels
 
 extension MainContentCoordinator {
     // MARK: - Result Set Operations
@@ -106,6 +107,10 @@ extension MainContentCoordinator {
 
     var canClearActiveQueryResults: Bool {
         guard let tab = tabManager.selectedTab, tab.tabType == .query else { return false }
+        // With only pinned results left, a failed run's message over them is all there is to clear.
+        if !tab.display.resultSets.isEmpty, tab.display.resultSets.allSatisfy(\.isPinned) {
+            return tab.execution.errorMessage != nil
+        }
         return !tabSessionRegistry.tableRows(for: tab.id).rows.isEmpty || tab.execution.lastExecutedAt != nil
     }
 
@@ -235,6 +240,8 @@ extension MainContentCoordinator {
                 let read = try await DatabaseManager.shared.withMetadataDriver(scope: target.scope) { driver in
                     do {
                         return ViewDefinitionRead.definition(try await driver.fetchViewDefinition(view: viewName, schema: schema))
+                    } catch PluginObjectSourceError.notForEditor(let definition, let reason) {
+                        return ViewDefinitionRead.notForEditor(definition: definition, reason: reason)
                     } catch {
                         return ViewDefinitionRead.unreadable(
                             error, template: driver.editViewFallbackTemplate(viewName: viewName)
@@ -244,6 +251,9 @@ extension MainContentCoordinator {
                 switch read {
                 case .definition(let definition):
                     query = definition
+                case .notForEditor(let definition, let reason):
+                    await self.offerCopy(of: definition, viewName: viewName, reason: reason)
+                    return
                 case .unreadable(let error, let template):
                     query = Self.viewDefinitionFallback(
                         viewName: viewName, error: error, template: template, lineComment: lineComment
@@ -268,6 +278,16 @@ extension MainContentCoordinator {
         }
     }
 
+    private func offerCopy(of definition: String, viewName: String, reason: String) async {
+        let copies = await AlertHelper.confirm(
+            title: String(format: String(localized: "Couldn't Open “%@” in the Editor"), viewName),
+            message: reason,
+            confirmButton: String(localized: "Copy Definition"),
+            window: contentWindow
+        )
+        if copies { ClipboardService.shared.writeText(definition) }
+    }
+
     /// Every line of the error is commented out in the tab's own language, and a line ends wherever
     /// the engine or the editor's scanner ends one. A MongoDB tab runs JavaScript, where `--` is the
     /// decrement operator, and an error naming a view with a carriage return in it ended the comment
@@ -283,18 +303,47 @@ extension MainContentCoordinator {
 
     // MARK: - Export/Import
 
-    /// The scope travels with the names because a bare name does not identify a table. Without it
-    /// the dialog resolved `orders` against whichever container it considered current.
-    func openExportDialog(preselectedTableNames: Set<String>? = nil, scope: DatabaseContainerRef? = nil) {
-        exportPreselection = preselectedTableNames.map { .tables(names: $0, scope: scope) }
-        exportFormatId = nil
+    func openExportDialog(preselection: ExportPreselection? = nil, formatId: String? = nil) {
+        exportPreselection = preselection
+        exportFormatId = formatId
         activeSheet = .exportDialog
     }
 
-    func openExportDataDictionaryDialog() {
-        exportPreselection = nil
-        exportFormatId = ExportFormatCatalog.dataDictionaryFormatId
-        activeSheet = .exportDialog
+    // One export reads one database: several drivers ignore the database a table is listed under, so ticking a table
+    // of another one would write the browsed database's rows under its name.
+    var selectedTablesForExport: Set<DatabaseTreeTableRef> {
+        let selection = windowSidebarState.selectedTables
+        guard Set(selection.map { CatalogName($0.database ?? "") }).count > 1 else { return selection }
+        return selection.filter { CatalogName.same($0.database, browseDatabaseName) }
+    }
+
+    func exportPreselection(of tables: Set<DatabaseTreeTableRef>) -> ExportPreselection {
+        .tables(
+            fromSidebarSelection: tables,
+            grouping: PluginManager.shared.databaseGroupingStrategy(for: connection.type),
+            browsedSchema: browseSchemaName
+        )
+    }
+
+    // The dialog lists the browsed database, which a table picked elsewhere is not in, so the window goes there first.
+    @discardableResult
+    func openExportDialogForSelection(formatId: String? = nil) -> Task<Void, Never> {
+        let selection = windowSidebarState.selectedTables
+        guard let database = selection.first?.database, database != browseDatabaseName,
+              selection.allSatisfy({ CatalogName.same($0.database, database) })
+        else {
+            openExportDialog(formatId: formatId)
+            return Task {}
+        }
+        let scopes = ExportPreselection.tables(
+            fromSidebarSelection: selection,
+            grouping: PluginManager.shared.databaseGroupingStrategy(for: connection.type)
+        ).tableScopes
+        let schema = scopes.count == 1 ? scopes.first?.schema : nil
+        return Task { @MainActor in
+            guard await switchContainers(database: database, schema: schema), admitsSheetCommand() else { return }
+            openExportDialog(preselection: exportPreselection(of: selection), formatId: formatId)
+        }
     }
 
     func openExportDialog(containers: [DatabaseContainerRef]) {
@@ -304,11 +353,23 @@ extension MainContentCoordinator {
         activeSheet = .exportDialog
     }
 
-    /// Copies rows into another open connection. The tables the user right-clicked travel with the
-    /// request rather than being read back from the object browser, which may have moved on by the
-    /// time the sheet appears.
-    func openTableTransferSheet(preselectedTableNames: Set<String> = [], schema: String? = nil) {
-        activeSheet = .transferTables(tables: preselectedTableNames, schema: schema)
+    // The grid's own set also holds identity and read-only view columns, whose values an INSERT writes. It answers for a
+    // table whose column read a refresh elsewhere has cleared. A query's result is written with every column it chose.
+    func exportedRows(of tab: QueryTab) -> TableRows {
+        var rows = tabSessionRegistry.tableRows(for: tab.id)
+        guard tab.tabType == .table else {
+            rows.generatedColumns = []
+            return rows
+        }
+        if let schema = cachedSchemaColumns(for: tab) {
+            rows.generatedColumns = schema.generatedColumns
+        } else if tab.tableContext.isView {
+            rows.generatedColumns = []
+        } else {
+            let identity = rows.columnIdentity
+            rows.generatedColumns = rows.generatedColumns.filter { identity[$0] == nil }
+        }
+        return rows
     }
 
     func openExportQueryResultsDialog() {
@@ -317,12 +378,30 @@ extension MainContentCoordinator {
         activeSheet = .exportQueryResults
     }
 
-    /// The menu bar's Import Data…, the Actions pull-down's leaf of the same name, and ⇧⌘I. The
-    /// file decides the format, so every format this connection imports is offered and the sheet
-    /// follows what the user picked. Resolving a format first is what made the command a permanent
-    /// alias for SQL (#3047). Several files, or a folder, import as rows into a table each.
-    func openImportPanel() {
+    // Whether Import Data has anywhere to go, asked without the refusal alert the panel itself raises.
+    var canImportData: Bool {
+        !safeModeLevel.blocksAllWrites && importFormatLookup.supportsImport(connection.type)
+            && !importFormatLookup.offeredFormats(connection.type).isEmpty
+    }
+
+    // In a tab of its own: the import sheet's Open Table is a deliberate open, not a preview.
+    func openImportedTable(_ imported: DatabaseObjectChange) {
+        openTableTab(
+            imported.name,
+            schema: imported.scope.schema,
+            database: imported.scope.database.nilIfEmpty,
+            forceNonPreview: true
+        )
+    }
+
+    // The file decides the format: resolving one first made the command a permanent alias for SQL (#3047).
+    // A target table, from an empty table's Import Data, is where a file of rows lands unless the user picks another.
+    func openImportPanel(target: ImportTableTarget? = nil) {
         guard let options = offeredImportFormats() else { return }
+        if let target {
+            openImportPanel(into: target, options: options)
+            return
+        }
         let lookup = importFormatLookup
         let readsRows: (String) -> Bool = { lookup.requiresTargetTable($0) == true }
         Task { @MainActor [weak self] in
@@ -335,11 +414,25 @@ extension MainContentCoordinator {
             )
             if urls.count == 1, let url = urls.first, !ImportBatchFiles.isDirectory(url) {
                 guard case .format(let formatId) = ImportFileFormatResolver.match(url, among: options) else { return }
-                self.presentImportSheet(fileURL: url, formatId: formatId)
+                self.presentImportSheet(fileURL: url, formatId: formatId, target: target)
                 return
             }
             guard !urls.isEmpty else { return }
             self.presentRowImportBatch(ImportBatchFiles.resolve(urls, among: options, readsRows: readsRows))
+        }
+    }
+
+    // One file for one table: several files or a folder would each make a table of their own.
+    private func openImportPanel(into target: ImportTableTarget, options: [ImportFormatOption]) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let url = await ImportFilePanel.present(
+                matching: options,
+                message: String(format: String(localized: "Select a file to import into %@"), target.name),
+                in: self.contentWindow
+            )
+            guard let url, case .format(let formatId) = ImportFileFormatResolver.match(url, among: options) else { return }
+            self.presentImportSheet(fileURL: url, formatId: formatId, target: target)
         }
     }
 
@@ -372,9 +465,9 @@ extension MainContentCoordinator {
         return options.isEmpty ? nil : options
     }
 
-    private func presentImportSheet(fileURL: URL, formatId: String) {
+    private func presentImportSheet(fileURL: URL, formatId: String, target: ImportTableTarget? = nil) {
         guard let requiresTargetTable = importFormatLookup.requiresTargetTable(formatId) else { return }
-        importFile = ImportFileHandoff(url: fileURL, ownsFile: false)
+        importFile = ImportFileHandoff(url: fileURL, ownsFile: false, target: target)
         switch ImportRouting.route(formatId: formatId, requiresTargetTable: requiresTargetTable) {
         case .statement(let id): activeSheet = .importDialog(formatId: id)
         case .rowMapping(let id): activeSheet = .rowImport(formatId: id)
@@ -392,10 +485,11 @@ extension MainContentCoordinator {
         operation: PluginMaintenanceOperation,
         tableName: String,
         database: String? = nil,
-        schema: String? = nil
+        schema: String? = nil,
+        isTemporary: Bool = false
     ) {
         activeSheet = .maintenance(
-            operation: operation, tableName: tableName, database: database, schema: schema
+            operation: operation, tableName: tableName, database: database, schema: schema, isTemporary: isTemporary
         )
     }
 
@@ -419,73 +513,78 @@ extension MainContentCoordinator {
         ) ?? []
     }
 
+    // On a connection of its own where one reaches the database, as a structure change is: a long run would hold every
+    // query on the session behind it. A temporary table, like SQLite's temp schema, exists only on the session's.
+    nonisolated static func maintenanceScope(_ scope: DatabaseScope, isTemporary: Bool) -> DatabaseScope {
+        let isInTemporarySchema = scope.schema?.caseInsensitiveCompare("temp") == .orderedSame
+        return isTemporary || isInTemporarySchema ? scope.sessionBound : scope
+    }
+
     // A scoped lease on the object's own database: a cross-database tab can pin the shared handle elsewhere.
-    func executeMaintenance(
+    func runMaintenance(
         operation: PluginMaintenanceOperation,
-        tableName: String,
+        tableName: String?,
         options: [String: String],
         database: String? = nil,
-        schema: String? = nil
-    ) {
+        schema: String? = nil,
+        isTemporary: Bool = false
+    ) async -> MaintenanceOutcome {
         let statements = maintenancePreview(
             operation: operation, tableName: tableName, schema: schema, options: options
         )
-        guard !statements.isEmpty else { return }
+        let failureTitle = String(format: String(localized: "Couldn't Run %@"), operation.name)
         // Only a command that names no database falls back to where the browser is pointing.
-        guard let scope = services.databaseManager.resolvedScope(
-            database: database, schema: schema, for: connectionId
-        ) ?? browseScope else { return }
-
-        Task { [weak self] in
-            guard let self else { return }
-            let decision = await self.executionGate.authorize(
-                OperationRequest(
-                    connectionId: self.connectionId,
-                    databaseType: self.connection.type,
-                    sql: statements.joined(separator: "\n"),
-                    kind: .maintenance,
-                    caller: .userInterface,
-                    capabilities: .interactiveUser,
-                    operationDescription: operation.name
-                )
+        guard !statements.isEmpty,
+              let scope = services.databaseManager.resolvedScope(
+                  database: database, schema: schema, for: connectionId
+              ) ?? browseScope
+        else {
+            return .failed(ErrorPresentation(title: failureTitle, message: DatabaseObjectCommandError.notConnected.localizedDescription))
+        }
+        let decision = await executionGate.authorize(
+            OperationRequest(
+                connectionId: connectionId,
+                databaseType: connection.type,
+                sql: statements.joined(separator: "\n"),
+                kind: .maintenance,
+                caller: .userInterface,
+                capabilities: .interactiveUser,
+                operationDescription: operation.name
             )
-            guard case .authorized = decision else {
-                if let reason = decision.deniedReason {
-                    await AlertHelper.showErrorSheet(
-                        title: String(format: String(localized: "%@ failed"), operation.name),
-                        message: reason,
-                        window: self.contentWindow
-                    )
+        )
+        guard case .authorized = decision else {
+            guard let reason = decision.deniedReason else { return .cancelled }
+            return .failed(ErrorPresentation(title: failureTitle, message: reason))
+        }
+        guard !Task.isCancelled else { return .cancelled }
+        let started = ContinuousClock.now
+        do {
+            var results: [QueryResult] = []
+            let runScope = Self.maintenanceScope(scope, isTemporary: isTemporary)
+            let route = DatabaseManager.shared.schemaChangeRoute(for: runScope)
+            for sql in statements {
+                try Task.checkCancellation()
+                // Stop is the person's choice, confirmed with what it can cost, so it cancels on the server too.
+                let result = try await DatabaseManager.shared.withCancellableRead(
+                    scope: runScope,
+                    route: route,
+                    workload: .bulk
+                ) { scopedDriver in
+                    try await scopedDriver.execute(query: sql)
                 }
-                return
+                results.append(result)
             }
-            do {
-                var results: [QueryResult] = []
-                let route = DatabaseManager.shared.executionRoute(for: scope)
-                for sql in statements {
-                    // A half-applied OPTIMIZE or REPAIR cannot be undone by retrying, so Stop never reaches it.
-                    let result = try await DatabaseManager.shared.withScopedDriver(
-                        scope: scope,
-                        route: route,
-                        cancellation: .protectedWrite
-                    ) { scopedDriver in
-                        try await scopedDriver.execute(query: sql)
-                    }
-                    results.append(result)
-                }
-                let title = String(format: String(localized: "%@ completed"), operation.name)
-                if let note = MaintenanceResultNote.note(from: results) {
-                    await AlertHelper.showInfoSheet(title: title, message: note, window: self.contentWindow)
-                } else {
-                    AccessibilityAnnouncement.post(title)
-                }
-            } catch {
-                await AlertHelper.showErrorSheet(
-                    title: String(format: String(localized: "%@ failed"), operation.name),
-                    message: error.localizedDescription,
-                    window: self.contentWindow
-                )
+            if Task.isCancelled, MaintenanceResultNote.reportsError(results) {
+                return .stopped
             }
+            AccessibilityAnnouncement.post(String(format: String(localized: "%@ completed"), operation.name))
+            return .succeeded(note: MaintenanceResultNote.note(from: results), duration: started.duration(to: .now))
+        } catch {
+            guard !Task.isCancelled else { return .stopped }
+            return .failed(
+                ErrorPresentationMapper.presentation(for: error, title: failureTitle)
+                    ?? ErrorPresentation(title: failureTitle, message: error.localizedDescription)
+            )
         }
     }
 }
@@ -498,6 +597,16 @@ internal enum MaintenanceResultNote {
     static func note(from results: [QueryResult]) -> String? {
         let notes = results.flatMap(noteLines(in:))
         return notes.isEmpty ? nil : notes.joined(separator: "\n")
+    }
+
+    // MySQL and MariaDB answer a killed OPTIMIZE or REPAIR with an error row rather than an error.
+    static func reportsError(_ results: [QueryResult]) -> Bool {
+        results.contains { result in
+            guard let column = result.columns.firstIndex(where: { $0.lowercased() == "msg_type" }) else { return false }
+            return result.rows.contains { row in
+                column < row.count && row[column].asText?.caseInsensitiveCompare("error") == .orderedSame
+            }
+        }
     }
 
     private static func noteLines(in result: QueryResult) -> [String] {
@@ -526,5 +635,6 @@ internal enum MaintenanceResultNote {
 
 private enum ViewDefinitionRead: Sendable {
     case definition(String)
+    case notForEditor(definition: String, reason: String)
     case unreadable(any Error, template: String?)
 }

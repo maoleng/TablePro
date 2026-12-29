@@ -103,6 +103,7 @@ public sealed partial class DataGridView
         {
             return;
         }
+        CloseRefusal();
         var args = new GridEditStartingEventArgs(row, column, _cache.ReadWhole(row, column) ?? string.Empty, inPlace);
         CellEditStarting?.Invoke(this, args);
         // A TextBox cannot hold NUL, so such a value would come back changed.
@@ -124,6 +125,7 @@ public sealed partial class DataGridView
     public void EditsChanged()
     {
         ClearCellTip();
+        CloseRefusal();
         if (_data is null)
         {
             return;
@@ -141,7 +143,7 @@ public sealed partial class DataGridView
             }
         }
         _cache?.Dispose();
-        _cache = new CellCache(_data.OpenReader()) { KeepsLineBreaks = _wrapsText };
+        _cache = NewCache(_data);
         var count = _data.RowCount;
         // An edit may change any row's lines, so every wrapped row measures again around the first row in view.
         (int Row, double Part)? anchor = _heights is null ? null : FirstRowAnchor();
@@ -208,6 +210,22 @@ public sealed partial class DataGridView
             case VirtualKey.Enter when control || !_editor.AcceptsReturn:
                 Commit(refocus: true);
                 return true;
+            // Ctrl+Tab is the window's, for the next tab, once the host takes the text. The window hears the key from the
+            // editor, which closes after it, in a window with no other tab too.
+            case VirtualKey.Tab when control:
+                var session = _editSession;
+                if (!Apply())
+                {
+                    return true;
+                }
+                DispatcherQueue.TryEnqueueUi(() =>
+                {
+                    if (session == _editSession && IsEditing)
+                    {
+                        Commit(EditorFocused);
+                    }
+                });
+                return false;
             case VirtualKey.Tab:
                 // As NSTableView moves a field editor on: the next cell in the row is edited.
                 var next = edit.Column + (shift ? -1 : 1);
@@ -227,7 +245,7 @@ public sealed partial class DataGridView
     {
         var data = _data;
         var cell = (FocusedRow, FocusedColumn);
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueueUi(() =>
         {
             if (!IsEditing && ReferenceEquals(data, _data) && cell == (FocusedRow, FocusedColumn))
             {
@@ -241,17 +259,18 @@ public sealed partial class DataGridView
     // Read from the edits, not the cells, so a peer off screen fetches nothing.
     internal string CellStatus(int row, int column)
     {
-        if (_edited is null || !Contains(row, column))
+        if (!Contains(row, column))
         {
             return string.Empty;
         }
-        return _edited.GetRowMark(row) switch
+        var pending = _edited is null ? string.Empty : _edited.GetRowMark(row) switch
         {
             RowMark.Deleted => DeletedStatus,
             RowMark.Inserted => NewRowStatus,
             RowMark.Modified when _edited.IsCellEdited(row, column) => EditedStatus,
             _ => string.Empty,
         };
+        return Join(pending, TintStatus(row, column));
     }
 
     // The TextBox shows its own menu for a request from inside it, which starts on a part of its template.
@@ -286,6 +305,21 @@ public sealed partial class DataGridView
 
     private bool Commit(bool refocus)
     {
+        var session = _editSession;
+        if (!Apply())
+        {
+            return false;
+        }
+        if (session == _editSession && IsEditing)
+        {
+            CloseEditor(refocus);
+        }
+        return true;
+    }
+
+    // Hands the host the editor's text, and leaves the editor open.
+    private bool Apply()
+    {
         if (_editor is null || _edit is not { } edit)
         {
             return true;
@@ -298,7 +332,6 @@ public sealed partial class DataGridView
         // Text the editor opened with is no change: a NULL cell stays NULL.
         if (string.Equals(text, _editText, StringComparison.Ordinal))
         {
-            CloseEditor(refocus);
             return true;
         }
         var session = _editSession;
@@ -321,7 +354,7 @@ public sealed partial class DataGridView
             ShowEditError(args.Error);
             return false;
         }
-        CloseEditor(refocus);
+        _editText = text;
         return true;
     }
 
@@ -396,6 +429,12 @@ public sealed partial class DataGridView
         Canvas.SetTop(_editor, RowTop(edit.Row) - _originY);
         _editor.Width = _columns.Width(edit.Column);
         _editor.TextWrapping = _heights is null ? TextWrapping.NoWrap : TextWrapping.Wrap;
+        // A TextBox is as tall as a Normal row; a shorter or taller one moves its text by half the difference.
+        var theme = Application.Current.Resources.TryGetValue("TextControlThemePadding", out var padding)
+            && padding is Thickness thickness ? thickness : new Thickness(10, 5, 6, 6);
+        var shift = (_rowHeight - _headerHeight) / 2;
+        _editor.Padding = new Thickness(
+            theme.Left, Math.Max(0, theme.Top + shift), theme.Right, Math.Max(0, theme.Bottom + shift));
         if (_heights is not null)
         {
             // Over a wrapped cell the box wraps too and covers the row, however many lines the row shows.

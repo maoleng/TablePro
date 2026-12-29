@@ -42,6 +42,20 @@ struct AppStateLibraryTests {
         )
     }
 
+    // A read-only mode does not hold, since the core sets its folder back to 0700 before each write; a locked folder
+    // refuses that too. The lock comes off on every way out, or the fixture's folder could never be deleted.
+    private func whileLocked(_ folder: URL, _ body: () throws -> Void) throws {
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: folder.path)
+        defer {
+            do {
+                try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: folder.path)
+            } catch {
+                Issue.record("The lock on \(folder.path) stayed: \(error)")
+            }
+        }
+        try body()
+    }
+
     @Test("A library that failed to load refuses every write and leaves the file alone")
     func failedLoadRefusesWrites() throws {
         let unreadable = Data("{ not json".utf8)
@@ -78,6 +92,30 @@ struct AppStateLibraryTests {
         )
         #expect(rows.compactMap { $0["name"] as? String } == ["Kept", "New", "Unreadable"])
         #expect(rows.last?["id"] as? String == "not-a-uuid")
+    }
+
+    @Test("A DuckDB connection saved without file access bound to its file loads with it off")
+    func savedDuckDBConnectionLoadsWithoutFileAccess() throws {
+        let saved = DatabaseConnection(name: "Cube", type: .duckdb, database: "/data/cube.duckdb")
+        try JSONEncoder().encode([saved]).write(to: fixture.connectionsFile)
+
+        let loaded = try #require(makeState(syncEnabled: false).connections.first { $0.id == saved.id })
+
+        #expect(!loaded.allowsDuckDBFileAccess)
+    }
+
+    @Test("A pulled record that names its file in the other spelling of é is applied")
+    func pulledRespellingIsApplied() throws {
+        let state = makeState(syncEnabled: false)
+        let stored = DatabaseConnection(name: "Cube", type: .duckdb, database: "/data/caf\u{E9}.duckdb")
+        #expect(state.addConnection(stored))
+        var pulled = try #require(state.connections.first { $0.id == stored.id })
+        pulled.database = "/data/cafe\u{301}.duckdb"
+
+        #expect(state.applySyncedConnections([pulled]))
+
+        let applied = try #require(state.connections.first { $0.id == stored.id })
+        #expect(Array(applied.database.utf8) == Array("/data/cafe\u{301}.duckdb".utf8))
     }
 
     @Test("A connections file that no longer parses comes back as last saved")
@@ -176,13 +214,14 @@ struct AppStateLibraryTests {
         #expect(metadata.dirtyIds(for: .connection).contains(connection.id.uuidString))
     }
 
+    // Changed on purpose: the origin page replaces the welcome page and has its own seen key.
     @Test("Closing the first run without answering records every question as declined")
     func dismissedFirstRunDeclines() {
         let state = makeState(syncEnabled: false)
 
-        state.finishFirstRun(pages: [.welcome, .iCloud, .usageData])
+        state.finishFirstRun(pages: [.origin, .iCloud, .usageData])
 
-        #expect(state.onboarding.hasSeenWelcome)
+        #expect(state.onboarding.hasSeenOrigin)
         #expect(state.onboarding.syncChoice == false)
         #expect(state.onboarding.usageDataChoice == false)
     }
@@ -192,9 +231,61 @@ struct AppStateLibraryTests {
         let state = makeState(syncEnabled: false)
         state.setUsageDataEnabled(true)
 
-        state.finishFirstRun(pages: [.welcome, .usageData])
+        state.finishFirstRun(pages: [.origin, .usageData])
 
         #expect(state.onboarding.usageDataChoice == true)
+    }
+
+    @Test("A first run without the origin page leaves it unseen")
+    func firstRunWithoutOriginLeavesItUnseen() {
+        let state = makeState(syncEnabled: false)
+
+        state.finishFirstRun(pages: [.iCloud, .usageData])
+
+        #expect(state.onboarding.hasSeenOrigin == false)
+    }
+
+    @Test("A library with connections leaves the origin out and marks it seen at once")
+    func connectionsGateOutOrigin() {
+        let state = makeState(syncEnabled: false)
+        #expect(state.addConnection(DatabaseConnection(name: "Prod", type: .postgresql)))
+
+        let presentation = state.planLaunch(version: "1.0")
+
+        #expect(presentation == .firstRun([.iCloud, .usageData]))
+        #expect(state.onboarding.hasSeenOrigin)
+    }
+
+    @Test("The sample database counts as a connection")
+    func sampleGatesOutOrigin() throws {
+        let state = makeState(syncEnabled: false)
+        _ = try state.openSampleDatabase()
+
+        let presentation = state.planLaunch(version: "1.0")
+
+        #expect(presentation == .firstRun([.iCloud, .usageData]))
+        #expect(state.onboarding.hasSeenOrigin)
+    }
+
+    @Test("An empty library shows the origin, and only closing the sheet marks it seen")
+    func emptyLibraryShowsOrigin() {
+        let state = makeState(syncEnabled: false)
+
+        let presentation = state.planLaunch(version: "1.0")
+
+        #expect(presentation == .firstRun([.origin, .iCloud, .usageData]))
+        #expect(state.onboarding.hasSeenOrigin == false)
+    }
+
+    @Test("A library that failed to load shows no origin and leaves it unseen")
+    func failedLibraryLeavesOriginUnseen() throws {
+        try Data("{ not json".utf8).write(to: fixture.connectionsFile)
+        let state = makeState(syncEnabled: false)
+
+        let presentation = state.planLaunch(version: "1.0")
+
+        #expect(presentation == .firstRun([.iCloud, .usageData]))
+        #expect(state.onboarding.hasSeenOrigin == false)
     }
 
     // MARK: - Spotlight, tags and Handoff
@@ -513,12 +604,14 @@ struct AppStateLibraryTests {
         secureStore.failNextStore = true
 
         let firstAttempt = await viewModel.save(appState: state, secureStore: secureStore)
+        let firstFailure = viewModel.credentialError
         let addedId = try #require(state.connections.first?.id)
         let secondAttempt = await viewModel.save(appState: state, secureStore: secureStore)
 
         #expect(firstAttempt == nil)
-        #expect(viewModel.credentialError != nil)
+        #expect(firstFailure != nil)
         #expect(secondAttempt == addedId)
+        #expect(viewModel.credentialError == nil)
         #expect(state.connections.count == 1)
         #expect(try secureStore.retrieve(forKey: "com.TablePro.sshpassword.\(addedId.uuidString)") == "secret")
     }
@@ -589,12 +682,12 @@ struct AppStateLibraryTests {
         var renamed = original
         renamed.name = "Renamed"
 
-        try FileManager.default.removeItem(at: fixture.connectionsFile)
-        try FileManager.default.createDirectory(at: fixture.connectionsFile, withIntermediateDirectories: false)
-        #expect(!state.applySyncedConnections([renamed]))
-        #expect(!state.applySyncedConnections([renamed]))
+        // A folder that takes no new file fails the write and keeps the file, so the next write still answers for it.
+        try whileLocked(fixture.coreConnectionsFile.deletingLastPathComponent()) {
+            #expect(!state.applySyncedConnections([renamed]))
+            #expect(!state.applySyncedConnections([renamed]))
+        }
 
-        try FileManager.default.removeItem(at: fixture.connectionsFile)
         #expect(state.applySyncedConnections([renamed]))
         let reloaded = try JSONDecoder().decode([DatabaseConnection].self, from: Data(contentsOf: fixture.connectionsFile))
         #expect(reloaded.map(\.name) == ["Renamed"])
@@ -672,7 +765,7 @@ struct AppStateLibraryTests {
         viewModel.newDatabaseName = "scratch"
         viewModel.createNewDatabase()
 
-        await viewModel.testConnection()
+        await viewModel.testConnection(appState: state)
         #expect(viewModel.testResult?.success == true)
         #expect(!FileManager.default.fileExists(atPath: fixture.documentsFile("scratch.db").path))
 
@@ -692,7 +785,7 @@ struct AppStateLibraryTests {
         viewModel.newDatabaseName = "analytics"
         viewModel.createNewDatabase()
 
-        await viewModel.testConnection()
+        await viewModel.testConnection(appState: state)
 
         #expect(viewModel.testResult?.success == true)
         #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.documentsDirectory.path).isEmpty)
@@ -947,6 +1040,60 @@ struct AppStateLibraryTests {
         #expect(try keysInFile() == [ids[0]: legacyKey(for: ids[0])])
         #expect(try store.retrieve(forKey: "com.TablePro.sshkeydata.\(ids[1].uuidString)") == legacyKey(for: ids[1]))
         #expect(metadata.dirtyIds(for: .connection).isEmpty)
+    }
+
+    @Test("A save the library does not write leaves the record and its secrets as they were, and says so")
+    func unwrittenSaveWritesNoSecret() async throws {
+        let secureStore = MockSecureStore()
+        let state = makeState(syncEnabled: false, secureStore: secureStore)
+        let original = DatabaseConnection(name: "Orders", type: .postgresql, host: "a.example.com", port: 5_432)
+        #expect(state.addConnection(original))
+        let form = fixture.makeFormViewModel(editing: original)
+        form.host = "b.example.com"
+        form.password = "for-b"
+        let folder = fixture.coreConnectionsFile.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: folder.path)
+        let saved = await form.save(appState: state, secureStore: secureStore)
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: folder.path)
+
+        #expect(saved == nil)
+        #expect(form.saveFailure == .notWritten(.connection))
+        #expect(state.connections.first?.host == "a.example.com")
+        #expect(try secureStore.retrieve(forKey: ConnectionSecretKind.password.account(for: original.id)) == nil)
+    }
+
+    @Test("A duplicate the library does not write adds no copy and no secrets, and says why")
+    func unwrittenDuplicateIsReported() throws {
+        let secureStore = MockSecureStore()
+        let state = makeState(syncEnabled: false, secureStore: secureStore)
+        let shown = DatabaseConnection(name: "Orders", type: .postgresql, host: "a.example.com", port: 5_432)
+        #expect(state.addConnection(shown))
+        try secureStore.store("secret", forKey: ConnectionSecretKind.password.account(for: shown.id))
+        let folder = fixture.coreConnectionsFile.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: folder.path)
+        let outcome = state.duplicateConnection(shown.id)
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: folder.path)
+
+        #expect(outcome == .notWritten)
+        #expect(LibraryWriteFailure(outcome, kind: .connection) == .notWritten(.connection))
+        #expect(state.connections.map(\.id) == [shown.id])
+        #expect(LibraryWriteFailure(state.duplicateConnection(UUID()), kind: .connection) == .removed(.connection))
+    }
+
+    @Test("Duplicate copies the record as stored now, with the secrets it holds now")
+    func duplicateCopiesTheStoredRecord() throws {
+        let secureStore = MockSecureStore()
+        let state = makeState(syncEnabled: false, secureStore: secureStore)
+        let shown = DatabaseConnection(name: "Orders", type: .postgresql, host: "a.example.com", port: 5_432)
+        #expect(state.addConnection(shown))
+        #expect(state.mutateConnection(shown.id) { $0.host = "b.example.com" } == .applied)
+        try secureStore.store("for-b", forKey: ConnectionSecretKind.password.account(for: shown.id))
+
+        #expect(state.duplicateConnection(shown.id) == .applied)
+
+        let copy = try #require(state.connections.first { $0.id != shown.id })
+        #expect(copy.host == "b.example.com")
+        #expect(try secureStore.retrieve(forKey: ConnectionSecretKind.password.account(for: copy.id)) == "for-b")
     }
 }
 

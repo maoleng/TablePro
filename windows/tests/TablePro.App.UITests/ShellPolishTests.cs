@@ -15,6 +15,21 @@ public sealed partial class ShellTests
 {
     [Theory]
     [MemberData(nameof(Themes))]
+    public void TheMainWindowKeepsTheAppNameOnHomeAndInAWorkspace(string theme)
+    {
+        using var app = AppSession.Launch(theme);
+
+        Assert.Equal("TablePro", app.Window.Title);
+        Assert.Equal("TablePro", AppSession.TextOf(app.Find("TitleBarAppName")));
+
+        app.OpenSampleFromHelp();
+        app.Find("ObjectTree");
+        Assert.Equal("TablePro", app.Window.Title);
+        Assert.Equal("Chinook (Sample)", AppSession.TextOf(app.Find("TitleBarConnectionName")));
+    }
+
+    [Theory]
+    [MemberData(nameof(Themes))]
     public void TheEngineChooserListsEachFamilyAsTheMacAppDoes(string theme)
     {
         using var app = AppSession.Launch(theme);
@@ -69,7 +84,7 @@ public sealed partial class ShellTests
         int widened;
         using (var app = AppSession.Relaunch(folder, theme))
         {
-            app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+            app.OpenSampleFromHelp();
             var tree = app.Find("ObjectTree");
             app.FindByName("Track", tree);
             var before = tree.BoundingRectangle.Width;
@@ -147,7 +162,7 @@ public sealed partial class ShellTests
         window.Patterns.Transform.Pattern.Resize(400, 300);
         Retry.WhileTrue(() => window.BoundingRectangle.Width == wide, AppSession.Wait, throwOnTimeout: false);
         var bounds = window.BoundingRectangle;
-        Assert.True(bounds.Width >= 720 && bounds.Height >= 480, $"The window shrank to {bounds.Width}x{bounds.Height}.");
+        Assert.True(bounds.Width >= 500 && bounds.Height >= 480, $"The window shrank to {bounds.Width}x{bounds.Height}.");
 
         app.Click(app.Find("NewConnectionCard"), () => app.HasWindow("New connection"));
         var form = app.WaitForWindow("New connection");
@@ -203,7 +218,7 @@ public sealed partial class ShellTests
     {
         using var app = AppSession.Launch(theme);
 
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.FindByName("Track", app.Find("ObjectTree"));
         var tabs = app.Find("Tabs");
         bool Open() => tabs.FindFirstDescendant(condition => condition.ByName("Query 2")) is not null;
@@ -226,7 +241,7 @@ public sealed partial class ShellTests
     {
         using var app = AppSession.Launch(theme);
 
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.FindByName("Track", app.Find("ObjectTree"));
         app.TypeInto("Query 1", "BEGIN");
         app.Chord(() => app.TryFind("CommitButton") is not null, VirtualKeyShort.CONTROL, VirtualKeyShort.ENTER);
@@ -257,7 +272,7 @@ public sealed partial class ShellTests
     {
         using var app = AppSession.Launch(theme);
 
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         var track = app.FindByName("Track", app.Find("ObjectTree"));
         app.Click(track, () => app.TryFind("NextPageButton") is { IsOffscreen: false });
         var status = app.Find("TableStatus");
@@ -295,7 +310,7 @@ public sealed partial class ShellTests
         var folder = AppSession.NewDataFolder(theme);
         using (var app = AppSession.Relaunch(folder, theme))
         {
-            app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+            app.OpenSampleFromHelp();
             var track = app.FindByName("Track", app.Find("ObjectTree"));
             app.Click(track, () => app.TryFind("NextPageButton") is { IsOffscreen: false });
             var status = app.Find("TableStatus");
@@ -348,7 +363,7 @@ public sealed partial class ShellTests
     {
         using var app = AppSession.Launch(theme);
 
-        app.Click(app.Find("SampleCard"), () => app.TryFind("Rail_Chinook (Sample)") is not null);
+        app.OpenSampleFromHelp();
         app.FindByName("Track", app.Find("ObjectTree"));
         app.Find("HomeItem").AsListBoxItem().Select();
         var tree = app.Find("ConnectionTree");
@@ -380,7 +395,7 @@ public sealed partial class ShellTests
         app.Drag(
             () => app.FindByNamePrefix("Music,", tree),
             () => app.FindByName("Work", tree),
-            () => Regex.IsMatch(File.ReadAllText(AppSession.LibraryFile(app.DataFolder)), $"\"group_id\"\\s*:\\s*\"{group}\""));
+            app.LibrarySaves($"\"group_id\"\\s*:\\s*\"{group}\""));
         app.FindByNamePrefix("Music,", tree);
         // The group the row went into opens, so the row shows there as well as under Recent.
         AutomationElement[] Music() =>

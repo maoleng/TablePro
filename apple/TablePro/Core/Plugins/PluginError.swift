@@ -16,6 +16,7 @@ enum PluginError: LocalizedError {
     case pluginConflict(existingName: String)
     case downloadFailed(String)
     case pluginNotInstalled(String)
+    case pluginInstallManaged(String)
     case pluginUpdateUnavailable(reason: String)
     case invalidDescriptor(pluginId: String, reason: String)
     case unknownDatabaseType(String)
@@ -50,15 +51,20 @@ enum PluginError: LocalizedError {
         case .installFailed(let reason):
             return String(format: String(localized: "Plugin installation failed: %@"), reason)
         case .pluginConflict(let existingName):
-            return String(format: String(localized: "A built-in plugin \"%@\" already provides this bundle ID"), existingName)
+            return String(format: String(localized: "A built-in plugin “%@” already provides this bundle ID"), existingName)
         case .downloadFailed(let reason):
             return String(format: String(localized: "Plugin download failed: %@"), reason)
         case .pluginNotInstalled(let databaseType):
             return String(format: String(localized: "The %@ plugin is not installed."), databaseType)
+        case .pluginInstallManaged(let databaseType):
+            return String(
+                format: String(localized: "The %@ plugin is not installed, and your organization manages plugins on this Mac."),
+                databaseType
+            )
         case .pluginUpdateUnavailable(let reason):
             return reason
         case .invalidDescriptor(let pluginId, let reason):
-            return String(format: String(localized: "Plugin '%@' has an invalid descriptor: %@"), pluginId, reason)
+            return String(format: String(localized: "Plugin “%@” has an invalid descriptor: %@"), pluginId, reason)
         case .unknownDatabaseType(let databaseType):
             return String(format: String(localized: "TablePro doesn't recognize the database type “%@”."), databaseType)
         case .pluginLoadFailed(_, let pluginName, _):
@@ -82,9 +88,9 @@ enum PluginError: LocalizedError {
         case .unknownDatabaseType:
             return String(localized: "Edit the connection and choose its database type.")
         case .pluginLoadFailed:
-            return String(localized: "Update or reinstall the plugin in Settings > Extensions.")
+            return String(localized: "Update or reinstall the plugin in Settings > Plugins.")
         case .pluginInstallFailed:
-            return String(localized: "Try again, or install the plugin from Settings > Extensions.")
+            return String(localized: "Try again, or install the plugin from Settings > Plugins.")
         default:
             return nil
         }

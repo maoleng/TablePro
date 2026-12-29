@@ -35,13 +35,27 @@ internal static class Strings
     // Names or phrases in a run, with the language's separator between them.
     public static string List(IEnumerable<string> items) => string.Join(Get("ListSeparator"), items);
 
+    // Names in a run that ends with "and"; two take a pattern of their own, since English puts no comma between them.
+    public static string ListAnd(IReadOnlyList<string> items)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        return items.Count switch
+        {
+            0 => string.Empty,
+            1 => items[0],
+            2 => Format("ListAndTwo", items[0], items[1]),
+            _ => Format("ListAndLast", List(items.Take(items.Count - 1)), items[^1]),
+        };
+    }
+
     // A code with no wording here falls back to the server's own message, then a general one.
     public static string Error(CoreError error)
     {
         ArgumentNullException.ThrowIfNull(error);
         for (var index = error.Codes.Count - 1; index >= 0; index--)
         {
-            var text = Get("Error_" + error.Codes[index].Replace('.', '_'));
+            var key = "Error_" + error.Codes[index].Replace('.', '_');
+            var text = Named(key + "_path", error.Path) ?? Named(key + "_address", error.Redirect) ?? Get(key);
             if (!string.IsNullOrEmpty(text))
             {
                 return error.Server is { } server ? Format("ErrorWithServerMessage", text, server.Message) : text;
@@ -50,6 +64,10 @@ internal static class Strings
 
         return error.Server?.Message ?? Format("Error_Unknown", error.Code);
     }
+
+    // The wording that names what the error is about, where there is one.
+    private static string? Named(string key, string? subject) =>
+        subject is not null && Get(key).Length > 0 ? Format(key, subject) : null;
 
     public static string Error(Exception exception) => exception switch
     {

@@ -689,6 +689,27 @@ struct IOSConnectionImportServiceTests {
         #expect(try store.retrieve(forKey: ConnectionSecretKind.keyPassphrase.account(for: id)) == "key0")
     }
 
+    @Test("Secrets the Keychain refuses are counted, and the connection still imports")
+    func refusedSecretsAreCounted() async throws {
+        var builder = ConnectionBundleBuilder(appVersion: "Tests")
+        builder.addConnection(settings(), ref: "c1", credentials: ExportableCredentials(
+            password: "pw0", sshPassword: "ssh0", keyPassphrase: "key0",
+            sslClientKeyPassphrase: nil, totpSecret: nil, pluginSecureFields: nil
+        ))
+        let sealed = try await ConnectionBundleCodec.encode(try builder.build(), passphrase: "correct horse")
+        let bundle = try await ConnectionBundleCodec.decode(sealed, passphrase: "correct horse")
+        let preview = try await IOSConnectionImportService.preview(of: bundle, fileName: "Tests.tablepro", appState: appState)
+        store.refusesStores = true
+
+        let outcome = await apply(preview)
+
+        let id = try #require(appState.connections.first?.id)
+        #expect(outcome.connectionsAdded == 1)
+        #expect(outcome.passwordsNotKept == 3)
+        #expect(outcome.connectionIds == [id])
+        #expect(outcome.handoff(from: .fileOrLink) == .select([id]))
+    }
+
     @Test("An imported tunnel keeps its TOTP settings and restores the secret")
     func importRestoresTOTP() async throws {
         var builder = ConnectionBundleBuilder(appVersion: "Tests")
@@ -765,19 +786,23 @@ struct IOSConnectionImportServiceTests {
         }
     }
 
-    @Test("An unknown SSL mode imports as required, never as off")
-    func unknownSSLModeImportsRequired() async throws {
+    @Test("An unknown SSL mode waits for the person and imports as Verify Full")
+    func unknownSSLModeImportsVerifyFull() async throws {
         let bundle = try ConnectionBundle(appVersion: "Tests", connections: [
             BundleConnection(ref: "c1", settings: settings(ssl: ExportableSSLConfig(mode: "strict-ish")))
         ])
         let preview = try await analyzed(bundle)
-        #expect(preview.connections.first?.warnings.isEmpty == false)
+        let row = try #require(preview.connections.first)
+        #expect(!row.warnings.isEmpty)
+        var selection = ImportSelection.defaults(for: preview)
+        #expect(selection.resolution(for: row.ref) == nil)
 
-        await apply(preview)
+        selection.setSelected(true, connection: row.ref, in: preview)
+        await apply(preview, selection)
 
         let connection = try #require(appState.connections.first)
         #expect(connection.sslEnabled)
-        #expect(connection.sslConfiguration?.mode == .require)
+        #expect(connection.sslConfiguration?.mode == .verifyFull)
     }
 
     @Test("A disabled SSL mode imports with SSL off")
@@ -841,13 +866,25 @@ struct IOSConnectionImportServiceTests {
 
     // MARK: - Settings
 
-    @Test(
-        "A Mac confirmation level imports as Confirm Writes",
-        arguments: ["alert", "alertFull", "safeMode", "safeModeFull"]
-    )
-    func macConfirmationLevelImportsAsConfirmWrites(_ wireValue: String) async throws {
+    @Test("Each Mac level imports as its own level", arguments: [
+        ("alert", SafeModeLevel.confirmWrites),
+        ("alertFull", .confirmAll),
+        ("safeMode", .confirmWritesWithProof),
+        ("safeModeFull", .confirmAllWithProof)
+    ])
+    func macConfirmationLevelImportsAsItself(_ wireValue: String, _ level: SafeModeLevel) async throws {
         let connection = try await importedConnection(settings(safeModeLevel: wireValue))
-        #expect(connection.safeModeLevel == .confirmWrites)
+        #expect(connection.safeModeLevel == level)
+    }
+
+    @Test("Every level survives an export and import", arguments: SafeModeLevel.allCases)
+    func everyLevelRoundTripsThroughAFile(_ level: SafeModeLevel) async throws {
+        var original = DatabaseConnection(name: "Orders", type: .postgresql, host: "db.example.com")
+        original.safeModeLevel = level
+        original.isReadOnly = level.blocksWrites
+        let exported = IOSConnectionExportService.portableSettings(for: original, keepingLocalCredentials: true)
+        let connection = try await importedConnection(settings(safeModeLevel: exported.safeModeLevel))
+        #expect(connection.safeModeLevel == level)
     }
 
     @Test("A Mac Silent connection imports as Off")
@@ -874,10 +911,10 @@ struct IOSConnectionImportServiceTests {
         #expect(connection.isReadOnly)
     }
 
-    @Test("An unrecognized level imports as Confirm Writes instead of Off")
-    func unrecognizedLevelImportsAsConfirmWrites() async throws {
+    @Test("An unrecognized level imports as Read-Only instead of a looser level")
+    func unrecognizedLevelImportsAsReadOnly() async throws {
         let connection = try await importedConnection(settings(safeModeLevel: "someFutureLevel"))
-        #expect(connection.safeModeLevel == .confirmWrites)
+        #expect(connection.safeModeLevel == .readOnly)
     }
 
     @Test("Explicit timeout overrides import with query zero intact")
@@ -980,6 +1017,37 @@ struct IOSConnectionImportServiceTests {
         #expect(config.authMethod == .sshAgent)
         let hop = try #require(config.jumpHosts.first)
         #expect(hop.macAuthMethod == .sshAgent)
+    }
+
+    // MARK: - Picking rows
+
+    @Test("Picking rows in the review writes only what changed, and a query keeps its choice while its connection is out")
+    func pickingRowsInTheReview() async throws {
+        var builder = ConnectionBundleBuilder(appVersion: "Tests")
+        builder.addConnection(settings(), ref: "c1")
+        builder.addConnection(settings(name: "Reports", host: "reports.example.com"), ref: "c2")
+        let query = builder.addSavedQuery(name: "Daily active users", sql: "select 1", keyword: nil, connection: "c1")
+        let preview = try await analyzed(try builder.build())
+        let orders = MobileConnectionImportSheet.ImportRowID.connection(try ref(of: "Orders", in: preview))
+        let reports = MobileConnectionImportSheet.ImportRowID.connection(try ref(of: "Reports", in: preview))
+        let users = MobileConnectionImportSheet.ImportRowID.query(query)
+        var review = MobileConnectionImportSheet.Review(preview: preview, selection: .defaults(for: preview))
+        func picked() -> Set<MobileConnectionImportSheet.ImportRowID> {
+            review.pickedRows(review.plan(targetProjectId: nil).queryStatuses)
+        }
+        #expect(picked() == [orders, reports, users])
+
+        var shown = picked()
+        review.pick([reports, users], from: shown)
+        #expect(picked() == [reports])
+
+        shown = picked()
+        review.pick([orders, reports], from: shown)
+        #expect(picked() == [orders, reports, users])
+
+        shown = picked()
+        review.pick([orders, reports], from: shown)
+        #expect(picked() == [orders, reports])
     }
 }
 

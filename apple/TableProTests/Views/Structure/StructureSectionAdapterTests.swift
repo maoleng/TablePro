@@ -54,6 +54,25 @@ struct StructureSectionAdapterTests {
         return manager
     }
 
+    @Test("Columns: the Filter field and a sort keep each column's number, its place in the table")
+    func filteredColumnsKeepTheirNumbers() {
+        let editor = makeEditor(manager: columns(named: ["id", "name", "email", "created_at"]))
+        let adapter = editor.adapter(for: .columns)
+        let model = adapter.model
+
+        editor.searchText = "created"
+
+        #expect(model.rowCount == 1)
+        #expect(model.rowNumber(atDisplayRow: 0) == 4)
+        #expect(model.rowNumberCeiling == 4)
+
+        editor.searchText = ""
+        adapter.sortDidChange(SortState(
+            columns: [SortColumn(columnIndex: 0, direction: .descending, columnName: "Name")], source: .user
+        ))
+        #expect((0..<4).compactMap { model.rowNumber(atDisplayRow: $0) } == [2, 1, 3, 4])
+    }
+
     @Test("Columns: Add Row appends a placeholder column")
     func columnsAddsColumn() {
         let editor = makeEditor()
@@ -76,6 +95,13 @@ struct StructureSectionAdapterTests {
         let before = editor.manager.workingForeignKeys.count
         editor.adapter(for: .foreignKeys).gridAddRow()
         #expect(editor.manager.workingForeignKeys.count == before + 1)
+    }
+
+    // An unnamed grid reads "Data grid", which tells the four pages of a table's structure apart by nothing.
+    @Test("VoiceOver names each section's grid by its page", arguments: StructureSection.allCases)
+    func gridIsNamedByItsSection(section: StructureSection) {
+        let adapter = makeEditor(type: .postgresql).adapter(for: section)
+        #expect(adapter.model.configuration.accessibilityLabel == section.displayName)
     }
 
     @Test("Each section adds only its own kind of definition", arguments: StructureSection.allCases)

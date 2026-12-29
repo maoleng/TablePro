@@ -1,5 +1,6 @@
 import Foundation
 import os
+import Security
 import TableProPluginKit
 import TableProWeaviateClient
 import TableProWeaviateCore
@@ -18,6 +19,9 @@ internal final class WeaviatePluginDriver: PluginDatabaseDriver, @unchecked Send
     }
 
     var serverVersion: String? { lock.withLock { client?.serverVersion } }
+    var serverIdentity: PluginServerIdentity? {
+        lock.withLock { client.map { PluginServerIdentity(product: "Weaviate", version: $0.serverVersion) } }
+    }
 
     var supportsTransactions: Bool { false }
 
@@ -44,10 +48,17 @@ internal final class WeaviatePluginDriver: PluginDatabaseDriver, @unchecked Send
         )
         let deadline = PluginConnectDeadline(milliseconds: connectTimeoutMilliseconds)
         let timeout = queryTimeout
+        var serverTrustCheck: WeaviateServerTrustCheck?
+        if !skipTLS, let serverTrust = try PluginServerTrust.make(for: config.ssl, serverName: config.tunneledServerName) {
+            serverTrustCheck = { (trust: SecTrust, host: String) -> (any Error)? in
+                serverTrust.refusal(of: trust, host: host)
+            }
+        }
         let transport = URLSessionWeaviateTransport(
             resourceTimeout: HttpQueryTimeout.sessionResourceTimeout,
             skipTLSVerify: skipTLS,
-            tunneledTrust: tunneledTrust(skippingVerification: skipTLS)
+            serverTrustCheck: serverTrustCheck,
+            clientCredential: try PluginClientCertificate.credential(for: config.ssl)
         )
         let client = WeaviateClient(
             settings: settings,
@@ -59,13 +70,6 @@ internal final class WeaviatePluginDriver: PluginDatabaseDriver, @unchecked Send
             self.client = client
             cachedCollections.removeAll()
         }
-    }
-
-    private func tunneledTrust(skippingVerification: Bool) -> WeaviateTunneledTrust? {
-        guard !skippingVerification, config.ssl.verifiesCertificate, let serverName = config.tunneledServerName else {
-            return nil
-        }
-        return WeaviateTunneledTrust(serverName: serverName, checksServerName: config.ssl.verifiesHostname)
     }
 
     func disconnect() {

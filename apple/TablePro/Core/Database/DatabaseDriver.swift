@@ -23,9 +23,19 @@ protocol DatabaseDriver: AnyObject, Sendable {
 
     var hasLostConnection: Bool { get }
 
-    /// Server version string (e.g., "8.0.35" for MySQL)
-    /// Optional - not all drivers may implement this
+    // The table this session holds IDENTITY_INSERT for, as far as the texts sent through this driver tell.
+    var identityInsertHolder: ExplicitIdentityInsert.Holder { get }
+
+    // Whether this session's server takes a SAVEPOINT, nil until one was tried. A server that refuses one aborts the
+    // transaction it was sent in.
+    var takesSavepoints: Bool? { get }
+    func noteTakesSavepoints(_ takes: Bool)
+
+    // The raw string the server reported, which version checks parse. What people read is `serverIdentity`.
     var serverVersion: String? { get }
+
+    // Nil until a connect succeeded.
+    var serverIdentity: PluginServerIdentity? { get }
 
     /// The warning the server sent with the last login that succeeded. See
     /// `PluginDatabaseDriver.connectionWarning`.
@@ -105,6 +115,20 @@ protocol DatabaseDriver: AnyObject, Sendable {
         context: PluginStatementContext
     ) async throws -> QueryResult
 
+    // Whether this driver fills a column-batch sink (#4523) instead of allocating `[[PluginCellValue]]`. Only when true
+    // does `QueryExecutor` take the sink path, so a driver that stays on the row path is untouched.
+    var providesColumnBatchSink: Bool { get }
+
+    // Runs a user query writing each cell straight into `sink`'s store; returns the result's shape and run with no rows.
+    // Called only when `providesColumnBatchSink` is true.
+    func executeUserQuery(
+        query: String,
+        rowCap: Int?,
+        parameters: [Any?]?,
+        context: PluginStatementContext,
+        into sink: StoredResultSink
+    ) async throws -> QueryResult
+
     func executeParameterized(
         query: String,
         parameters: [Any?],
@@ -143,6 +167,13 @@ protocol DatabaseDriver: AnyObject, Sendable {
     /// Send `query` as one batch and read it to the end. Returns nil when the driver cannot, and the caller runs the
     /// text statement by statement instead. A server error inside the batch is part of the answer, not a throw.
     func executeBatch(query: String, rowCap: Int?, parameters: [Any?]?) async throws -> QueryBatchResult?
+
+    func executeBatch(
+        query: String,
+        rowCap: Int?,
+        parameters: [Any?]?,
+        context: PluginStatementContext
+    ) async throws -> QueryBatchResult?
 
     var supportsStatementBatches: Bool { get }
 
@@ -211,6 +242,11 @@ protocol DatabaseDriver: AnyObject, Sendable {
     // The CREATE INDEX and COMMENT statements `fetchTableDDL` does not carry inline.
     func fetchIndexDDL(table: String, schema: String?) async throws -> [String]
     func fetchCommentDDL(table: String, schema: String?) async throws -> [String]
+    // What one table's DDL shown on its own adds around those pieces; nil keeps the dependent sequences and types.
+    func fetchStandaloneTableDDL(table: String, schema: String?) async throws -> PluginStandaloneTableDDL?
+    // The OWNER TO and GRANT statements, nil where the engine keeps no owner or privileges per table.
+    func fetchTableAccessDDL(table: String, schema: String?) async throws -> PluginTableAccessDDL?
+    func fetchTableAccess(table: String, schema: String?) async throws -> PluginTableAccessInfo?
 
     func fetchTriggers(table: String, schema: String?) async throws -> [TriggerInfo]
 
@@ -220,6 +256,8 @@ protocol DatabaseDriver: AnyObject, Sendable {
     func generateDropTriggerSQL(name: String, table: String, schema: String?) -> String?
     var triggerEditUsesReplace: Bool { get }
     var supportsTransactionalDDL: Bool { get }
+    // False where a function and a procedure of one name are two objects, as on MySQL.
+    var routinesShareOneNamespace: Bool { get }
 
     var unsupportedStructureColumnFields: Set<StructureColumnField> { get }
     var unsupportedIndexTypes: Set<String> { get }
@@ -337,6 +375,10 @@ protocol DatabaseDriver: AnyObject, Sendable {
     /// Fetch the source of one trigger.
     func fetchTriggerDDL(_ trigger: TriggerInfo) async throws -> String
 
+    /// Mirrors `PluginDatabaseDriver.fetchCatalogSideObjects(_:)`: the side kinds of a catalog load in as few round
+    /// trips as the engine allows.
+    func fetchCatalogSideObjects(_ request: CatalogSideRequest) async -> CatalogSideObjects
+
     // Mirrors `PluginDatabaseDriver.serverObjectKinds`: asked of the live driver, never of the type.
     var serverObjectKinds: [PluginServerObjectKind] { get }
     func fetchServerObjects(ofKind kindId: String, schema: String?) async throws -> [ServerObjectInfo]
@@ -423,6 +465,9 @@ protocol DatabaseDriver: AnyObject, Sendable {
 
     func fetchViewRowEditing(view: String, schema: String?) async throws -> PluginViewRowEditing?
 
+    // Whether this table's key names one row of a read of it, which a page seek past an edge row relies on.
+    func primaryKeyNamesOneRow(inTable table: String, schema: String?) async throws -> Bool
+
     // MARK: - Table Options
 
     /// Nil where the engine has no table options.
@@ -467,6 +512,12 @@ protocol DatabaseDriver: AnyObject, Sendable {
     /// transaction over one the user already has open on the same session.
     func sessionTransactionState() async -> PluginSessionTransactionState
 
+    // What the session holds that its statements' text does not show, which a reconnect reports as lost.
+    var sessionHeldState: PluginSessionHeldState { get }
+
+    // What the startup commands left, which every new session gets again, is no loss.
+    func startupCommandsFinished()
+
     /// Reads and consumes what the session printed on the server since the last read.
     func fetchServerOutput() async throws -> PluginServerOutput
 
@@ -491,11 +542,28 @@ protocol DatabaseDriver: AnyObject, Sendable {
     func truncateTableStatements(table: String, schema: String?, cascade: Bool) -> [String]?
     func dropObjectStatement(name: String, objectType: String, schema: String?, cascade: Bool) -> String?
 
-    func streamRows(query: String, safeModeIsReadOnly: Bool) -> AsyncThrowingStream<PluginStreamElement, Error>
-    func streamExportRows(query: String, safeModeIsReadOnly: Bool) -> AsyncThrowingStream<PluginExportStreamElement, Error>
+    // `addsValueTypeColumns` is the reader's word that it takes `PluginStreamHeader.valueTypeColumns`.
+    func streamRows(
+        query: String,
+        safeModeIsReadOnly: Bool,
+        addsValueTypeColumns: Bool,
+        isTyped: Bool
+    ) -> AsyncThrowingStream<PluginStreamElement, Error>
+    // `isTyped`: see `PluginStatementContext.isTyped`.
+    func streamExportRows(
+        query: String,
+        safeModeIsReadOnly: Bool,
+        isTyped: Bool
+    ) -> AsyncThrowingStream<PluginExportStreamElement, Error>
 
     /// Quote an identifier (table or column name) using the driver's quoting style
     func quoteIdentifier(_ name: String) -> String
+
+    // See `PluginDatabaseDriver.literal(for:valueType:)`.
+    func literal(for value: PluginCellValue, valueType: String) -> String?
+
+    // See `PluginDatabaseDriver.valueTypeExpression(forColumn:typeName:)`.
+    func valueTypeExpression(forColumn column: String, typeName: String) -> String?
 
     /// Escape a string value for safe use in SQL string literals
     func escapeStringLiteral(_ value: String) -> String
@@ -509,6 +577,9 @@ protocol DatabaseDriver: AnyObject, Sendable {
     func foreignKeyEnableStatements() -> [String]?
     func rowUpdateStatement(table: String, assignments: String, predicate: String) -> String?
     func rowDeleteStatement(table: String, predicate: String?) -> String?
+
+    // The plugin's `windowedStatement`: nil keeps the dialect's own row-limit spelling.
+    func windowedStatement(_ statement: String, columns: [String], limit: Int, offset: Int) -> String?
 
     // Definition SQL for clipboard copy
     func generateColumnDefinitionSQL(column: PluginColumnDefinition) -> String?
@@ -546,9 +617,9 @@ protocol DatabaseReporting: DatabaseDriver {
 
 /// Default implementation for common operations
 extension DatabaseDriver {
-    /// Default implementation returns nil
-    /// Override in drivers that support version querying
     var serverVersion: String? { nil }
+
+    var serverIdentity: PluginServerIdentity? { nil }
 
     var connectionWarning: String? { nil }
 
@@ -559,6 +630,28 @@ extension DatabaseDriver {
     }
 
     func executeBoundedQuery(query: String, rowCap: Int) async throws -> QueryResult? { nil }
+
+    var providesColumnBatchSink: Bool { false }
+
+    // The default for a driver that stays on the row path: run it and replay the rows through the sink, so the store
+    // ends up the same. The host takes the sink path only when `providesColumnBatchSink` is true, so a row-path driver
+    // never reaches this; it keeps the protocol total. `fetchQueryDataViaSink` reads the store, not the returned rows.
+    func executeUserQuery(
+        query: String,
+        rowCap: Int?,
+        parameters: [Any?]?,
+        context: PluginStatementContext,
+        into sink: StoredResultSink
+    ) async throws -> QueryResult {
+        let result = try await executeUserQuery(query: query, rowCap: rowCap, parameters: parameters, context: context)
+        sink.begin(columns: result.columns, columnTypeNames: [], columnKinds: nil)
+        rows: for row in result.rows {
+            for (column, cell) in row.enumerated() { sink.append(cell: cell, column: column) }
+            if !sink.endRow() { break rows }
+        }
+        _ = sink.endBatch()
+        return result
+    }
 
     // A driver without its own overload ignores every field, so a read-only mode, a statement policy or a catalog pin
     // it was asked for would silently not happen.
@@ -576,6 +669,17 @@ extension DatabaseDriver {
     func readOnlyRunContext(safeModeIsReadOnly: Bool) -> PluginStatementContext? {
         guard safeModeIsReadOnly, enforcesReadOnlyMode else { return nil }
         return PluginStatementContext(enforcesReadOnly: true)
+    }
+
+    // What a grid tab's own read carries: Read-Only's context when it applies, and the tab it fills, so a driver that
+    // pages per browse moves only that tab's pages. Nil for a read that is neither, which keeps the calls it always made.
+    func runContext(safeModeIsReadOnly: Bool, filling browse: UUID?) -> PluginStatementContext? {
+        var context = readOnlyRunContext(safeModeIsReadOnly: safeModeIsReadOnly)
+        if let browse {
+            context = context ?? PluginStatementContext()
+            context?.browse = browse
+        }
+        return context
     }
 
     func executeRead(query: String) async throws -> QueryResult {
@@ -640,6 +744,12 @@ extension DatabaseDriver {
 
     func fetchCommentDDL(table: String, schema: String?) async throws -> [String] { [] }
 
+    func fetchStandaloneTableDDL(table: String, schema: String?) async throws -> PluginStandaloneTableDDL? { nil }
+
+    func fetchTableAccessDDL(table: String, schema: String?) async throws -> PluginTableAccessDDL? { nil }
+
+    func fetchTableAccess(table: String, schema: String?) async throws -> PluginTableAccessInfo? { nil }
+
     func fetchObjectComment(tableName: String, schema: String?) async throws -> String? {
         try await fetchTableMetadata(tableName: tableName, schema: schema).comment
     }
@@ -661,18 +771,36 @@ extension DatabaseDriver {
 
     var plugin: (any PluginDatabaseDriver)? { nil }
 
+    func literal(for value: PluginCellValue, valueType: String) -> String? { nil }
+
+    func valueTypeExpression(forColumn column: String, typeName: String) -> String? { nil }
+
     var sessionQueryTimeoutSeconds: Int? { nil }
 
     func truncateTableStatements(table: String, schema: String?, cascade: Bool) -> [String]? { nil }
     func dropObjectStatement(name: String, objectType: String, schema: String?, cascade: Bool) -> String? { nil }
 
     func streamRows(query: String, safeModeIsReadOnly: Bool) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        streamRows(query: query, safeModeIsReadOnly: safeModeIsReadOnly, addsValueTypeColumns: false, isTyped: false)
+    }
+
+    func streamRows(
+        query: String,
+        safeModeIsReadOnly: Bool,
+        addsValueTypeColumns: Bool,
+        isTyped: Bool
+    ) -> AsyncThrowingStream<PluginStreamElement, Error> {
         AsyncThrowingStream { $0.finish(throwing: DatabaseError.unsupportedOperation) }
+    }
+
+    func streamExportRows(query: String, safeModeIsReadOnly: Bool) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
+        streamExportRows(query: query, safeModeIsReadOnly: safeModeIsReadOnly, isTyped: false)
     }
 
     func streamExportRows(
         query: String,
-        safeModeIsReadOnly: Bool
+        safeModeIsReadOnly: Bool,
+        isTyped: Bool
     ) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
         AsyncThrowingStream { $0.finish(throwing: DatabaseError.unsupportedOperation) }
     }
@@ -716,6 +844,10 @@ extension DatabaseDriver {
 
     func sessionTransactionState() async -> PluginSessionTransactionState { .unknown }
 
+    var sessionHeldState: PluginSessionHeldState { [] }
+
+    func startupCommandsFinished() {}
+
     func fetchServerOutput() async throws -> PluginServerOutput { .none }
 
     func quoteIdentifier(_ name: String) -> String {
@@ -735,6 +867,7 @@ extension DatabaseDriver {
     func foreignKeyEnableStatements() -> [String]? { nil }
     func rowUpdateStatement(table: String, assignments: String, predicate: String) -> String? { nil }
     func rowDeleteStatement(table: String, predicate: String?) -> String? { nil }
+    func windowedStatement(_ statement: String, columns: [String], limit: Int, offset: Int) -> String? { nil }
 
     func generateColumnDefinitionSQL(column: PluginColumnDefinition) -> String? { nil }
     func generateIndexDefinitionSQL(index: PluginIndexDefinition, tableName: String?) -> String? { nil }
@@ -755,6 +888,7 @@ extension DatabaseDriver {
     func generateDropTriggerSQL(name: String, table: String, schema: String?) -> String? { nil }
     var triggerEditUsesReplace: Bool { false }
     var supportsTransactionalDDL: Bool { false }
+    var routinesShareOneNamespace: Bool { true }
 
     var unsupportedStructureColumnFields: Set<StructureColumnField> { [] }
     var unsupportedIndexTypes: Set<String> { [] }
@@ -1000,6 +1134,8 @@ extension DatabaseDriver {
 
     func fetchViewRowEditing(view: String, schema: String?) async throws -> PluginViewRowEditing? { nil }
 
+    func primaryKeyNamesOneRow(inTable table: String, schema: String?) async throws -> Bool { primaryKeyNamesOneRow }
+
     func fetchTableOptions(tableName: String, schema: String?) async throws -> TableOptions? { nil }
 
     func fetchTableOptionsCatalog() async throws -> TableOptionsCatalog? { nil }
@@ -1018,6 +1154,10 @@ extension DatabaseDriver {
 
     func alterSequenceStatement(for sequence: PluginSequenceDetails, settings: PluginSequenceSettings) -> String? {
         nil
+    }
+
+    func fetchCatalogSideObjects(_ request: CatalogSideRequest) async -> CatalogSideObjects {
+        await fetchCatalogSideObjectsSideBySide(request)
     }
 
     /// Default: no schema support (MySQL/SQLite don't use schemas in the same way)
@@ -1081,6 +1221,12 @@ extension DatabaseDriver {
     var supportsTransactions: Bool { true }
 
     var hasLostConnection: Bool { false }
+
+    var identityInsertHolder: ExplicitIdentityInsert.Holder { .none }
+
+    var takesSavepoints: Bool? { nil }
+
+    func noteTakesSavepoints(_ takes: Bool) {}
 
     func cancelQuery() throws {
     }
@@ -1162,7 +1308,9 @@ enum DatabaseDriverFactory {
         deadline: ConnectionDeadline? = nil,
         timeoutEndpoint: ConnectionTimeoutEndpoint? = nil,
         effectiveQueryTimeoutSeconds: Int? = nil,
-        preparedConfiguration: PreparedDriverConfiguration? = nil
+        preparedConfiguration: PreparedDriverConfiguration? = nil,
+        initialSchema: String? = nil,
+        tunnelForwards: (any TunnelForwardOpening)? = nil
     ) async throws -> DatabaseDriver {
         let prepared: PreparedDriverConfiguration
         if let preparedConfiguration {
@@ -1192,7 +1340,9 @@ enum DatabaseDriverFactory {
             deadline: connectionDeadline,
             timeoutEndpoint: endpoint,
             effectiveQueryTimeoutSeconds: effectiveQueryTimeoutSeconds,
-            requiresHostDeadline: requiresHostDeadline
+            requiresHostDeadline: requiresHostDeadline,
+            initialSchema: initialSchema,
+            tunnelForwards: tunnelForwards
         )
     }
 
@@ -1203,16 +1353,23 @@ enum DatabaseDriverFactory {
         deadline: ConnectionDeadline,
         timeoutEndpoint: ConnectionTimeoutEndpoint,
         effectiveQueryTimeoutSeconds providedQueryTimeoutSeconds: Int?,
-        requiresHostDeadline: Bool
+        requiresHostDeadline: Bool,
+        initialSchema: String?,
+        tunnelForwards: (any TunnelForwardOpening)?
     ) async throws -> DatabaseDriver {
         guard let plugin = PluginManager.shared.driverPlugin(for: connection.type) else {
             throw PluginManager.shared.driverUnavailableError(for: connection.type)
         }
-        var additionalFields = mergeEffectiveAdditionalFields(
+        var additionalFields = driverFields(
             prepared: preparedConfiguration.additionalFields,
             source: preparedConfiguration.sourceAdditionalFields,
-            effective: connection.additionalFields
+            for: connection
         )
+        if let refusal = DriverSettingNotSupportedError.refusal(
+            for: connection, driverFields: additionalFields, pluginType: type(of: plugin)
+        ) {
+            throw refusal
+        }
         let credentialFields = additionalFields
         let passwordMinter = ConnectionCredentialResolver.iamPasswordMinter(for: connection, fields: credentialFields)
         let signIn: ResolvedSignIn
@@ -1253,6 +1410,11 @@ enum DatabaseDriverFactory {
         ) {
             additionalFields[key] = value
         }
+        // A driver that can land on a schema while it signs in reads this, so the move costs no round trip of its own.
+        if let initialSchema, !initialSchema.isEmpty {
+            additionalFields["initialSchema"] = initialSchema
+        }
+        let forwardingTunnel = await tunnelForwards?.forwardingTunnel(connectionId: connection.id)
         let config = DriverConnectionConfig(
             host: connection.host,
             port: connection.port,
@@ -1261,7 +1423,17 @@ enum DatabaseDriverFactory {
             database: connection.database,
             ssl: connection.transportSSLConfiguration,
             additionalFields: additionalFields,
-            refreshPassword: passwordMinter?.refreshPassword
+            refreshPassword: passwordMinter?.refreshPassword,
+            openForward: forwardingTunnel.flatMap { tunnel in
+                tunnelForwards.map {
+                    forwardOpener(
+                        $0,
+                        connectionId: connection.id,
+                        tunnel: tunnel,
+                        connectTimeoutSeconds: connection.connectTimeoutSeconds
+                    )
+                }
+            }
         )
         let pluginDriver = plugin.createDriver(config: config)
         return PluginDriverAdapter(
@@ -1273,6 +1445,23 @@ enum DatabaseDriverFactory {
             requiresHostDeadline: requiresHostDeadline,
             credentialLease: signIn.lease
         )
+    }
+
+    // After the merge, which can bring a stored value back. An installed plugin reads the setting alone, so the host
+    // decides whether it holds for the file this connection opens.
+    static func driverFields(
+        prepared: [String: String],
+        source: [String: String],
+        for connection: DatabaseConnection
+    ) -> [String: String] {
+        var opened = connection
+        opened.additionalFields = mergeEffectiveAdditionalFields(
+            prepared: prepared,
+            source: source,
+            effective: connection.additionalFields
+        )
+        guard let grant = opened.fileBoundGrant else { return opened.additionalFields }
+        return grant.driverFields(opened.additionalFields, for: opened.openedFile(of: grant))
     }
 
     static func mergeEffectiveAdditionalFields(
@@ -1391,7 +1580,11 @@ enum DatabaseDriverFactory {
             return (fieldId, connectionStorage.pluginSecureFieldRead(fieldId: fieldId, for: connection.id))
         }
         let passphraseRead = connectionStorage.sslClientKeyPassphraseRead(for: connection.id)
-        let found = await DeferredSecretRead.run(fieldReads.map { $0.read } + [passphraseRead])
+        let found = await DialedSecrets.read(
+            fieldReads.map { $0.read } + [passphraseRead],
+            for: connection,
+            storage: connectionStorage
+        )
 
         var secrets: [String: String] = [:]
         var fallbackReads: [(fieldId: String, read: DeferredSecretRead)] = []
@@ -1403,7 +1596,11 @@ enum DatabaseDriverFactory {
             }
         }
         if !fallbackReads.isEmpty {
-            let fallbackFound = await DeferredSecretRead.run(fallbackReads.map { $0.read })
+            let fallbackFound = await DialedSecrets.read(
+                fallbackReads.map { $0.read },
+                for: connection,
+                storage: connectionStorage
+            )
             for (fieldId, read) in fallbackReads {
                 secrets[fieldId] = fallbackFound[read.key]
             }
@@ -1420,6 +1617,10 @@ enum DatabaseDriverFactory {
         for connection: DatabaseConnection,
         plugin: any DriverPlugin
     ) -> [String: String] {
+        // A session that points elsewhere than the library gets none of the secrets saved for where it points now.
+        guard DialedSecrets.storedSecretsGo(to: connection) else {
+            return buildAdditionalFields(for: connection, plugin: plugin) { _ in nil }
+        }
         let credentialProfile = linkedCredentialProfile(of: connection, in: .shared)
         return buildAdditionalFields(for: connection, plugin: plugin) { fieldId in
             // A profile that declares the field holds its secret once, under the profile's id.

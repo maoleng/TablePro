@@ -7,6 +7,7 @@ mod build_count;
 mod build_export;
 mod build_page;
 mod declared_precision;
+mod exact_key;
 mod export_request;
 mod page_layout;
 mod page_request;
@@ -19,6 +20,7 @@ mod row_reference;
 mod select_parts;
 mod sort_key;
 mod split_page;
+mod stream_page;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +30,7 @@ pub use build_count::build_count;
 pub use build_export::{build_export, build_view_sql};
 pub use build_page::build_page;
 pub use declared_precision::DeclaredPrecisionSink;
+pub use exact_key::exact_key_position;
 pub use export_request::{ExportFields, ExportRequest};
 pub use page_layout::PageLayout;
 pub use page_request::PageRequest;
@@ -39,3 +42,4 @@ pub use row_key_layout::RowKeyLayout;
 pub use row_reference::{RowReference, filter_text};
 pub use sort_key::SortKey;
 pub use split_page::split_page;
+pub use stream_page::{StreamedPage, stream_page};

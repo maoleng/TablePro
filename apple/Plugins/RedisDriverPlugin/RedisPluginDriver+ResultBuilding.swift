@@ -7,6 +7,19 @@ import Foundation
 import TableProPluginKit
 import TableProRedisCore
 
+// What an external read may keep of its rows. Nil for the app's own reads, which send a grid page in one pipeline.
+struct RedisReadBounds: Sendable {
+    @TaskLocal static var current: RedisReadBounds?
+
+    let rowCap: Int?
+    let byteLimit: Int
+
+    init(rowCap: Int?, byteLimit: Int) {
+        self.rowCap = rowCap.flatMap { $0 > 0 ? $0 : nil }
+        self.byteLimit = byteLimit
+    }
+}
+
 extension RedisPluginDriver {
     static let keyBrowseColumns = ["Key", "Type", "TTL", "Length", "Value"]
     static let keyBrowseColumnTypeNames = ["String", "RedisType", "RedisInt", "Int64", "RedisRaw"]
@@ -49,18 +62,50 @@ extension RedisPluginDriver {
             return buildEmptyKeyResult(startTime: startTime, statusMessage: statusMessage)
         }
 
-        let rows = try await buildKeySummaryRows(
-            keys: keys, connection: conn, stringByteLimit: RedisStringPreview.byteLimit, batchSize: batchSize
-        )
+        var leavesKeysOut = false
+        let rows: [PluginRow]
+        if let bounds = RedisReadBounds.current {
+            rows = try await readKeySummaries(of: keys, within: bounds, connection: conn)
+            leavesKeysOut = rows.count < keys.count
+        } else {
+            rows = try await buildKeySummaryRows(
+                keys: keys, connection: conn, stringByteLimit: RedisStringPreview.byteLimit, batchSize: batchSize
+            )
+        }
         return PluginQueryResult(
             columns: Self.keyBrowseColumns,
             columnTypeNames: Self.keyBrowseColumnTypeNames,
             rows: rows,
             rowsAffected: 0,
             executionTime: Date().timeIntervalSince(startTime),
-            isTruncated: isTruncated,
+            isTruncated: isTruncated || leavesKeysOut,
             statusMessage: statusMessage
         )
+    }
+
+    // Stops between pipelines, so no reply is left on the connection unread.
+    private func readKeySummaries(
+        of keys: [String],
+        within bounds: RedisReadBounds,
+        connection conn: any RedisCommandChannel
+    ) async throws -> [PluginRow] {
+        var rest = bounds.rowCap.map { keys.prefix($0) } ?? keys[...]
+        var rows: [PluginRow] = []
+        var budget = PluginReadBudget(byteLimit: bounds.byteLimit)
+        while !rest.isEmpty {
+            try Task.checkCancellation()
+            let batch = Array(rest.prefix(budget.nextPageSize(maximum: Self.keySummaryBatchSize)))
+            rest = rest.dropFirst(batch.count)
+            let summaries = try await summarizeKeys(
+                batch, connection: conn, stringByteLimit: RedisStringPreview.byteLimit
+            )
+            for row in summaries {
+                rows.append(row)
+                budget.keep(row)
+                if budget.isSpent { return rows }
+            }
+        }
+        return rows
     }
 
     // A nil byte limit reads every string whole, which only an export wants.
@@ -106,10 +151,14 @@ extension RedisPluginDriver {
 
     private func valueCell(for content: RedisKeyContents) -> PluginCellValue? {
         guard let preview = content.preview else { return nil }
-        guard content.kind == .string, let byteLimit = content.stringByteLimit else {
-            return previewCell(preview, kind: content.kind)
+        let cell: PluginCellValue
+        if content.kind == .string, let byteLimit = content.stringByteLimit {
+            cell = shownStringCell(preview, length: content.length, byteLimit: byteLimit)
+        } else {
+            cell = previewCell(preview, kind: content.kind)
         }
-        return shownStringCell(preview, length: content.length, byteLimit: byteLimit)
+        RedisShownValues.shared.remember(RedisShownLoss(showing: content), showing: cell, of: content.kind)
+        return cell
     }
 
     private func shownStringCell(_ reply: RedisReply, length: Int?, byteLimit: Int) -> PluginCellValue {
@@ -130,11 +179,11 @@ extension RedisPluginDriver {
         case .string:
             return stringCell(from: reply)
         case .hash:
-            return .fromOptional(RedisKeySummary.jsonObject(flatPairs: scanElements(from: reply).map(\.displayText)))
+            return .fromOptional(RedisKeySummary.jsonObject(flatPairs: reply.scannedElements.map(\.displayText)))
         case .list:
             return .fromOptional(RedisKeySummary.jsonArray(elements: (reply.arrayValue ?? []).map(\.displayText)))
         case .set:
-            return .fromOptional(RedisKeySummary.jsonArray(elements: scanElements(from: reply).map(\.displayText)))
+            return .fromOptional(RedisKeySummary.jsonArray(elements: reply.scannedElements.map(\.displayText)))
         case .zset:
             return .fromOptional(RedisKeySummary.jsonScorePairs(flatPairs: (reply.arrayValue ?? []).map(\.displayText)))
         case .stream:
@@ -151,13 +200,6 @@ extension RedisPluginDriver {
         default:
             return .text(reply.displayText)
         }
-    }
-
-    func scanElements(from reply: RedisReply) -> [RedisReply] {
-        if case .array(let parts) = reply, parts.count == 2, let items = parts[1].arrayValue {
-            return items
-        }
-        return reply.arrayValue ?? []
     }
 
     func streamEntries(from reply: RedisReply) -> [(id: String, flatFields: [String])] {

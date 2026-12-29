@@ -12,123 +12,66 @@ internal struct CopyObjectsListView: View {
     @ObservedObject internal var session: ObjectCopySession
 
     internal var body: some View {
-        VStack(spacing: 0) {
-            toolbar
-            Divider()
-            list
-            /// Withheld until there is a catalog to count. "0 of 0 selected" under a spinner
-            /// reports a state the source has not answered for yet.
-            if !session.isLoadingObjects, !session.availableObjects.isEmpty {
-                Divider()
-                status
-            }
-        }
+        list
+            .padding([.leading, .top])
+            .frame(maxHeight: .infinity, alignment: .top)
     }
 
-    /// `NSSearchField` rather than a text field wearing a magnifying glass. It brings the recessed
-    /// search shape, the clear button and the search menu, and it is the only one of the two that
-    /// takes Escape: a plain field lets the key through to the sheet's Cancel, so clearing a
-    /// filter threw away the target, the content choice and every tick with it.
-    private var toolbar: some View {
-        HStack(spacing: 8) {
-            NativeSearchField(
-                text: $session.searchText,
-                placeholder: String(localized: "Search"),
-                controlSize: .small,
-                accessibilityIdentifier: "copy-objects-search"
-            )
-            Spacer(minLength: 8)
-            /// Both act on what the search is showing, which is why they are disabled the moment
-            /// there is nothing left for them to change rather than staying lit over a no-op.
-            Button(String(localized: "Select All")) { session.selectAll() }
-                .controlSize(.small)
-                .disabled(!session.canSelectAllFiltered)
-            Button(String(localized: "Deselect All")) { session.selectNone() }
-                .controlSize(.small)
-                .disabled(!session.canDeselectAllFiltered)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
-    /// What the copy will actually carry. The list shows the filter's result, so without a count
-    /// of the whole selection a search hides how much is ticked outside it.
-    private var status: some View {
-        Text(session.selectionSummary)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .accessibilityIdentifier("copy-objects-selection-summary")
+    // Nil while the shown objects mix checked and unchecked, so Select All reads as mixed.
+    private var allShownChecked: Bool? {
+        if !session.canDeselectAllFiltered { return false }
+        return session.canSelectAllFiltered ? nil : true
     }
 
     @ViewBuilder
     private var list: some View {
         if session.isLoadingObjects {
-            centred {
-                ProgressView().controlSize(.small)
-                Text("Reading the source…")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
+            CopySourceStates.loading
         } else if let message = session.catalogError {
-            UnavailableStateView {
-                Label("Cannot Read the Source", systemImage: "exclamationmark.triangle")
-            } description: {
-                RevealedTextView(message)
-            } actions: {
-                Button("Try Again") { Task { await session.loadObjects() } }
-            }
-        } else if session.filteredObjects.isEmpty {
-            UnavailableStateView {
-                Label("Nothing to Copy", systemImage: "tray")
-            } description: {
-                Text("This database reports no objects.")
-            }
+            CopySourceStates.failed(message) { Task { await session.loadObjects() } }
+        } else if session.availableObjects.isEmpty {
+            CopySourceStates.empty(String(localized: "This database reports no objects."))
         } else {
-            List(session.filteredObjects) { object in
-                row(object)
-            }
-            .listStyle(.inset)
-            .accessibilityIdentifier("copy-objects-list")
-        }
-    }
-
-    /// The tick and the filter are siblings rather than one inside the other: a button inside a
-    /// `Toggle`'s label is still part of the toggle's hit area, so opening the filter would flip
-    /// the object out of the copy on the way.
-    private func row(_ object: ObjectCopySelection) -> some View {
-        HStack(spacing: 6) {
-            /// The value SwiftUI hands the setter, never an unconditional flip. A binding that
-            /// inverts whatever it is written turns any write of the value it already holds into a
-            /// change, so a re-render, an accessibility `setValue`, or a second delivery while the
-            /// list diffs under a search keystroke silently took an object out of the copy or put
-            /// one in.
-            Toggle(isOn: Binding(
-                get: { session.selectedObjectIds.contains(object.id) },
-                set: { session.setSelected(object, $0) }
-            )) {
-                HStack(spacing: 6) {
-                    /// The signature or the owning table, not just the name: two overloads and two
-                    /// same-named triggers are two rows and have to read as two.
+            // The shared checklist: a check always means the object takes part, and the count covers the whole
+            // selection, so a search never hides how much is ticked outside it.
+            CheckableObjectList(
+                searchText: $session.searchText,
+                searchPrompt: String(localized: "Search"),
+                listLabel: String(localized: "Objects"),
+                items: session.filteredObjects,
+                isChecked: { session.selectedObjectIds.contains($0.id) },
+                setChecked: { session.setSelected($0, $1) },
+                allChecked: allShownChecked,
+                toggleAll: {
+                    if session.canSelectAllFiltered {
+                        session.selectAll()
+                    } else {
+                        session.selectNone()
+                    }
+                },
+                summary: session.selectionSummary,
+                visibleRows: 12,
+                identifierPrefix: "copy-objects"
+            ) { object in
+                Label {
+                    // The signature or the owning table, not just the name: two overloads and two same-named
+                    // triggers are two rows and have to read as two.
                     Text(object.displayName)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 8)
-                    Text(object.kind.displayName)
-                        .font(.caption)
+                } icon: {
+                    Image(systemName: ObjectKind(object.kind).symbolName)
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel(object.kind.displayName)
+                }
+            } accessory: { object in
+                HStack(spacing: 6) {
+                    scopeSummary(object)
+                    if session.allowsRowFilter(for: object) {
+                        filterButton(object)
+                    }
                 }
             }
-            .toggleStyle(.checkbox)
-            /// Outside the toggle, beside the control that sets it. A `Toggle` folds its whole
-            /// label into one accessibility element, so a summary placed in there is spoken as part
-            /// of the checkbox and cannot be read on its own.
-            scopeSummary(object)
-            if session.allowsRowFilter(for: object) {
-                filterButton(object)
-            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("copy-objects-list")
         }
     }
 
@@ -160,6 +103,7 @@ internal struct CopyObjectsListView: View {
             Image(systemName: isFiltered
                 ? "line.3.horizontal.decrease.circle.fill"
                 : "line.3.horizontal.decrease.circle")
+                .iconControlArea()
         }
         .buttonStyle(.borderless)
         .foregroundStyle(isFiltered ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
@@ -184,9 +128,40 @@ internal struct CopyObjectsListView: View {
             )
         }
     }
+}
 
-    private func centred(@ViewBuilder content: () -> some View) -> some View {
-        VStack(spacing: 8) { content() }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+// What the source list shows before there is a list, the same for objects and for rows only.
+@MainActor
+internal enum CopySourceStates {
+    static var loading: some View {
+        StatePane(.loading(.init(title: String(localized: "Reading the source…"))))
+    }
+
+    // A server's message can hold characters that do not show, so they are named.
+    static func failed(_ message: String, retry: @escaping @MainActor () -> Void) -> some View {
+        StatePane(.failed(.init(
+            title: String(localized: "Couldn't Read the Source"),
+            message: RevealedText(message).plainText,
+            primary: PaneAction(String(localized: "Try Again"), identifier: "copy-source-retry", perform: retry),
+            messageIdentifier: "copy-source-error"
+        )))
+    }
+
+    static func empty(_ message: String) -> some View {
+        StatePane(.empty(.init(title: String(localized: "Nothing to Copy"), message: message, systemImage: "tray")))
+    }
+}
+
+extension ObjectKind {
+    init(_ kind: CompareObjectKind) {
+        switch kind {
+        case .table: self = .table
+        case .view: self = .view
+        case .materializedView: self = .materializedView
+        case .procedure: self = .procedure
+        case .function: self = .function
+        case .trigger: self = .trigger
+        case .sequence: self = .sequence
+        }
     }
 }

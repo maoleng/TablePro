@@ -32,21 +32,19 @@ actor CloudSQLProxyManager: TunnelManaging {
     private var pidRecords: [UUID: CloudSQLProxyPidRecord] = [:]
     private let runnerFactory: () -> any SupervisedProcessRunner
     private let managedBinary: @Sendable () async throws -> String
-    private let systemBinaryLookup: (String) -> String?
+    private let tools: any ToolEnvironmentProviding
     private var staleSweep: Task<Void, Never>?
     private let reaperTimings: StaleProcessReaper.Timings
     private let ownsListener: @Sendable (Int32?, Int) -> Bool
 
     private static let runnerRegistry = OSAllocatedUnfairLock(initialState: [UUID: any SupervisedProcessRunner]())
 
-    private var appNapActivity: NSObjectProtocol?
-
     init(
         runnerFactory: @escaping () -> any SupervisedProcessRunner = { ProcessSupervisedRunner() },
         managedBinary: @escaping @Sendable () async throws -> String = {
             try await CloudSQLProxyDownload.shared.ensureBinary()
         },
-        systemBinaryLookup: @escaping (String) -> String? = { CLIExecutableFinder.findExecutable($0) },
+        tools: any ToolEnvironmentProviding = ShellEnvironmentService.shared,
         reaperTimings: StaleProcessReaper.Timings = .production,
         ownsListener: @escaping @Sendable (Int32?, Int) -> Bool = { pid, port in
             pid.map { LoopbackPort.isListening(pid: $0, port: port) } ?? false
@@ -55,7 +53,7 @@ actor CloudSQLProxyManager: TunnelManaging {
         self.runnerFactory = runnerFactory
         self.ownsListener = ownsListener
         self.managedBinary = managedBinary
-        self.systemBinaryLookup = systemBinaryLookup
+        self.tools = tools
         self.reaperTimings = reaperTimings
     }
 
@@ -93,7 +91,7 @@ actor CloudSQLProxyManager: TunnelManaging {
             deleteCredentialsFile(at: credentialsFilePath)
             throw error
         }
-        let environment = ProcessEnvironment.inherited()
+        let environment = await tools.environment().applying(to: ProcessEnvironment.inherited())
         let attempts = config.localPort != nil ? 1 : Self.portRetryCount
 
         var lastError: Error = CloudSQLProxyError.noAvailablePort
@@ -117,6 +115,11 @@ actor CloudSQLProxyManager: TunnelManaging {
                 }
                 lastError = CloudSQLProxyError.noAvailablePort
                 continue
+            }
+            // The lookup, the environment and the port probe can wait; a close or a newer start may have come meanwhile.
+            guard !Task.isCancelled, creations.isNewest(generation, for: connectionId) else {
+                deleteCredentialsFile(at: credentialsFilePath)
+                throw CancellationError()
             }
             let runner = runnerFactory()
             let arguments = Self.buildArguments(config: config, port: port, credentialsFilePath: credentialsFilePath)
@@ -189,7 +192,6 @@ actor CloudSQLProxyManager: TunnelManaging {
         Self.runnerRegistry.withLock { $0[connectionId] = nil }
         pidRecords.removeValue(forKey: connectionId)
         persistPidRecords()
-        updateAppNapState()
         state.runner.stop()
         deleteCredentialsFile(at: state.credentialsFilePath)
     }
@@ -201,7 +203,6 @@ actor CloudSQLProxyManager: TunnelManaging {
         pidRecords.removeAll()
         persistPidRecords()
         Self.runnerRegistry.withLock { $0.removeAll() }
-        updateAppNapState()
         for (_, state) in current {
             state.runner.stop()
             deleteCredentialsFile(at: state.credentialsFilePath)
@@ -228,8 +229,7 @@ actor CloudSQLProxyManager: TunnelManaging {
         tunnels[connectionId]?.localPort
     }
 
-    /// Runs at most once per process. `createTunnel` awaits it, so it is both the launch-time
-    /// cleanup and the barrier a connection needs before it can trust the port is free.
+    // createTunnel awaits it, so it is both the launch-time cleanup and the barrier before a port is trusted free.
     func sweepStalePidsIfNeeded() async {
         if let staleSweep {
             await staleSweep.value
@@ -254,8 +254,7 @@ actor CloudSQLProxyManager: TunnelManaging {
             timings: reaperTimings
         )
 
-        /// A process that outlived even `SIGKILL` keeps its record, so the next launch tries again
-        /// rather than forgetting a port is still held.
+        // A process that outlived even SIGKILL keeps its record, so the next launch tries again.
         guard !survivors.isEmpty else {
             defaults.removeObject(forKey: Self.stalePidsDefaultsKey)
             return
@@ -282,23 +281,23 @@ actor CloudSQLProxyManager: TunnelManaging {
             pidRecords[connectionId] = CloudSQLProxyPidRecord(pid: pid, binaryPath: binaryPath)
             persistPidRecords()
         }
-        updateAppNapState()
         startDeathWatch(connectionId: connectionId, runner: runner)
     }
 
     private func startDeathWatch(connectionId: UUID, runner: any SupervisedProcessRunner) {
         Task { [weak self] in
             let result = await runner.termination
-            await self?.handleTermination(connectionId: connectionId, result: result)
+            await self?.handleTermination(connectionId: connectionId, runner: runner, result: result)
         }
     }
 
-    private func handleTermination(connectionId: UUID, result: SubprocessTermination) async {
-        guard let state = tunnels.removeValue(forKey: connectionId) else { return }
+    // A runner a newer tunnel replaced can end after that tunnel is listed; the entry is the newer one's.
+    func handleTermination(connectionId: UUID, runner: any SupervisedProcessRunner, result: SubprocessTermination) async {
+        guard let state = tunnels[connectionId], state.runner === runner else { return }
+        tunnels.removeValue(forKey: connectionId)
         Self.runnerRegistry.withLock { $0[connectionId] = nil }
         pidRecords.removeValue(forKey: connectionId)
         persistPidRecords()
-        updateAppNapState()
         deleteCredentialsFile(at: state.credentialsFilePath)
         guard !result.wasRequested else { return }
         Self.logger.warning("Cloud SQL Auth Proxy died for connection \(connectionId.uuidString, privacy: .public)")
@@ -347,7 +346,7 @@ actor CloudSQLProxyManager: TunnelManaging {
             }
             return expandedPath
         }
-        if let resolved = systemBinaryLookup("cloud-sql-proxy") {
+        if let resolved = await tools.executablePath("cloud-sql-proxy") {
             return resolved
         }
         // Never the bare path: the checksum check replaces a stale or altered copy instead of running it.
@@ -431,20 +430,6 @@ actor CloudSQLProxyManager: TunnelManaging {
 
     private static func isPortInUse(_ stderrTail: String) -> Bool {
         stderrTail.lowercased().contains("address already in use")
-    }
-
-    // MARK: - Private: App Nap
-
-    private func updateAppNapState() {
-        if !tunnels.isEmpty, appNapActivity == nil {
-            appNapActivity = ProcessInfo.processInfo.beginActivity(
-                options: .userInitiatedAllowingIdleSystemSleep,
-                reason: "Cloud SQL Auth Proxy process requires timely execution"
-            )
-        } else if tunnels.isEmpty, let activity = appNapActivity {
-            ProcessInfo.processInfo.endActivity(activity)
-            appNapActivity = nil
-        }
     }
 }
 

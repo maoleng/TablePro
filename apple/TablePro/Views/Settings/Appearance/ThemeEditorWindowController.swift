@@ -126,13 +126,18 @@ internal final class ThemeEditorWindows: ThemeEditorPresenting {
     }
 
     internal static func askToQuitWithoutSaving(name: String, reason: String) -> Bool {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = String(format: String(localized: "Couldn't Save “%@”"), name)
-        alert.informativeText = reason
-        alert.addButton(withTitle: String(localized: "Cancel"))
-        alert.addButton(withTitle: String(localized: "Quit Without Saving"))
-        return alert.runModal() == .alertSecondButtonReturn
+        discardAlert(name: name, reason: reason, discardTitle: String(localized: "Quit Without Saving"))
+            .runModal() == .alertFirstButtonReturn
+    }
+
+    // The save failed, so leaving loses the edits: a loss the person did not choose, which no button takes Return for,
+    // and Cancel takes Escape, never Return (HIG Alerts).
+    internal static func discardAlert(name: String, reason: String, discardTitle: String) -> NSAlert {
+        AlertHelper.makeAlert(AlertContent(
+            title: String(format: String(localized: "Couldn't Save “%@”"), name),
+            message: reason,
+            kind: .loss(discardTitle)
+        ))
     }
 }
 
@@ -144,6 +149,7 @@ internal final class ThemeEditorWindowController: NSWindowController, NSWindowDe
 
     private weak var windows: ThemeEditorWindows?
     private var cancellables: Set<AnyCancellable> = []
+    private var toolbar: SecondaryWindowToolbar?
     private var isCloseConfirmed = false
 
     private static let contentSize = NSSize(width: 640, height: 700)
@@ -159,11 +165,12 @@ internal final class ThemeEditorWindowController: NSWindowController, NSWindowDe
         // no delegate keeps that manager and never asks for the model's.
         let window = ThemeEditorWindow(
             contentRect: NSRect(origin: .zero, size: Self.contentSize),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: SecondaryWindowShell.styleMask,
             backing: .buffered,
             defer: true
         )
         window.delegate = self
+        window.toolbarStyle = .unified
         window.identifier = NSUserInterfaceItemIdentifier(Self.windowIdentifier)
         window.title = model.draft.name
         window.isRestorable = false
@@ -180,6 +187,11 @@ internal final class ThemeEditorWindowController: NSWindowController, NSWindowDe
         window.setContentSize(Self.contentSize)
         window.representedURL = model.fileURL
         self.window = window
+        if !model.isReadOnly {
+            let toolbar = Self.makeToolbar(model: model)
+            window.toolbar = toolbar.toolbar
+            self.toolbar = toolbar
+        }
 
         placeWindow(window)
         observeModel(window: window)
@@ -191,6 +203,25 @@ internal final class ThemeEditorWindowController: NSWindowController, NSWindowDe
     }
 
     internal static let windowIdentifier = "theme-editor"
+    internal static let revertIdentifier = "theme-editor.revert"
+
+    // Revert sits in the window's toolbar, as a document window's commands do, instead of a footer bar under the form.
+    private static func makeToolbar(model: ThemeEditorModel) -> SecondaryWindowToolbar {
+        let toolbar = SecondaryWindowToolbar(identifier: "com.TablePro.ThemeEditorToolbar", items: [
+            .flexibleSpace,
+            .button(
+                identifier: revertIdentifier,
+                label: String(localized: "Revert Changes"),
+                symbol: "arrow.uturn.backward",
+                perform: { [weak model] in model?.revert() }
+            ),
+        ])
+        toolbar.isCommandEnabled = { [weak model] identifier in
+            guard identifier == revertIdentifier, let model else { return true }
+            return model.isEditable && model.hasChangesSinceOpening
+        }
+        return toolbar
+    }
 
     internal func present() {
         showWindow(nil)
@@ -275,14 +306,13 @@ internal final class ThemeEditorWindowController: NSWindowController, NSWindowDe
     }
 
     private func confirmDiscard(name: String, reason: String, in window: NSWindow) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = String(format: String(localized: "Couldn't Save “%@”"), name)
-        alert.informativeText = reason
-        alert.addButton(withTitle: String(localized: "Cancel"))
-        alert.addButton(withTitle: String(localized: "Close Without Saving"))
+        let alert = ThemeEditorWindows.discardAlert(
+            name: name,
+            reason: reason,
+            discardTitle: String(localized: "Close Without Saving")
+        )
         alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertSecondButtonReturn else { return }
+            guard response == .alertFirstButtonReturn else { return }
             self?.isCloseConfirmed = true
             self?.window?.close()
         }

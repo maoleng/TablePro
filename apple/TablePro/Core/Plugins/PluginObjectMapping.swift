@@ -31,7 +31,9 @@ extension ColumnInfo {
             ddlGenerationExpression: column.ddlGenerationExpression,
             ddlCollation: column.ddlCollation,
             classificationTypeName: column.classificationTypeName,
-            columnCheck: column.columnCheck
+            columnCheck: column.columnCheck,
+            identity: column.identity,
+            isInvisible: column.isInvisible ?? false
         )
     }
 }
@@ -50,7 +52,10 @@ extension IndexInfo {
             includedColumns: index.includedColumns,
             ddlMethodAndKeys: index.ddlMethodAndKeys,
             ddlWhereClause: index.ddlWhereClause,
-            isValid: index.isValid ?? true
+            isValid: index.isValid ?? true,
+            descendingColumns: index.descendingColumns,
+            isConstraint: index.isConstraint ?? false,
+            schema: index.schema
         )
     }
 }
@@ -94,7 +99,8 @@ extension TableMetadata {
             engine: metadata.engine,
             collation: metadata.collation,
             createTime: metadata.createTime,
-            updateTime: metadata.updateTime
+            updateTime: metadata.updateTime,
+            owner: metadata.owner
         )
     }
 }

@@ -48,6 +48,9 @@ struct DatabaseSwitcherList: View {
         case .schema: return SchemaEditEligibility.canCreate(context: commands.schemaEditEligibility)
         }
     }
+    private var showsActions: Bool {
+        commands != nil && !viewModel.filteredDatabases.isEmpty
+    }
     private var containerName: String {
         switch switchTarget {
         case .database: PluginManager.shared.containerEntityName(for: databaseType)
@@ -55,7 +58,10 @@ struct DatabaseSwitcherList: View {
         }
     }
     private var containerNamePlural: String {
-        containerName + "s"
+        switch switchTarget {
+        case .database: PluginManager.shared.containerEntityNamePlural(for: databaseType)
+        case .schema: PluginManager.shared.schemaEntityNamePlural(for: databaseType)
+        }
     }
 
     var body: some View {
@@ -66,9 +72,9 @@ struct DatabaseSwitcherList: View {
 
             content
 
-            if showsCreateRow {
+            if showsCreateRow || showsActions {
                 Divider()
-                createButton
+                footer
             }
         }
         .background(refreshShortcut)
@@ -91,7 +97,7 @@ struct DatabaseSwitcherList: View {
     private var searchField: some View {
         NativeSearchField(
             text: $viewModel.searchText,
-            placeholder: String(format: String(localized: "Search %@"), containerNamePlural.lowercased()),
+            placeholder: String(localized: "Search"),
             onMoveUp: { viewModel.moveUp() },
             onMoveDown: { viewModel.moveDown() },
             onSubmit: { commitSelection() },
@@ -104,16 +110,50 @@ struct DatabaseSwitcherList: View {
     @ViewBuilder
     private var content: some View {
         if viewModel.isLoading {
-            loadingView
+            StatePane(.loading(PaneState.Loading(
+                title: String(format: String(localized: "Loading %@…"), containerNamePlural.lowercased())
+            )))
+                .frame(height: DatabaseSwitcherSizing.stateHeight)
         } else if let error = viewModel.errorMessage {
-            errorView(error)
+            StatePane(.failed(PaneState.Failure(
+                title: String(localized: "Couldn't Load the List"),
+                message: error,
+                primary: PaneAction(String(localized: "Try Again"), identifier: "database-switcher-retry") {
+                    Task { await viewModel.fetchDatabases() }
+                }
+            )))
+            .frame(height: DatabaseSwitcherSizing.stateHeight)
         } else if switchTarget == .database,
                   PluginManager.shared.connectionMode(for: databaseType) == .fileBased {
-            sqliteState
+            StatePane(.unavailable(PaneState.Unavailable(
+                title: String(localized: "One Database per File"),
+                message: String(localized: "To open another file, use the Welcome window."),
+                systemImage: "doc",
+                action: PaneAction(String(localized: "Manage Connections"), identifier: "database-switcher-welcome") {
+                    dismiss()
+                    WindowOpener.shared.openWelcome()
+                }
+            )))
+            .frame(height: DatabaseSwitcherSizing.stateHeight)
         } else if viewModel.filteredDatabases.isEmpty {
             emptyState
+                .frame(height: DatabaseSwitcherSizing.stateHeight)
         } else {
             list
+                .frame(height: DatabaseSwitcherSizing.listHeight(for: listSections))
+        }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if viewModel.searchText.isEmpty {
+            StatePane(.empty(PaneState.Empty(
+                title: String(localized: "Nothing to Switch To"),
+                message: String(localized: "The server returned an empty list."),
+                systemImage: "tray"
+            )))
+        } else {
+            StatePane(.filteredEmpty(subject: viewModel.searchText, clear: { viewModel.searchText = "" }, edit: nil))
         }
     }
 
@@ -122,6 +162,7 @@ struct DatabaseSwitcherList: View {
         FieldDrivenList(
             sections: listSections,
             selection: $viewModel.selectedDatabases,
+            accessibilityLabel: containerNamePlural,
             allowsMultipleSelection: commands != nil,
             onPrimaryAction: { name in
                 viewModel.selectedDatabase = name
@@ -130,7 +171,7 @@ struct DatabaseSwitcherList: View {
             menuItems: { contextMenuItems(for: $0) },
             row: { row(for: $0) }
         )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity)
     }
 
     // Unlike the sidebar tree, a switcher lists every container the server returned (#2832).
@@ -186,10 +227,18 @@ struct DatabaseSwitcherList: View {
             .accessibilityHidden(!isFavorite)
     }
 
+    // Refresh ends every menu with the shortcut the list answers, so Command-R is no longer hidden.
     private func contextMenuItems(for selection: Set<String>) -> [FieldDrivenMenuItem] {
+        let refresh = FieldDrivenMenuItem(title: String(localized: "Refresh List"), keyEquivalent: "r") {
+            Task { await viewModel.refreshDatabases() }
+        }
+        let items = selectionMenuItems(for: selection)
+        return items.isEmpty ? [refresh] : items + [.separator, refresh]
+    }
+
+    private func selectionMenuItems(for selection: Set<String>) -> [FieldDrivenMenuItem] {
         let targets = containerRefs(for: selection)
         var items: [FieldDrivenMenuItem] = favoriteItems(for: targets)
-
         if !targets.isEmpty {
             let copyTitle = targets.count == 1
                 ? String(localized: "Copy Name")
@@ -321,93 +370,36 @@ struct DatabaseSwitcherList: View {
         )
     }
 
-    private var loadingView: some View {
-        VStack(spacing: 10) {
-            ProgressView().controlSize(.small)
-            Text(String(format: String(localized: "Loading %@…"), containerNamePlural.lowercased()))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func errorView(_ message: String) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.title3)
-                .foregroundStyle(.orange)
-            Text(String(format: String(localized: "Failed to load %@"), containerNamePlural.lowercased()))
-                .font(.callout.weight(.medium))
-            RevealedTextView(message)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 12)
-            Button(String(localized: "Retry")) {
-                Task { await viewModel.fetchDatabases() }
-            }
-            .controlSize(.small)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 12)
-    }
-
-    private var sqliteState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "doc")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-            Text(String(localized: "SQLite is file-based"))
-                .font(.callout.weight(.medium))
-            Text(String(localized: "Open a different file from the Welcome window."))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 12)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 12)
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-            if viewModel.searchText.isEmpty {
-                Text(String(format: String(localized: "No %@"), containerNamePlural.lowercased()))
-                    .font(.callout.weight(.medium))
-            } else {
-                Text(String(
-                    format: String(localized: "No %1$@ match “%2$@”"),
-                    containerNamePlural.lowercased(),
-                    viewModel.searchText
-                ))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 12)
-    }
-
-    private var createButton: some View {
+    private var footer: some View {
         HStack {
-            Button {
-                dismiss()
-                commands?.onRequestCreate()
-            } label: {
-                Label(String(format: String(localized: "New %@…"), containerName), systemImage: "plus")
+            if showsCreateRow {
+                createButton
             }
-            .buttonStyle(.borderless)
-            .help(String(format: String(localized: "New %@ (⌘N)"), containerName))
-            .keyboardShortcut("n", modifiers: .command)
-
             Spacer()
+            if showsActions {
+                ListBarMenu(
+                    label: String(localized: "Actions"),
+                    systemImage: "ellipsis.circle",
+                    identifier: "database-switcher-actions"
+                ) {
+                    FieldDrivenMenuItems(items: contextMenuItems(for: viewModel.selectedDatabases))
+                }
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    private var createButton: some View {
+        Button {
+            dismiss()
+            commands?.onRequestCreate()
+        } label: {
+            Label(String(format: String(localized: "New %@…"), containerName), systemImage: "plus")
+        }
+        .buttonStyle(.borderless)
+        .help(String(format: String(localized: "New %@ (⌘N)"), containerName))
+        .keyboardShortcut("n", modifiers: .command)
     }
 
     private func commitSelection() {
@@ -423,5 +415,18 @@ struct DatabaseSwitcherList: View {
         } catch {
             supportsCreateDatabase = false
         }
+    }
+}
+
+// The popover is only as tall as its rows, up to a cap where the list starts to scroll (HIG Popovers).
+enum DatabaseSwitcherSizing {
+    static let width: CGFloat = 320
+    static let rowHeight: CGFloat = 28
+    static let stateHeight: CGFloat = 220
+    static let maximumListHeight: CGFloat = 300
+
+    static func listHeight<Item: Identifiable>(for sections: [FieldDrivenListSection<Item>]) -> CGFloat {
+        let content = FieldDrivenListSizing.contentHeight(of: sections, rowHeight: rowHeight)
+        return min(max(content, rowHeight * 2), maximumListHeight)
     }
 }

@@ -21,6 +21,12 @@ final class DataGridTableView: NSTableView {
     // MARK: - Drawing
 
     override func drawBackground(inClipRect clipRect: NSRect) {
+        // Under a no-rows message the field stays plain, as an empty list's does, so the message reads on its own.
+        if controller?.container.emptyStateView != nil {
+            backgroundColor.setFill()
+            clipRect.fill()
+            return
+        }
         let scope = controller?.model.themeScope ?? .live
         DataGridBodyChrome.drawTableBackground(in: clipRect, of: self, scope: scope)
         let lastRowBottom = numberOfRows > 0 ? rect(ofRow: numberOfRows - 1).maxY : bounds.minY
@@ -84,7 +90,8 @@ final class DataGridTableView: NSTableView {
         super.keyDown(with: event)
     }
 
-    // NSTableView.keyDown never calls interpretKeyEvents and leaves these keys unanswered (probe P3).
+    // NSTableView.keyDown never calls interpretKeyEvents and leaves these keys unanswered (probe P3). It hands Page Up
+    // and Page Down to super untouched, and AppKit answers their scrollPageUp(_:) and scrollPageDown(_:) only in a text view.
     private func routesThroughKeyBindings(_ event: NSEvent) -> Bool {
         guard let specialKey = event.specialKey else { return false }
         let modifiers = event.modifierFlags.intersection(Self.chordModifiers)
@@ -94,6 +101,9 @@ final class DataGridTableView: NSTableView {
             return !modifiers.contains(.control)
         case .carriageReturn, .newline, .enter, .delete, .deleteForward, .leftArrow, .rightArrow:
             return true
+        case .pageUp, .pageDown:
+            // Bound to a scroll alone or with Option; any other chord stays a key for whoever is above.
+            return modifiers.isSubset(of: .option)
         case .upArrow, .downArrow:
             return modifiers.contains(.shift) && controller?.selectionIsCellRange == true
         default:
@@ -147,6 +157,24 @@ final class DataGridTableView: NSTableView {
 
     override func moveToEndOfDocumentAndModifySelection(_ sender: Any?) {
         controller?.moveSelection(.down, extending: true, toEdge: true)
+    }
+
+    // Page Up and Page Down, Option or not, scroll a page and leave the selection, as Home and End do.
+    // NSResponder implements none of these, so none calls super.
+    override func scrollPageUp(_ sender: Any?) {
+        controller?.scrollPage(up: true)
+    }
+
+    override func scrollPageDown(_ sender: Any?) {
+        controller?.scrollPage(up: false)
+    }
+
+    override func pageUp(_ sender: Any?) {
+        controller?.scrollPage(up: true)
+    }
+
+    override func pageDown(_ sender: Any?) {
+        controller?.scrollPage(up: false)
     }
 
     override func moveToBeginningOfLine(_ sender: Any?) {
@@ -262,6 +290,14 @@ final class DataGridTableView: NSTableView {
         return super.accessibilityChildren()
     }
 
+    // Read as the list takes focus, so the reason a drag is withheld needs no pointer over the row numbers.
+    override func accessibilityHelp() -> String? {
+        let help = super.accessibilityHelp()
+        guard paneKind == .main, let reason = controller?.model.configuration.rowReorder.unavailableReason,
+              reason != help else { return help }
+        return [help, reason].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
     override func accessibilityCell(forColumn column: Int, row: Int) -> Any? {
         guard paneKind == .main else { return nil }
         noteAccessibilityRead()
@@ -280,6 +316,34 @@ final class DataGridTableView: NSTableView {
         return controller?.accessibilitySelectedCells() ?? super.accessibilitySelectedCells()
     }
 
+    // A menu opened without a pointer opens on the active cell, so it acts on the selection around it.
+    var contextMenuAnchor: (row: Int, column: Int)? {
+        guard paneKind == .main, let controller, let active = controller.model.selection.activeCell,
+              (0..<numberOfRows).contains(active.row),
+              let column = controller.main.tableIndex(forDisplayPosition: active.displayColumn, columns: controller.model.columns)
+        else { return nil }
+        return (active.row, column)
+    }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+        showContextMenuForActiveCell() || super.accessibilityPerformShowMenu()
+    }
+
+    // AppKit's keyboard menu opens over the last selected row's middle, which can sit in any column. With no
+    // active cell it stays AppKit's, as on every list.
+    @available(macOS 15.0, *)
+    override func showContextMenuForSelection(_ sender: Any?) {
+        guard !showContextMenuForActiveCell() else { return }
+        super.showContextMenuForSelection(sender)
+    }
+
+    private func showContextMenuForActiveCell() -> Bool {
+        guard let anchor = contextMenuAnchor else { return false }
+        controller?.revealActiveCell()
+        scheduleContextMenu(row: anchor.row, column: anchor.column)
+        return true
+    }
+
     // A point inside a row but outside every column resolves to the row, not the table, so the row stays reachable there.
     override func accessibilityHitTest(_ point: NSPoint) -> Any? {
         DataGridAccessibility.markActive()
@@ -290,6 +354,12 @@ final class DataGridTableView: NSTableView {
             return super.accessibilityHitTest(point)
         }
         return rowView.accessibilityHitTest(point) ?? rowView
+    }
+}
+
+extension DataGridTableView: ContextMenuRowIdentifying {
+    func contextMenuRowIdentity(_ row: Int) -> AnyHashable? {
+        controller?.model.rowID(at: row)
     }
 }
 

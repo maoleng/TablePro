@@ -6,8 +6,10 @@
 //
 
 import AppKit
+import Combine
 import Foundation
 import os
+import TableProUIModels
 
 extension MainContentCoordinator {
     nonisolated private static var rewindLogger: Logger {
@@ -67,7 +69,7 @@ extension MainContentCoordinator {
                 AlertHelper.showInfoSheet(
                     title: String(localized: "Nothing to Restore"),
                     message: String(
-                        format: String(localized: "No saved changes to '%@' are being kept."),
+                        format: String(localized: "No saved changes to “%@” are being kept."),
                         target.table
                     ),
                     window: contentWindow
@@ -122,7 +124,7 @@ extension MainContentCoordinator {
         )
     }
 
-    private func presentRewind(for record: RewindRecord, scope: DatabaseScope) async {
+    func presentRewind(for record: RewindRecord, scope: DatabaseScope) async {
         guard admitsSheetCommand() else { return }
         if let refusal = record.blanketRefusal {
             AlertHelper.showInfoSheet(
@@ -132,11 +134,21 @@ extension MainContentCoordinator {
             )
             return
         }
+        guard await settlesEditsBeforeRewind(of: record.target.table, in: scope) else { return }
         await buildAndPresentRewindPlan(for: record, scope: scope)
     }
 
+    // The restore reloads this table, which drops its edits. Asked before the plan is read, since Save changes the rows
+    // it is made from. Another table's edits stay as they are.
+    private func settlesEditsBeforeRewind(of table: String, in scope: DatabaseScope) async -> Bool {
+        guard let tabId = tabManager.selectedTabId, tabShows(tabId, table: table, in: scope) else { return true }
+        return await withCheckedContinuation { continuation in
+            confirmDiscardChangesIfNeeded(forTab: tabId, action: .restore) { continuation.resume(returning: $0) }
+        }
+    }
+
     private func buildAndPresentRewindPlan(for record: RewindRecord, scope: DatabaseScope) async {
-        let executor = RewindExecutor(connection: connection, scope: scope)
+        let executor = RewindExecutor(connection: connection, scope: scope, gate: executionGate)
         do {
             let plan = try await executor.plan(
                 for: record,
@@ -149,34 +161,47 @@ extension MainContentCoordinator {
         } catch {
             Self.rewindLogger.error("Could not plan a rewind: \(error.publicLogShape, privacy: .public)")
             guard admitsSheetCommand() else { return }
-            AlertHelper.showErrorSheet(
-                title: String(localized: "Could Not Prepare the Restore"),
-                message: error.localizedDescription,
-                window: contentWindow
+            AlertHelper.showError(
+                error,
+                title: String(localized: "Couldn't Prepare the Restore"),
+                window: contentWindow,
+                connection: connection
             )
         }
     }
 
     func applyRewind() async {
         guard let plan = rewindPlan else { return }
-        let restoredScope = scope(for: plan.record)
-        // Read before the write: the tab in front by the time it lands may be another one.
-        let tabId = tabManager.selectedTab?.id
-        let executor = RewindExecutor(connection: connection, scope: restoredScope)
+        let executor = RewindExecutor(connection: connection, scope: scope(for: plan.record), gate: executionGate)
         do {
             let result = try await executor.apply(plan)
             Self.rewindLogger.info("Rewind restored \(result.restoredRows, privacy: .public) rows")
             rewindPlan = nil
-            if let tabId, tabShows(tabId, table: plan.record.target.table, in: restoredScope) {
-                reloadActiveResult(onTab: tabId)
-            }
+            announceRestoredTables(for: plan.record)
         } catch {
             let writeError = error as? DataWriteError
-            AlertHelper.showErrorSheet(
-                title: String(localized: "Restore Failed"),
-                message: writeError?.errorDescription ?? error.localizedDescription,
-                recoverySuggestion: writeError?.recoverySuggestion,
+            AlertHelper.showError(
+                ErrorPresentation(
+                    title: String(localized: "Couldn't Restore"),
+                    message: writeError?.errorDescription ?? error.localizedDescription,
+                    recoverySuggestion: writeError?.recoverySuggestion
+                ),
                 window: contentWindow
+            )
+        }
+    }
+
+    // Every tab showing the table reloads by it, this window's included. One holding edits typed since the prompt keeps
+    // them and is marked out of date instead.
+    private func announceRestoredTables(for record: RewindRecord) {
+        for target in [record.target, record.viewBaseTable].compactMap({ $0 }) {
+            AppCommands.shared.objectChanged.send(
+                DatabaseObjectChange(
+                    connectionId: connectionId,
+                    scope: DatabaseScope(connectionId: connectionId, database: target.database, schema: target.schema),
+                    name: target.table,
+                    kind: .rows
+                )
             )
         }
     }
@@ -198,6 +223,9 @@ extension MainContentCoordinator {
             columns: operation?.columns ?? [],
             primaryKeyColumns: operation?.primaryKeyColumns ?? [],
             generatedColumns: Set(record.generatedColumns),
+            rowMatchPolicy: RowMatchPolicy(floatColumns: MySQLServerValues.wholeFloatColumns(
+                typeNames: record.columnTypeNames ?? [:], databaseType: record.databaseType, server: serverIdentity
+            )),
             columnTypeNames: record.columnTypeNames ?? [:],
             databaseType: record.databaseType,
             pluginDriver: changeManager.pluginDriver,

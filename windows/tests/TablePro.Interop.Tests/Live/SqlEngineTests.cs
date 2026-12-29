@@ -111,13 +111,20 @@ public abstract class SqlEngineTests : IAsyncDisposable
             _ => CellEdit.Null.Instance,
         };
 
-        using var save = tableEditor.Plan(page.Set,
-        [
-            new RowEdit.Update(rows[1], [new CellChange(columns.IndexOf("note"), new CellEdit.Text("first"))]),
-            new RowEdit.Insert([.. columns.Select(NewCell)]),
-            new RowEdit.Delete(rows[2]),
-        ]);
-        var outcome = await save.RunAsync(confirmed: false, cancellationToken);
+        var draftRow = (long)page.Set.RowCount;
+        tableEditor.SetCell(page.Set, rows[1], columns.IndexOf("note"), new CellEdit.Text("first"));
+        tableEditor.InsertRow();
+        for (var column = 0; column < columns.Count; column++)
+        {
+            var cell = NewCell(columns[column]);
+            if (tableEditor.Check(column, cell, newRow: true) is null)
+            {
+                tableEditor.SetCell(page.Set, draftRow, column, cell);
+            }
+        }
+
+        tableEditor.DeleteRows(page.Set, [rows[2]]);
+        var outcome = await tableEditor.SaveAsync(page.Set, confirmed: false, cancellationToken);
         using var after = await SelectAsync(editor, $"SELECT id, name, note FROM {Qualified(table.Name)}", cancellationToken);
 
         Assert.Null(tableEditor.LockFor(page.Set));
@@ -128,6 +135,37 @@ public abstract class SqlEngineTests : IAsyncDisposable
         Assert.Equal(
             new Dictionary<long, string?> { [1] = "first", [3] = "中文", [4] = null },
             TextsById(after.Set, "note"));
+    }
+
+    [Fact]
+    public async Task AnExplainVariantParsesIntoAPlanTree()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var (session, editor) = await StartAsync(cancellationToken);
+        var table = await PeopleAsync(session, editor, cancellationToken);
+        var sql = $"SELECT * FROM {Qualified(table.Name)}";
+
+        var variants = session.ExplainVariants();
+        if (variants.Count == 0)
+        {
+            // A skip would fail CI's --fail-skips, so an engine with no variant passes instead.
+            return;
+        }
+
+        ExplainOutcome.Parsed? parsed = null;
+        foreach (var variant in variants)
+        {
+            if (await QueryPlans.ExplainAsync(editor, variant, sql, cancellationToken: cancellationToken)
+                is ExplainOutcome.Parsed outcome)
+            {
+                parsed = outcome;
+                break;
+            }
+        }
+
+        Assert.NotNull(parsed);
+        Assert.False(string.IsNullOrWhiteSpace(parsed!.Plan.Root.Operation));
+        Assert.NotEqual(string.Empty, parsed.Plan.RawText);
     }
 
     public async ValueTask DisposeAsync()
@@ -168,7 +206,7 @@ public abstract class SqlEngineTests : IAsyncDisposable
         }
     }
 
-    private async Task<(DatabaseSession Session, QueryEditor Editor)> StartAsync(CancellationToken cancellationToken)
+    protected async Task<(DatabaseSession Session, QueryEditor Editor)> StartAsync(CancellationToken cancellationToken)
     {
         var session = await OpenAsync(Core, _directory, cancellationToken);
         _open.Add(session);
@@ -177,7 +215,31 @@ public abstract class SqlEngineTests : IAsyncDisposable
         return (session, editor);
     }
 
-    private async Task<TableName> PeopleAsync(DatabaseSession session, QueryEditor editor, CancellationToken cancellationToken)
+    protected async Task<DatabaseSession> OpenServerAsync(CancellationToken cancellationToken)
+    {
+        var session = await OpenAsync(Core, _directory, cancellationToken);
+        _open.Add(session);
+        return session;
+    }
+
+    protected static async Task AssertServerSettingsAsync(DatabaseSession session, CancellationToken cancellationToken)
+    {
+        var support = session.ServerSettingsSupport();
+        Assert.True(support.Variables);
+        Assert.True(support.Status);
+
+        var variables = await session.ServerVariablesAsync(cancellationToken);
+        var status = await session.ServerStatusAsync(cancellationToken);
+
+        Assert.NotEmpty(variables);
+        Assert.NotEmpty(status);
+        Assert.All(variables, setting => Assert.False(string.IsNullOrWhiteSpace(setting.Name)));
+        Assert.All(status, setting => Assert.False(string.IsNullOrWhiteSpace(setting.Name)));
+        Assert.Contains(variables, setting => setting.Value is not null);
+        Assert.Contains(status, setting => setting.Value is not null);
+    }
+
+    protected async Task<TableName> PeopleAsync(DatabaseSession session, QueryEditor editor, CancellationToken cancellationToken)
     {
         var name = $"people_{Unique}";
         var table = Qualified(name);

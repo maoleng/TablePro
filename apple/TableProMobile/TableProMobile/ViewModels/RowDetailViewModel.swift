@@ -35,6 +35,7 @@ final class RowDetailViewModel {
     private(set) var showSaveSuccess = false
 
     @ObservationIgnored private var writeGate = ConfirmedWriteGate<PlannedRowWrite>()
+    @ObservationIgnored private let proof: SafeModeProof
 
     @ObservationIgnored let onSaved: (() -> Void)?
     @ObservationIgnored let loadFullValueProvider: ((CellRef) async throws -> String?)?
@@ -54,7 +55,8 @@ final class RowDetailViewModel {
         foreignKeys: @escaping @autoclosure () -> [ForeignKeyInfo] = [],
         onSaved: (() -> Void)? = nil,
         loadFullValue: ((CellRef) async throws -> String?)? = nil,
-        liveSession: (() -> Result<ConnectionSession, AppError>)? = nil
+        liveSession: (() -> Result<ConnectionSession, AppError>)? = nil,
+        proof: SafeModeProof = SafeModeProof()
     ) {
         self.columns = columns
         self.rows = rows
@@ -70,6 +72,7 @@ final class RowDetailViewModel {
         self.readForeignKeys = foreignKeys
         self.onSaved = onSaved
         self.loadFullValueProvider = loadFullValue
+        self.proof = proof
     }
 
     deinit {
@@ -99,10 +102,10 @@ final class RowDetailViewModel {
 
     private var rowIdentity: RowIdentity { RowLocator.identity(of: openedSession?.driver) }
 
-    private var currentLocator: RowLocator? {
+    var currentLocator: RowLocator? {
         RowLocator.locate(
             cells: cells(at: currentIndex), columns: columns, columnDetails: columnDetails, identity: rowIdentity,
-            documentLocator: documentLocator(at: currentIndex)
+            databaseType: databaseType, documentLocator: documentLocator(at: currentIndex)
         )
     }
 
@@ -111,13 +114,17 @@ final class RowDetailViewModel {
     }
 
     private func primaryKeyValues(at rowIndex: Int) -> [(column: String, value: String)]? {
-        Self.primaryKeyValues(cells: cells(at: rowIndex), columns: columns, columnDetails: columnDetails)
+        Self.primaryKeyValues(
+            cells: cells(at: rowIndex), columns: columns, columnDetails: columnDetails, databaseType: databaseType
+        )
     }
 
     static func primaryKeyValues(
-        cells: [Cell], columns: [ColumnInfo], columnDetails: [ColumnInfo]
+        cells: [Cell], columns: [ColumnInfo], columnDetails: [ColumnInfo], databaseType: DatabaseType
     ) -> [(column: String, value: String)]? {
-        RowLocator.locate(cells: cells, columns: columns, columnDetails: columnDetails, identity: .keyColumns)?.keyValues
+        RowLocator.locate(
+            cells: cells, columns: columns, columnDetails: columnDetails, identity: .keyColumns, databaseType: databaseType
+        )?.keyValues
     }
 
     var supportsLazyLoading: Bool { loadFullValueProvider != nil }
@@ -297,6 +304,10 @@ final class RowDetailViewModel {
         isEditing && !editedColumnIndices.isEmpty
     }
 
+    var editedFieldCount: Int {
+        isEditing ? editedColumnIndices.count : 0
+    }
+
     private var editedColumnIndices: [Int] {
         let original = currentRow
         return columns.indices.filter { index in
@@ -316,9 +327,10 @@ final class RowDetailViewModel {
     }
 
     // What Save writes for a field. An emptied date, number or boolean is NULL, since `''` is no
-    // value of those types and MySQL without strict mode stores it as the zero date. In a NOT NULL
-    // column, which holds neither, the field keeps the stored value and Save writes nothing for it.
-    // A field left as it was is never read again: SQLite can hold `''` in a DATETIME column.
+    // value of those types and MySQL without strict mode stores it as the zero date; so is the word
+    // NULL where the type cannot hold it. In a NOT NULL column, which holds neither, the field keeps
+    // the stored value and Save writes nothing for it. A field left as it was is never read again:
+    // SQLite can hold `''` in a DATETIME column.
     func writtenValue(at index: Int) -> String? {
         let original = currentRow
         return writtenValue(at: index, stored: index < original.count ? original[index] : nil)
@@ -329,8 +341,14 @@ final class RowDetailViewModel {
     private func writtenValue(at index: Int, stored: String?) -> String? {
         guard index < editedValues.count else { return nil }
         let value = editedValues[index]
-        guard value == "", stored != "", !holdsEmptyString(at: index) else { return value }
+        guard let typed = value, typed != stored, readsAsNull(typed, at: index) else { return value }
         return isNullable(at: index) ? nil : stored
+    }
+
+    private func readsAsNull(_ value: String, at index: Int) -> Bool {
+        guard index >= 0, index < columns.count else { return false }
+        guard !value.isEmpty else { return !holdsEmptyString(at: index) }
+        return (columnDetail(for: columns[index].name) ?? columns[index]).readsAsNull(value, isJSON: isJSON(at: index))
     }
 
     private func holdsEmptyString(at index: Int) -> Bool {
@@ -373,7 +391,9 @@ final class RowDetailViewModel {
         isSaving = true
         defer { isSaving = false }
 
-        guard RowLocator.canLocate(identity: rowIdentity, columns: columns, columnDetails: columnDetails) else {
+        guard RowLocator.canLocate(
+            identity: rowIdentity, columns: columns, columnDetails: columnDetails, databaseType: databaseType
+        ) else {
             operationError = AppError(
                 category: .config,
                 title: String(localized: "Cannot Save"),
@@ -416,18 +436,15 @@ final class RowDetailViewModel {
             return false
         }
 
+        if let keys = locator.keyValues, let unreadable = SharedRowKey.unreadableKeyError(key: keys, type: databaseType) {
+            operationError = unreadable
+            return false
+        }
         if let keys = locator.keyValues, let shared = await SharedRowKey.error(
             table: table.name, schema: schema, key: keys,
             columns: columnDetails, type: databaseType, driver: session.driver
         ) {
             operationError = shared
-            return false
-        }
-        if let writer = session.driver as? any DriverRowWriting, let identical = await SharedRowKey.identicalRowsError(
-            writer: writer, table: table.name, schema: schema, locator: locator,
-            columns: locator.columnNames(of: columns), type: databaseType, isUpdate: true
-        ) {
-            operationError = identical
             return false
         }
         guard isEditing else { return false }
@@ -464,6 +481,11 @@ final class RowDetailViewModel {
     func executePendingSave() async -> Bool {
         pendingWriteConfirmation = false
         guard let confirmed = writeGate.confirm(under: safeModeLevel) else { return false }
+        let outcome = await proof.checkWrite(under: readSafeModeLevel)
+        guard outcome == .passed else {
+            if let error = outcome.error { operationError = error }
+            return false
+        }
         return await execute(confirmed)
     }
 
@@ -553,6 +575,7 @@ final class RowDetailViewModel {
         do {
             return try ClipboardExporter.exportRow(
                 columns: columns, cells: completeCells(at: currentIndex),
+                valueTypes: rows.indices.contains(currentIndex) ? rows[currentIndex].valueTypes : [:],
                 format: format, tableName: table?.name,
                 databaseType: databaseType, driver: openedSession?.driver,
                 columnDetails: columnDetails
@@ -573,7 +596,7 @@ final class RowDetailViewModel {
         let cells = rows[rowIndex].cells.enumerated().map { index, cell in
             savedCells[index] ?? cell
         }
-        rows[rowIndex] = Row(cells: cells, locator: rows[rowIndex].locator)
+        rows[rowIndex] = Row(cells: cells, locator: rows[rowIndex].locator, valueTypes: rows[rowIndex].valueTypes)
         let overrides = (fullValueOverrides[rowIndex] ?? [:]).filter { savedCells[$0.key] == nil }
         fullValueOverrides[rowIndex] = overrides.isEmpty ? nil : overrides
     }

@@ -6,6 +6,8 @@ targets = [
     "aarch64-pc-windows-msvc",
     "x86_64-apple-darwin",
     "aarch64-apple-darwin",
+    "aarch64-linux-android",
+    "x86_64-linux-android",
 ]
 all-features = true
 exclude-dev = false
@@ -15,8 +17,8 @@ version = 2
 yanked = "deny"
 unmaintained = "workspace"
 ignore = [
-    { id = "RUSTSEC-2023-0071", reason = "rsa is reached through sqlx-mysql, which encrypts the MySQL password with the server's public key, and through russh and ssh-key, which sign one login with an RSA identity file in the in-process SSH transport, off in the Linux app's build. Neither decrypts in process. The rsa ban below holds that scope. See linux/docs/decisions/0009-crypto-provider-and-sources.md and core/docs/decisions/0009-in-process-ssh-on-windows.md." },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no patched version. arrow (under duckdb), bson, scylla, sqlx, tiberius, postgres-types, oauth2, rmcp, schemars and rust_xlsxwriter take or return its types, so it stays in the tree whatever date crate the workspace uses. Remove this once those crates move to jiff or time." },
+    { id = "RUSTSEC-2026-0724", reason = "Our own D-Bus connections use a fixed zbus. glycin still needs zbus 5, which has no fixed version, and uses it only to talk over a private socket to the sandboxed process that decodes one picture. Remove this once glycin moves to zbus 6.9." },
 ]
 
 [licenses]
@@ -39,10 +41,18 @@ allow = [
     "LGPL-2.1-or-later",
     "0BSD",
     "BSL-1.0",
+    # The EFF large word list in tablepro-keys, CC BY 3.0 US (core ADR 0056, Libraries).
+    "CC-BY-3.0",
 ]
 
 [licenses.private]
 ignore = true
+
+# SQLite's public domain blessing, and LibTomCrypt's license, which the crate packs and nothing
+# compiles (core ADR 0150).
+[[licenses.exceptions]]
+crate = "sqlcipher-src"
+allow = ["blessing", "WTFPL"]
 
 [bans]
 multiple-versions = "warn"
@@ -59,14 +69,14 @@ deny = [
     { crate = "rust_decimal", reason = "decimals use tablepro_core::value::SqlDecimal; rust_decimal stops at 28 digits and has no NaN or infinity" },
     { crate = "backoff", reason = "unmaintained" },
     { crate = "instant", reason = "unmaintained" },
-    { crate = "rsa", wrappers = ["sqlx-mysql", "russh", "ssh-key"], reason = "RUSTSEC-2023-0071 is accepted for sqlx-mysql's public-key encryption and the in-process SSH transport's RSA signatures (core ADR 0009); any other user of rsa needs a new decision" },
-    { crate = "tablepro-test-fixtures", wrappers = ["tablepro", "tablepro-driver-cassandra", "tablepro-driver-clickhouse", "tablepro-driver-mongodb", "tablepro-driver-mssql", "tablepro-driver-mysql", "tablepro-driver-postgres", "tablepro-driver-redis", "tablepro-session", "tablepro-ssh"], reason = "container fixtures are a dev-only leaf; extend the wrappers with each new dependent" },
+    { crate = "tablepro-test-fixtures", wrappers = ["tablepro", "tablepro-driver-cassandra", "tablepro-driver-clickhouse", "tablepro-driver-libsql", "tablepro-driver-mongodb", "tablepro-driver-mssql", "tablepro-driver-mysql", "tablepro-driver-oracle", "tablepro-driver-postgres", "tablepro-driver-redis", "tablepro-ffi", "tablepro-session", "tablepro-ssh"], reason = "container fixtures are a dev-only leaf; extend the wrappers with each new dependent" },
     { crate = "libsqlite3-sys", deny-multiple-versions = true, reason = "two SQLite builds in one binary conflict" },
 ]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# tokio-postgres with the copy_in fix, and sqlx-mysql reading more than 4096 columns, until a
-# release has each (Cargo.toml, patch.crates-io).
-allow-git = ["https://github.com/TableProApp/rust-postgres", "https://github.com/TableProApp/sqlx"]
+# tokio-postgres with the copy_in fix, sqlx-mysql reading more than 4096 columns, and tiberius
+# reading every SQL Server collation and undecodable text, until a release has each (Cargo.toml,
+# patch.crates-io). oracledb with Oracle 11.2, for good.
+allow-git = ["https://github.com/TableProApp/rust-oracledb", "https://github.com/TableProApp/rust-postgres", "https://github.com/TableProApp/sqlx", "https://github.com/TableProApp/tiberius"]

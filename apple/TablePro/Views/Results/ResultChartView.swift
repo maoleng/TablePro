@@ -45,6 +45,9 @@ struct ResultChartView: View {
     let resultSetId: UUID
     let dataRevision: Int
     let isUnlocked: Bool
+    // The inspector's chart options read what this view resolves and draws.
+    var options: ResultChartOptionsModel?
+    var onShowData: (@MainActor () -> Void)?
 
     @State private var state = ResultPaneProjectionState<ResultChartProjection, ResultChartProjectionKey>()
 
@@ -76,17 +79,8 @@ struct ResultChartView: View {
     var body: some View {
         Group {
             if isUnlocked {
-                VStack(spacing: 0) {
-                    ResultChartToolbar(
-                        configuration: $configuration,
-                        columns: columns,
-                        resolved: resolved,
-                        projection: shownProjection
-                    )
-                    Divider()
-                    content
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                content
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Color.clear
             }
@@ -95,34 +89,31 @@ struct ResultChartView: View {
         .task(id: projectionKey) {
             await rebuild(for: projectionKey)
         }
+        .task(id: OptionsKey(tabId: tabId, configuration: configuration, columns: columns)) {
+            options?.show(configuration: configuration, columns: columns, resolved: resolved)
+        }
+        .onValueChange(of: shownProjection?.loadedRowCount) { _, _ in options?.show(projection: shownProjection) }
+        .onAppear { options?.show(projection: shownProjection) }
+    }
+
+    private struct OptionsKey: Equatable {
+        let tabId: UUID
+        let configuration: ResultChartConfiguration
+        let columns: [ResultChartColumn]
     }
 
     @ViewBuilder
     private var content: some View {
-        if tableRows.rows.isEmpty {
-            UnavailableStateView(
-                String(localized: "No Data"),
-                systemImage: "chart.bar.xaxis",
-                description: Text(String(localized: "Execute a query to chart its loaded rows."))
-            )
-        } else if resolved == nil {
-            UnavailableStateView(
-                String(localized: "No Numeric Column"),
-                systemImage: "slider.horizontal.3",
-                description: Text(String(localized: "Charts need a numeric column for the Y axis. This result has none."))
-            )
+        if let unavailable = ResultViewState.chart(
+            hasRows: !tableRows.rows.isEmpty,
+            hasNumericColumn: resolved != nil,
+            hasPoints: shownProjection.map { !$0.points.isEmpty }
+        ) {
+            StatePane(unavailable.paneState(showData: onShowData.map(ResultViewState.showData)))
         } else if let projection = shownProjection {
-            if projection.points.isEmpty {
-                UnavailableStateView(
-                    String(localized: "No Chartable Rows"),
-                    systemImage: "chart.bar.xaxis",
-                    description: Text(String(localized: "The selected axes contain only null, binary, or invalid values."))
-                )
-            } else {
-                chart(projection)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-            }
+            chart(projection)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
         } else {
             ProgressView()
                 .controlSize(.small)
@@ -160,5 +151,6 @@ struct ResultChartView: View {
         }
         guard !Task.isCancelled else { return }
         state.commit(output, for: expectedKey)
+        options?.show(projection: state.projection(for: expectedKey))
     }
 }

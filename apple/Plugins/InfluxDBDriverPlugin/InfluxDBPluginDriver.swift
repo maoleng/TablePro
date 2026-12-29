@@ -27,6 +27,9 @@ internal final class InfluxDBPluginDriver: PluginDatabaseDriver, @unchecked Send
     }
 
     var serverVersion: String? { lock.withLock { server?.version } }
+    var serverIdentity: PluginServerIdentity? {
+        lock.withLock { server.map { PluginServerIdentity(product: "InfluxDB", version: $0.release) } }
+    }
     var supportsTransactions: Bool { false }
     var capabilities: PluginCapabilities { [.cancelQuery, .columnDefaultMarks] }
     var currentDatabase: String? { lock.withLock { database.isEmpty ? nil : database } }
@@ -53,8 +56,11 @@ internal final class InfluxDBPluginDriver: PluginDatabaseDriver, @unchecked Send
         let connection = InfluxDBConnection(
             baseURL: baseURL,
             credentials: credentials,
-            skipTLSVerify: config.additionalFields[InfluxDBFieldID.skipTLSVerify] == "true"
-                || (config.ssl.isEnabled && !config.ssl.verifiesCertificate),
+            tlsDelegate: try PluginServerTrustDelegate(
+                ssl: config.ssl,
+                skipsVerification: config.additionalFields[InfluxDBFieldID.skipTLSVerify] == "true",
+                serverName: config.tunneledServerName
+            ),
             connectTimeout: TimeInterval(connectMilliseconds) / 1_000,
             queryTimeout: queryTimeout
         )

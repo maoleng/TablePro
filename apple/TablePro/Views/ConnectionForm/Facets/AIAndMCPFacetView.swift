@@ -4,26 +4,24 @@ struct AIAndMCPFacetView: View {
     @ObservedObject var store: ConnectionEditorStore
 
     var body: some View {
-        Form {
-            ForEach(sections) { section in
-                Section {
-                    ForEach(section.rows, id: \.self) { row in
-                        rowView(row)
-                            .id(row)
-                    }
-                } header: {
-                    if let title = section.title {
-                        Text(verbatim: title)
-                    }
-                } footer: {
+        ForEach(sections) { section in
+            Section {
+                ForEach(section.rows, id: \.self) { row in
+                    rowView(row)
+                        .id(row)
+                }
+            } header: {
+                if let title = section.title {
+                    Text(verbatim: title)
+                }
+            } footer: {
+                FormFooter {
                     if let footer = footer(for: section) {
                         Text(verbatim: footer)
                     }
                 }
             }
         }
-        .formStyle(.grouped)
-        .scrollsToEditorFocus(.aiAndMCP, store: store)
     }
 
     private var sections: [SectionLayout] {
@@ -59,14 +57,16 @@ struct AIAndMCPFacetView: View {
             .editorRowFocus(row, store: store)
         case .builtIn(.alwaysAllowedTools):
             ForEach(store.draft.ai.alwaysAllowedTools, id: \.self) { tool in
+                // As the Assistant's Always Allow button names it.
+                let title = ChatToolTitle.title(forTool: tool)
                 LabeledContent {
                     Button(String(localized: "Forget")) {
                         store.noteEdited(row)
                         store.forgetAlwaysAllowed(tool)
                     }
-                    .accessibilityLabel(String(format: String(localized: "Forget %@"), tool))
+                    .accessibilityLabel(String(format: String(localized: "Forget %@"), title))
                 } label: {
-                    Text(verbatim: tool)
+                    Text(verbatim: title)
                     Text(String(localized: "Always allowed"))
                 }
             }

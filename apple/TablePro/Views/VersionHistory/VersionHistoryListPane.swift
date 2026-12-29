@@ -10,8 +10,11 @@ internal struct VersionHistoryListPane: View {
 
     var body: some View {
         FieldDrivenList(
-            sections: [FieldDrivenListSection(id: "versions", items: viewModel.page.entries)],
+            sections: VersionHistoryFormatting.daySections(viewModel.page.entries).map { section in
+                FieldDrivenListSection(id: section.id, title: section.title, items: section.entries)
+            },
             selection: selectionBinding,
+            accessibilityLabel: String(localized: "History"),
             rowHeight: 44,
             menuItems: { ids in menuItems(for: ids) },
             acceptsFocus: true,
@@ -42,15 +45,13 @@ internal struct VersionHistoryListPane: View {
     }
 
     private func menuItems(for ids: Set<VersionHistoryReference>) -> [FieldDrivenMenuItem] {
-        guard let id = ids.first,
+        guard !viewModel.isRestoring,
+              let id = ids.first,
               let entry = viewModel.page.entries.first(where: { $0.reference == id }),
               !entry.isCurrent
         else { return [] }
         return [
-            FieldDrivenMenuItem(
-                title: String(localized: "Restore This Version"),
-                isEnabled: !viewModel.isRestoring
-            ) {
+            FieldDrivenMenuItem(title: String(localized: "Restore This Version")) {
                 restore(entry)
             }
         ]

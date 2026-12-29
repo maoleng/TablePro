@@ -21,16 +21,18 @@ public partial class App : Application
         // Never marked handled: nothing here can tell whether the app is still sound, so it ends as WinUI ends it.
         UnhandledException += (_, args) =>
         {
-            CrashLog.Write(args.Exception);
+            CrashLog.WriteCrash(args.Exception);
             _window?.SaveSessionBeforeCrash();
         };
-        AppDomain.CurrentDomain.UnhandledException += (_, args) => CrashLog.Write(args.ExceptionObject as Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, args) => CrashLog.WriteCrash(args.ExceptionObject as Exception);
         // A faulted task no one awaited ends nothing, so it is only written down.
         TaskScheduler.UnobservedTaskException += (_, args) => CrashLog.Write(args.Exception);
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        // First, so a launch that crashes every time still keeps the reports bounded.
+        CrashReports.Prune(CrashLog.ReportsFolder);
         FinishNotifications.Start(DispatcherQueue.GetForCurrentThread());
         FinishNotifications.TabRequested += (_, tab) => _window?.ShowTab(tab);
         var folder = AppStorage.DataFolder;
@@ -39,19 +41,29 @@ public partial class App : Application
         var workbench = new Workbench(core, folder);
         _workbench = workbench;
         _presence = AppPresence.Hold(folder);
+        // Before the account opens, so its server follows the organization from its first call.
+        workbench.StartPolicy(DispatcherQueue.GetForCurrentThread());
+        workbench.StartUsageData();
         workbench.StartAccount(
-            AccountSetup.Configuration(folder),
+            AccountSetup.Configuration(folder) with { Policy = workbench.Policy },
             new SystemBrowser(DispatcherQueue.GetForCurrentThread()),
             AccountSetup.Portal());
+        // Before any window lists a project: the switchers and scoped lists follow the events this read raises.
+        _ = workbench.ReadScopeAsync();
         _window = new MainWindow(workbench);
         _window.SessionSaved += (_, _) => ReleaseFolder();
         _window.Closed += (_, _) => ReleaseFolder();
         _window.ActivateRestored();
+        _window.StartCrashReport();
         _window.StartUpdates();
         _window.StartLicenseAsk();
+        _window.StartUsageData();
+        _window.StartApprovalNotices();
         workbench.StartMcp(new McpBridge(DispatcherQueue.GetForCurrentThread(), () => _closed ? null : _window));
         // Off the first grid's path: the fallback fonts for non-Latin cells load in the background.
         DataGridView.WarmUpFonts();
+        // The login files of the clients a run that crashed left behind.
+        _ = TerminalLaunch.SweepAtLaunchAsync();
         if (LaunchRequest() is { IsEmpty: false } request)
         {
             _window.OpenActivation(request);

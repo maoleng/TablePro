@@ -239,6 +239,7 @@ mod tests {
             request: FakeConnector::request().expect("a request"),
             pending_save: PendingSave {
                 connection,
+                file: None,
                 secrets: Vec::new(),
                 forget: Vec::new(),
                 is_new: true,
@@ -455,7 +456,7 @@ mod tests {
     }
 
     /// A connection that fails at launch keeps the databases restored
-    /// with it, and Retry opens them beside it.
+    /// with it, and Try Again opens them beside it.
     #[gtk4::test]
     fn a_database_restored_with_a_failed_connection_reopens_on_retry() {
         let test = TestWindow::with_script(
@@ -491,7 +492,7 @@ mod tests {
         wait_until(WAIT, || window.held_session(&sibling).is_some()).expect("the database to reopen");
     }
 
-    /// Opening the failed connection again from the picker, not Retry,
+    /// Opening the failed connection again from the picker, not Try Again,
     /// reopens the databases restored with it too.
     #[gtk4::test]
     fn a_database_restored_with_a_failed_connection_reopens_when_it_is_opened_again() {

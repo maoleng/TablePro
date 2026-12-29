@@ -75,6 +75,8 @@ final class AppEvents {
     // Every window carries its own rail, and all of them follow the one setting.
     let workspaceRailVisibilityChanged = PassthroughSubject<Void, Never>()
 
+    let editorTabBarVisibilityChanged = PassthroughSubject<Void, Never>()
+
     // Fired only when the set of held containers can differ, not on every keystroke.
     let workspaceTabsChanged = PassthroughSubject<Void, Never>()
 
@@ -108,8 +110,6 @@ final class AppEvents {
     // MARK: - License & Sync
 
     let licenseStatusDidChange = PassthroughSubject<Void, Never>()
-
-    let syncChangeTracked = PassthroughSubject<Void, Never>()
 
     // MARK: - MCP
 

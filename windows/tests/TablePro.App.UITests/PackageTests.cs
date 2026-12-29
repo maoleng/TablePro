@@ -21,14 +21,14 @@ public sealed partial class ShellTests
         using (var app = AppSession.LaunchPackage(family, theme))
         {
             folder = app.DataFolder;
-            foreach (var card in new[] { "NewConnectionCard", "OpenFileCard", "ImportCard", "SampleCard" })
+            foreach (var card in new[] { "NewConnectionCard", "SetupGuideCard" })
             {
                 Assert.True(app.Find(card).IsEnabled, card);
             }
 
             app.Screenshot("package-first-run");
             app.Find("SettingsButton").AsButton().Invoke();
-            app.Find("SettingsPage");
+            app.ShowSettingsPage("Updates");
             if (!string.IsNullOrEmpty(version))
             {
                 var shown = AppSession.WaitForText(

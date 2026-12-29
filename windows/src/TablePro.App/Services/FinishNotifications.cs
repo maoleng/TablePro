@@ -4,6 +4,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppNotifications;
 using Microsoft.Windows.AppNotifications.Builder;
+using TablePro.Graphics;
 
 namespace TablePro.App.Services;
 
@@ -23,6 +24,8 @@ internal static partial class FinishNotifications
 
     // Raised on the UI thread with the tab whose notification was clicked.
     public static event EventHandler<FrameworkElement>? TabRequested;
+
+    public static bool IsRegistered => _registered;
 
     // False where Windows has notifications off for the app, which only Windows Settings turns back on.
     public static bool AreAllowed
@@ -54,8 +57,14 @@ internal static partial class FinishNotifications
             var manager = AppNotificationManager.Default;
             manager.NotificationInvoked += (_, args) =>
             {
+                if (args.Arguments.TryGetValue(ApprovalNotifications.RequestArgument, out var request))
+                {
+                    queue.TryEnqueueUi(() => ApprovalNotifications.Invoked(request));
+                    return;
+                }
+
                 var tab = args.Arguments.TryGetValue(TabArgument, out var value) ? value : null;
-                queue.TryEnqueue(() => Invoked(tab));
+                queue.TryEnqueueUi(() => Invoked(tab));
             };
             manager.Register();
             _registered = true;
@@ -94,13 +103,18 @@ internal static partial class FinishNotifications
             return false;
         }
 
-        var window = Win32Interop.GetWindowFromWindowId(root.ContentIslandEnvironment.AppWindowId);
+        return IsInFront(root.ContentIslandEnvironment.AppWindowId);
+    }
+
+    public static bool IsInFront(WindowId id)
+    {
+        var window = Win32Interop.GetWindowFromWindowId(id);
         return window == GetForegroundWindow() && !IsIconic(window);
     }
 
     // A later run in the same tab replaces its notification, and a connection's notifications group together. Where
     // Windows shows none, the taskbar button flashes instead, as macOS bounces its Dock icon.
-    public static void Post(FrameworkElement tab, string key, string group, string title, string? subtitle, string body)
+    public static void Post(FrameworkElement tab, string key, string group, string title, string? subtitle, params IReadOnlyList<string> lines)
     {
         ArgumentNullException.ThrowIfNull(tab);
         if (AreAllowed)
@@ -110,9 +124,13 @@ internal static partial class FinishNotifications
                 var builder = new AppNotificationBuilder()
                     .AddArgument(TabArgument, key)
                     .AddText(title)
-                    .AddText(body)
                     .SetTag(Cut(key))
                     .SetGroup(Cut(group));
+                foreach (var line in lines)
+                {
+                    builder.AddText(line);
+                }
+
                 if (!string.IsNullOrEmpty(subtitle))
                 {
                     builder.SetAttributionText(subtitle);
@@ -122,13 +140,32 @@ internal static partial class FinishNotifications
                 AppNotificationManager.Default.Show(builder.BuildNotification());
                 return;
             }
-            catch (COMException exception)
+            // A notification too long for Windows is refused as an argument.
+            catch (Exception exception) when (exception is COMException or ArgumentException)
             {
                 CrashLog.Write(exception);
             }
         }
 
         Flash(tab);
+    }
+
+    // The tab has the user's attention or is gone, so what it posted leaves the notification center.
+    public static async Task WithdrawAsync(string key, string group)
+    {
+        if (!Posted.Remove(key) || !_registered)
+        {
+            return;
+        }
+
+        try
+        {
+            await AppNotificationManager.Default.RemoveByTagAndGroupAsync(Cut(key), Cut(group));
+        }
+        catch (COMException exception)
+        {
+            CrashLog.Write(exception);
+        }
     }
 
     private static void Invoked(string? key)
@@ -160,7 +197,7 @@ internal static partial class FinishNotifications
         _ = FlashWindowEx(ref info);
     }
 
-    private static string Cut(string text) => text.Length <= MaximumKey ? text : text[..MaximumKey];
+    internal static string Cut(string text) => text.Length <= MaximumKey ? text : text[..MaximumKey];
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FlashInfo

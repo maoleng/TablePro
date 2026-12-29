@@ -8,12 +8,23 @@
 import AppKit
 import SwiftUI
 
-struct CodeSuggestionLabelView: View {
+// Equal when it draws the same, so a row a re-rank only moved is not built again.
+struct CodeSuggestionLabelView: View, Equatable {
     static let horizontalPadding: CGFloat = 13
 
     let suggestion: CodeSuggestionEntry
     let font: NSFont
     var isSelected: Bool = false
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.isSelected == rhs.isSelected
+            && lhs.font == rhs.font
+            && lhs.suggestion.label == rhs.suggestion.label
+            && lhs.suggestion.detail == rhs.suggestion.detail
+            && lhs.suggestion.matchedRanges == rhs.suggestion.matchedRanges
+            && lhs.suggestion.deprecated == rhs.suggestion.deprecated
+            && lhs.suggestion.image == rhs.suggestion.image
+    }
 
     private var effectiveLabelColor: Color {
         if isSelected {
@@ -24,7 +35,7 @@ struct CodeSuggestionLabelView: View {
 
     private var effectiveSecondaryColor: Color {
         if isSelected {
-            return Color(nsColor: .alternateSelectedControlTextColor).opacity(0.7)
+            return Color(nsColor: .alternateSelectedControlTextColor).opacity(0.9)
         }
         return Color(nsColor: .secondaryLabelColor)
     }
@@ -68,11 +79,11 @@ struct CodeSuggestionLabelView: View {
     var body: some View {
         HStack(alignment: .center, spacing: 2) {
             suggestion.image
-                .font(.system(size: font.pointSize + 2))
-                .foregroundStyle(
-                    .white,
-                    suggestion.deprecated ? .gray : suggestion.imageColor
-                )
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(isSelected ? effectiveLabelColor : effectiveSecondaryColor)
+                .font(Font(font))
+                .frame(minWidth: font.pointSize * 1.5)
+                .accessibilityHidden(true)
 
             HStack(spacing: font.charWidth) {
                 highlightedLabel()

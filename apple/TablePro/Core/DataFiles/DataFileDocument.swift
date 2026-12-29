@@ -73,7 +73,7 @@ final class DataFileDocument: NSDocument {
         guard let kind = DataFileKind.kind(forTypeIdentifier: typeName, url: url) else {
             throw DataFileLoadError.unsupported(String(localized: "This kind of file cannot be opened as a table."))
         }
-        let modificationDate = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let modificationDate = Self.modificationDate(of: url)
         MainActor.assumeIsolated {
             lastReadModificationDate = modificationDate
             controller.load(url: url, kind: kind)
@@ -152,6 +152,17 @@ final class DataFileDocument: NSDocument {
         updateChangeCount(.changeCleared)
     }
 
+    // From the file, for a sheet that failed too: its bytes come from the copy made at opening and would fail the same.
+    func tryOpeningAgain() {
+        guard let url = fileURL, let kind = controller.kind else { return }
+        lastReadModificationDate = Self.modificationDate(of: url)
+        controller.load(url: url, kind: kind)
+    }
+
+    nonisolated private static func modificationDate(of url: URL) -> Date? {
+        try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }
+
     override nonisolated func presentedItemDidChange() {
         Task { @MainActor [weak self] in
             self?.handleExternalChange()
@@ -160,7 +171,7 @@ final class DataFileDocument: NSDocument {
 
     private func handleExternalChange() {
         guard let url = fileURL else { return }
-        let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let modified = Self.modificationDate(of: url)
         if let modified, let last = lastReadModificationDate, modified == last { return }
         if let lastOwnWrite, Date().timeIntervalSince(lastOwnWrite) < Self.ownWriteGrace { return }
         guard !isPromptingExternalChange else { return }
@@ -179,15 +190,19 @@ final class DataFileDocument: NSDocument {
         }
     }
 
+    // Reload drops edits the person did not choose to drop, so it is destructive and takes no Return (HIG Alerts).
+    static func externalChangeAlert(fileName: String) -> NSAlert {
+        AlertHelper.makeAlert(AlertContent(
+            title: String(format: String(localized: "“%@” Changed on Disk"), fileName),
+            message: String(localized: "Another app changed the file. Reloading shows its version and discards your unsaved changes."),
+            kind: .loss(String(localized: "Reload"), keep: String(localized: "Keep My Changes"))
+        ))
+    }
+
     private func promptExternalChangeReload(url: URL) {
         guard let window = windowControllers.first?.window else { return }
         isPromptingExternalChange = true
-        let alert = NSAlert()
-        alert.messageText = String(localized: "File modified externally")
-        alert.informativeText = String(localized: "Another app changed this file. Discard your unsaved changes and reload?")
-        alert.addButton(withTitle: String(localized: "Reload"))
-        alert.addButton(withTitle: String(localized: "Keep Changes"))
-        alert.alertStyle = .warning
+        let alert = Self.externalChangeAlert(fileName: url.lastPathComponent)
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self else { return }
             self.isPromptingExternalChange = false

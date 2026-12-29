@@ -71,6 +71,16 @@ private final class ContextRecordingDriver: PluginDriverStub, @unchecked Sendabl
         return Self.empty
     }
 
+    func executeBatch(
+        query: String,
+        rowCap: Int?,
+        parameters: [PluginCellValue]?,
+        context: PluginStatementContext
+    ) async throws -> PluginBatchResult? {
+        record(context, rowCap: rowCap)
+        return nil
+    }
+
     func streamRows(query: String, context: PluginStatementContext) -> AsyncThrowingStream<PluginStreamElement, Error> {
         record(context)
         return AsyncThrowingStream { $0.finish() }
@@ -140,6 +150,18 @@ struct PluginDriverAdapterStatementContextTests {
         _ = try await adapter.executeUserQuery(query: "MATCH (n:Person) RETURN n LIMIT 5", rowCap: nil, parameters: nil)
         _ = try await adapter.executeUserQuery(query: "MATCH (n) DETACH DELETE n", rowCap: nil, parameters: nil)
         #expect(driver.contexts.map { $0.readOnly } == [true, false])
+    }
+
+    @Test("A batch sent with a context reaches the driver with its byte limit, as the user's statement")
+    func batchCarriesItsContext() async throws {
+        let driver = ContextRecordingDriver()
+        let batch = try await makeAdapter(.mssql, driver: driver).executeBatch(
+            query: "SELECT 1", rowCap: 10, parameters: nil, context: PluginStatementContext(resultByteLimit: 4_096)
+        )
+        #expect(batch == nil)
+        #expect(driver.contexts.map { $0.resultByteLimit } == [4_096])
+        #expect(driver.contexts.allSatisfy { $0.isUserStatement })
+        #expect(driver.rowCaps == [10])
     }
 
     @Test("Only a catalog read the app writes reaches the driver marked as one")
@@ -246,12 +268,12 @@ extension GlobalStateSuites {
             #expect(!context.allowsServerCode)
         }
 
-        @Test("A read approval is enforced as a read even when its text grades as a write")
+        @Test("A read approval is enforced as a read, and one whose text grades as a write is refused")
         func readApprovalStaysReadOnly() async throws {
             let installed = Installed(.postgresql)
             defer { installed.tearDown() }
             let operation = try await ApprovedOperationFixture.approve(
-                [OperationStatement(sql: "UPDATE orders SET total = 0 WHERE id = 1")],
+                [OperationStatement(sql: "SELECT * FROM orders")],
                 scope: installed.scope,
                 databaseType: .postgresql,
                 kind: .readQuery,
@@ -261,9 +283,18 @@ extension GlobalStateSuites {
             _ = try await DatabaseAccessBridge().runStatement(operation, maxRows: 10, timeoutSeconds: 30, cancellation: nil)
 
             #expect(installed.driver.contexts.last?.readOnly == true)
+            await #expect(throws: ExternalStatementGateError.denied(ExternalStatementGate.readRefusal)) {
+                try await ApprovedOperationFixture.approve(
+                    [OperationStatement(sql: "UPDATE orders SET total = 0 WHERE id = 1")],
+                    scope: installed.scope,
+                    databaseType: .postgresql,
+                    kind: .readQuery,
+                    capabilities: [.mayWrite]
+                )
+            }
         }
 
-        @Test("A statement the app runs for itself keeps the default policy and carries the session's lexing")
+        @Test("A statement the app runs for itself keeps the default policy, goes as the user's and carries the session's lexing")
         func inAppRunKeepsTheDefaultContext() async throws {
             let driver = ContextRecordingDriver()
             let adapter = PluginDriverAdapter(
@@ -279,6 +310,7 @@ extension GlobalStateSuites {
             #expect(!features.contains(.backslashEscapesInSingleQuotes))
             var expected = PluginStatementContext()
             expected.lexicalFeatures = features
+            expected.isUserStatement = true
             #expect(driver.contexts == [expected, expected])
         }
     }
@@ -419,6 +451,32 @@ struct PluginDriverAdapterReadOnlyModeTests {
         #expect(older.readOnlyRunContext(safeModeIsReadOnly: true) == nil)
     }
 
+    @Test("A grid tab's own read carries the tab it fills beside Read-Only, and no other read carries one")
+    func gridReadCarriesItsTab() {
+        let enforcing = adapter(ContextRecordingDriver(capabilities: .enforcesReadOnlyMode))
+        let tab = UUID()
+
+        let both = enforcing.runContext(safeModeIsReadOnly: true, filling: tab)
+        #expect(both?.browse == tab)
+        #expect(both?.enforcesReadOnly == true)
+        #expect(enforcing.runContext(safeModeIsReadOnly: false, filling: tab)?.browse == tab)
+        #expect(enforcing.runContext(safeModeIsReadOnly: false, filling: nil) == nil)
+    }
+
+    @Test("The tab a read fills reaches the driver")
+    @MainActor
+    func filledTabReachesTheDriver() async throws {
+        let driver = ContextRecordingDriver()
+        let adapter = adapter(driver)
+        let executor = QueryExecutor(connection: DatabaseConnection(name: "Test", type: .postgresql))
+        let tab = UUID()
+
+        _ = try await executor.executeQuery(driver: adapter, sql: "SELECT 1", rowCap: nil, filling: tab)
+        _ = try await executor.executeQuery(driver: adapter, sql: "SELECT 1", rowCap: nil)
+
+        #expect(driver.contexts.map(\.browse) == [tab, nil])
+    }
+
     @Test("Every entry point that takes a context forwards the field to the driver")
     func everyEntryPointForwardsTheField() async throws {
         let driver = ContextRecordingDriver(capabilities: .enforcesReadOnlyMode)
@@ -490,6 +548,18 @@ struct PluginDriverAdapterReadOnlyModeTests {
 
         #expect(driver.contexts.count == 2)
         #expect(driver.contexts.allSatisfy { !$0.enforcesReadOnly })
+    }
+
+    @Test("The export of a typed query says the person wrote it, and a table's export doesn't")
+    func typedExportSaysSo() async throws {
+        let driver = ContextRecordingDriver(capabilities: [])
+        let typed = StreamingQueryExportDataSource(query: "SELECT 1", driver: adapter(driver), databaseType: .oracle)
+
+        for try await _ in typed.streamRows(table: "t", databaseName: "") {}
+        for try await _ in typed.streamExportRows(table: "t", databaseName: "") {}
+        for try await _ in adapter(driver).streamRows(query: "SELECT 1") {}
+
+        #expect(driver.contexts.map { $0.isTyped } == [true, true, false])
     }
 
     @Test("A driver without the mode is never told to enforce it, even at Read-Only")

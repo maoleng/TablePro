@@ -9,6 +9,7 @@
 
 import Foundation
 @testable import TablePro
+import TableProAutocomplete
 import TableProPluginKit
 import TableProUtilities
 import Testing
@@ -136,6 +137,22 @@ private final class MockHanaPlugin: NSObject, TableProPlugin, DriverPlugin {
     static let databaseDisplayName = "SAP HANA"
     static let iconName = "cylinder"
     static let defaultPort = 443
+
+    func createDriver(config: DriverConnectionConfig) -> any PluginDatabaseDriver {
+        fatalError("Not used in tests")
+    }
+}
+
+private final class MockDamengPlugin: NSObject, TableProPlugin, DriverPlugin {
+    static let pluginName = "Mock Dameng"
+    static let pluginVersion = "1.0.0"
+    static let pluginDescription = "Stands in for the registry-distributed Dameng plugin"
+    static let capabilities: [PluginCapability] = [.databaseDriver]
+
+    static let databaseTypeId = "Dameng"
+    static let databaseDisplayName = "Dameng DM8"
+    static let iconName = "cylinder"
+    static let defaultPort = 5_236
 
     func createDriver(config: DriverConnectionConfig) -> any PluginDatabaseDriver {
         fatalError("Not used in tests")
@@ -517,6 +534,55 @@ struct PluginMetadataRegistryCuratedCapabilityTests {
         }
     }
 
+    // A seek trusts the key to name one row: Redshift, Snowflake and BigQuery accept duplicate keys.
+    @Test("Only the engines that enforce their keys seek keyed pages")
+    func seeksKeyedPagesPerEngine() {
+        let registry = PluginMetadataRegistry.shared
+        for typeId in ["MySQL", "MariaDB", "PostgreSQL", "SQLite"] {
+            #expect(registry.snapshot(forRegisteredTypeId: typeId)?.capabilities.seeksKeyedPages == true, "\(typeId)")
+        }
+        for typeId in ["Redshift", "Snowflake", "BigQuery", "KingbaseES", "SQL Server", "DuckDB", "ClickHouse"] {
+            #expect(
+                (registry.snapshot(forRegisteredTypeId: typeId)?.capabilities.seeksKeyedPages ?? false) == false,
+                "\(typeId)"
+            )
+        }
+    }
+
+    // The engines listed make one column read before a whole-table export, so no other engine pays for it.
+    @Test("Only MySQL and MariaDB are asked whether `SELECT *` leaves a column out")
+    func leavesColumnsOutOfStarPerEngine() {
+        let registry = PluginMetadataRegistry.shared
+        for typeId in ["MySQL", "MariaDB"] {
+            #expect(registry.snapshot(forRegisteredTypeId: typeId)?.capabilities.leavesColumnsOutOfStar == true, "\(typeId)")
+        }
+        for typeId in ["TiDB", "PostgreSQL", "SQLite", "SQL Server", "Oracle"] {
+            #expect(
+                (registry.snapshot(forRegisteredTypeId: typeId)?.capabilities.leavesColumnsOutOfStar ?? false) == false,
+                "\(typeId)"
+            )
+        }
+    }
+
+    @Test("Only the engines whose driver settles ties itself keep the key out of a sort")
+    func sortsTiesByPrimaryKeyPerEngine() {
+        let registry = PluginMetadataRegistry.shared
+        for typeId in ["DynamoDB", "SurrealDB"] {
+            #expect(registry.snapshot(forRegisteredTypeId: typeId)?.capabilities.sortsTiesByPrimaryKey == false, "\(typeId)")
+        }
+        for typeId in ["MySQL", "PostgreSQL", "SQLite", "SQL Server", "Oracle", "BigQuery", "ClickHouse"] {
+            #expect(registry.snapshot(forRegisteredTypeId: typeId)?.capabilities.sortsTiesByPrimaryKey == true, "\(typeId)")
+        }
+    }
+
+    @Test("MySQL, PostgreSQL and SQLite keep seeking keyed pages when their plugins register")
+    func seeksKeyedPagesSurvivesRegistration() {
+        let registry = PluginMetadataRegistry.shared
+        #expect(registry.buildMetadataSnapshot(from: MockMySQLPlugin.self).capabilities.seeksKeyedPages)
+        #expect(registry.buildMetadataSnapshot(from: MockPostgreSQLPlugin.self).capabilities.seeksKeyedPages)
+        #expect(registry.buildMetadataSnapshot(from: MockSQLitePlugin.self).capabilities.seeksKeyedPages)
+    }
+
     @Test("Spanner keeps its implicit schema when its plugin registers")
     func spannerKeepsItsImplicitSchema() {
         let registry = PluginMetadataRegistry.shared
@@ -525,6 +591,16 @@ struct PluginMetadataRegistryCuratedCapabilityTests {
 
         #expect(built.schema.implicitSchemaName == "(default)")
         #expect(built.schema.defaultSchemaName == "(default)")
+    }
+
+    // Only its driver knows whether the database speaks GoogleSQL or PostgreSQL, so a page can match a pattern and a
+    // statement the host writes cannot.
+    @Test("Spanner keeps its driver's regex filter when its plugin registers")
+    func spannerKeepsItsRegexFilter() {
+        let built = PluginMetadataRegistry.shared.buildMetadataSnapshot(from: MockSpannerPlugin.self)
+
+        #expect(built.capabilities.regexFilters == .driver)
+        #expect(!built.hostWritesRegexFilters)
     }
 
     @Test("An engine with a named default schema declares no implicit schema")
@@ -567,6 +643,33 @@ struct PluginMetadataRegistryCuratedCapabilityTests {
             QueryExecutor.columns(in: columns, typedAnyOf: prefixes)
                 == ["PHOTO", "NOTES", "BODY", "SEARCHABLE", "BYTES", "SHAPE", "SPOT"]
         )
+    }
+
+    @Test("Dameng keeps its LOB handling, identifier rules and principal limits when its plugin registers")
+    @MainActor
+    func damengKeepsItsCuratedFacts() throws {
+        let built = PluginMetadataRegistry.shared.buildMetadataSnapshot(from: MockDamengPlugin.self)
+        let columns = [
+            "ID": "INT", "NAME": "VARCHAR(50)", "RAW": "VARBINARY(16)", "BODY": "CLOB", "NOTES": "TEXT",
+            "LOG": "LONGVARCHAR", "PHOTO": "BLOB", "SCAN": "IMAGE", "DUMP": "LONGVARBINARY", "FILE": "BFILE"
+        ].map { name, type in
+            ColumnInfo(name: name, dataType: type, isNullable: true, isPrimaryKey: false)
+        }
+
+        #expect(
+            QueryExecutor.columns(in: columns, typedAnyOf: built.schema.rowMatchExcludedTypePrefixes)
+                == ["BODY", "NOTES", "LOG", "PHOTO", "SCAN", "DUMP", "FILE"]
+        )
+        #expect(built.capabilities.largeValueFunctions == .dameng)
+        #expect(built.capabilities.supportsPrincipalConnectionLimit == false)
+        #expect(built.capabilities.supportsRoleLogin == false)
+        let rules = try #require(built.schema.identifierRules)
+        #expect(rules.folding == .upper)
+        #expect(rules.reservedWords.isSuperset(of: ["TOP", "ROWNUM", "LIST", "VERIFY", "CLUSTER"]))
+        #expect(!rules.reservedWords.contains("SYSDATE"))
+        #expect(built.capabilities.defaultSSLMode == .preferred)
+        #expect(built.capabilities.supportsOpportunisticTLS)
+        #expect(built.capabilities.verifiesServerWithSystemTrust)
     }
 
     @Test("The curated SAP HANA entry declares what its plugin declares")
@@ -657,11 +760,12 @@ struct PluginMetadataRegistryCuratedCapabilityTests {
         #expect(PluginMetadataRegistry.shared.snapshot(forRegisteredTypeId: "etcd")?.capabilities.supportsSSL == false)
     }
 
-    @Test("SQL Server keeps its missing certificate fields when its plugin registers")
-    func mssqlKeepsItsCertificateFieldOptOut() {
+    @Test("SQL Server keeps its system trust and its missing client certificate fields when its plugin registers")
+    func mssqlKeepsItsClientCertificateOptOut() {
         let built = PluginMetadataRegistry.shared.buildMetadataSnapshot(from: MockMSSQLPlugin.self)
 
-        #expect(built.capabilities.supportsPerConnectionCertificatePaths == false)
+        #expect(built.capabilities.verifiesServerWithSystemTrust == true)
+        #expect(built.capabilities.supportsClientCertificates == false)
     }
 
     @Test("A plugin with no curated entry falls back to the defaults")
@@ -675,6 +779,7 @@ struct PluginMetadataRegistryCuratedCapabilityTests {
         #expect(built.capabilities.authenticationIsDatabaseScoped == false)
         #expect(built.capabilities.browsingRequiresSelectedDatabase == false)
         #expect(built.capabilities.exactRowCountIsFullScan == false)
+        #expect(built.capabilities.seeksKeyedPages == false)
         #expect(built.capabilities.supportsColumnSort == true)
         #expect(built.capabilities.supportsMatchAnyFilters == true)
         #expect(built.capabilities.supportsRawFilter == true)
@@ -684,7 +789,7 @@ struct PluginMetadataRegistryCuratedCapabilityTests {
         #expect(built.capabilities.tlsImpliedPorts.isEmpty)
         #expect(built.capabilities.verifiesServerWithSystemTrust == false)
         #expect(built.capabilities.requestedTLSVerifiesIdentity == false)
-        #expect(built.capabilities.supportsPerConnectionCertificatePaths == true)
+        #expect(built.capabilities.supportsClientCertificates == true)
         #expect(built.capabilities.newDatabaseFileExtensions.isEmpty)
         #expect(built.schema.implicitSchemaName == nil)
     }

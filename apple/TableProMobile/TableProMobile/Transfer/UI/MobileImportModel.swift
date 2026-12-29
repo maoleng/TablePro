@@ -77,6 +77,13 @@ final class ImportRunController {
         case failed(String)
     }
 
+    // What an import that did not go through offers next.
+    nonisolated enum Recovery: Equatable, Sendable {
+        case changeOptions
+        // The file could not be read, so there is no copy to set options for.
+        case chooseAnotherFile
+    }
+
     let context: ImportTargetContext
     let plugin: any ImportFormatPlugin
     let sourceURL: URL
@@ -89,6 +96,7 @@ final class ImportRunController {
     @ObservationIgnored private let host: any TransferSessionHost
     @ObservationIgnored private let connectionManager: ConnectionManager
     @ObservationIgnored private var gate = ConfirmedWriteGate<ConfirmedImport>()
+    @ObservationIgnored private let proof: SafeModeProof
     @ObservationIgnored private var confirmedRequest: ConfirmedImport?
     @ObservationIgnored private var run: ImportRun?
     @ObservationIgnored private let tablePlanner = ImportTablePlanner()
@@ -102,13 +110,15 @@ final class ImportRunController {
         plugin: any ImportFormatPlugin,
         context: ImportTargetContext,
         host: any TransferSessionHost,
-        connectionManager: ConnectionManager
+        connectionManager: ConnectionManager,
+        proof: SafeModeProof = SafeModeProof()
     ) {
         self.sourceURL = sourceURL
         self.plugin = plugin
         self.context = context
         self.host = host
         self.connectionManager = connectionManager
+        self.proof = proof
     }
 
     // Safe Mode as the connection has it now: another window can make it Read-Only while this sheet is open.
@@ -129,6 +139,27 @@ final class ImportRunController {
     var isConfiguring: Bool {
         if case .configuring = phase { return true }
         return false
+    }
+
+    var recovery: Recovery? {
+        Self.recovery(after: phase, hasFile: file != nil)
+    }
+
+    static func recovery(after phase: Phase, hasFile: Bool) -> Recovery? {
+        switch phase {
+        case .failed:
+            return hasFile ? .changeOptions : .chooseAnotherFile
+        case .finished(let summary):
+            return summary.succeeded ? nil : .changeOptions
+        case .staging, .configuring, .running:
+            return nil
+        }
+    }
+
+    // Back to the options with the copy and every choice kept.
+    func reconfigure() {
+        guard recovery == .changeOptions else { return }
+        phase = .configuring
     }
 
     var fileName: String {
@@ -172,7 +203,7 @@ final class ImportRunController {
             }
         case .awaitConfirmation:
             confirmationMessage = extraConfirmation
-                ?? String(localized: "This import will modify data. Are you sure you want to continue?")
+                ?? String(localized: "This import will modify data.")
         case .blocked:
             blockedMessage = refusal
                 ?? String(localized: "This connection is in read-only mode. Write queries are not allowed.")
@@ -189,7 +220,7 @@ final class ImportRunController {
             }
             begin(confirmed)
         } else if let confirmed = gate.confirm(under: host.transferSafeModeLevel) {
-            begin(confirmed)
+            beginOnceProved(confirmed)
         } else if let refusal {
             blockedMessage = refusal
         }
@@ -203,6 +234,23 @@ final class ImportRunController {
 
     func dismissBlocked() {
         blockedMessage = nil
+    }
+
+    private func beginOnceProved(_ confirmed: ConfirmedImport) {
+        let level = host.transferSafeModeLevel
+        guard level.asksForProof else {
+            begin(confirmed)
+            return
+        }
+        Task {
+            let outcome = await proof.check(under: level)
+            guard outcome == .passed else {
+                if let error = outcome.error { blockedMessage = error.message }
+                return
+            }
+            guard isConfiguring else { return }
+            begin(confirmed)
+        }
     }
 
     private func begin(_ confirmed: ConfirmedImport) {

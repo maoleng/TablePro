@@ -32,6 +32,7 @@ extension AIChatViewModel {
         }
 
         if let invocationText {
+            applyMessageEdit()
             messages.append(ChatTurn(role: .user, blocks: [.text(invocationText)]))
         } else {
             startNewConversation()
@@ -102,7 +103,7 @@ extension AIChatViewModel {
             statement: attachment.statement,
             scope: attachment.scope,
             databaseType: connection.type,
-            serverVersion: services.databaseManager.driver(for: connection.id)?.serverVersion,
+            server: services.databaseManager.driver(for: connection.id)?.serverIdentity,
             explainPlan: attachment.explainPlan
         )
         return await QueryContextBuilder(metadata: queryContextMetadata).build(input)

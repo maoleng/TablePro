@@ -1,7 +1,9 @@
 use std::ptr::null;
 use std::sync::Arc;
 
-use super::column_cells::Cell;
+use tablepro_core::grid::DateFormat;
+
+use super::cell_view::Cell;
 use super::store::{ResultStore, StoreState};
 use super::{ValueKind, cell_text};
 use crate::window_abi::TpWindow;
@@ -17,8 +19,12 @@ pub(crate) struct Cursor {
     raw: Vec<i64>,
     offsets: Vec<u32>,
     text: Vec<u8>,
+    // A value written out as text before it is cut for the window.
+    scratch: Vec<u8>,
     // Set by each fetch: whether its cells keep their line breaks.
     keep_breaks: bool,
+    // Kept until the app sets another, as its grid keeps its setting.
+    date_format: DateFormat,
     window: TpWindow,
 }
 
@@ -43,7 +49,9 @@ impl Cursor {
             raw: Vec::new(),
             offsets: Vec::new(),
             text: Vec::new(),
+            scratch: Vec::new(),
             keep_breaks: false,
+            date_format: DateFormat::Iso,
             window: TpWindow {
                 first_row: 0,
                 total_rows: 0,
@@ -60,6 +68,10 @@ impl Cursor {
                 text: null(),
             },
         }
+    }
+
+    pub(crate) fn set_date_format(&mut self, format: DateFormat) {
+        self.date_format = format;
     }
 
     // `None` when the window's text could pass what a `u32` offset holds.
@@ -97,7 +109,9 @@ impl Cursor {
         max_chars: u32,
     ) -> Option<&TpWindow> {
         let store = self.store.clone();
-        let state = store.read();
+        // resident, not read: a spilled set reads its rows back from the file first, so a returning tab's grid draw
+        // rehydrates it with no query (#4556, #3848).
+        let state = store.resident();
         let range = clamp(&state, first_row, row_count, first_column, column_count);
         let cells = range.rows * range.columns;
         let max_chars = usize::try_from(max_chars).ok()?;
@@ -107,9 +121,11 @@ impl Cursor {
             return None;
         }
         self.reset(cells);
+        let mut scratch = std::mem::take(&mut self.scratch);
         for column in 0..range.columns {
-            self.pack_column(&state, range, column, max_chars);
+            self.pack_column(&state, range, column, max_chars, &mut scratch);
         }
+        self.scratch = scratch;
         self.offsets.push(u32::try_from(self.text.len()).ok()?);
         self.window = TpWindow {
             first_row,
@@ -144,7 +160,14 @@ impl Cursor {
         self.text.clear();
     }
 
-    fn pack_column(&mut self, state: &StoreState, range: Range, column: usize, max_chars: usize) {
+    fn pack_column(
+        &mut self,
+        state: &StoreState,
+        range: Range,
+        column: usize,
+        max_chars: usize,
+        scratch: &mut Vec<u8>,
+    ) {
         let index = range.first_column + column;
         let column_kind = state.kinds.get(index).copied().unwrap_or(ValueKind::Other);
         self.column_kinds.push(column_kind as u8);
@@ -157,9 +180,11 @@ impl Cursor {
                     .ok()
                     .and_then(|row| order.get(row).copied())
                     .unwrap_or(row);
-                let value = state
-                    .locate(stored)
-                    .and_then(|(chunk, local)| Some(chunk.columns.get(index)?.cell(local)));
+                // Not `and_then`: a closure cannot hand back a cell that borrows `scratch`.
+                let value = match state.locate(stored) {
+                    Some((chunk, local)) => chunk.shown_cell(local, index, self.date_format, scratch),
+                    None => None,
+                };
                 self.pack_cell(value, column_kind, cell, max_chars);
                 cell += 1;
             }
@@ -169,12 +194,10 @@ impl Cursor {
             let Some((chunk, local)) = state.locate(row) else {
                 break;
             };
-            let Some(cells) = chunk.columns.get(index) else {
-                break;
-            };
-            let take = (chunk.rows - local).min(usize::try_from(end - row).unwrap_or(usize::MAX));
+            let take = (chunk.len() - local).min(usize::try_from(end - row).unwrap_or(usize::MAX));
             for at in local..local + take {
-                self.pack_cell(Some(cells.cell(at)), column_kind, cell, max_chars);
+                let value = chunk.shown_cell(at, index, self.date_format, scratch);
+                self.pack_cell(value, column_kind, cell, max_chars);
                 cell += 1;
             }
             row += take as u64;
@@ -227,8 +250,10 @@ fn set_bit(bits: &mut [u8], index: usize) {
 
 #[cfg(test)]
 mod tests {
+    use chrono::NaiveDate;
     use tablepro_core::Value;
     use tablepro_core::column::{ColumnType, ResultColumn};
+    use tablepro_core::value::Temporal;
 
     use super::*;
 
@@ -278,7 +303,7 @@ mod tests {
         ]
         .into();
         let store = Arc::new(ResultStore::new(columns));
-        store.append(&[
+        store.append_rows(vec![
             vec![Value::Int(1), Value::Text("first\nline".to_owned())],
             vec![Value::Int(2), Value::Null],
             vec![Value::Int(3), Value::Text("ünïcode text".to_owned())],
@@ -327,7 +352,7 @@ mod tests {
     #[test]
     fn a_row_order_reads_each_row_from_where_it_is_held() {
         let store = store();
-        store.append(&[vec![Value::Int(4), Value::Text("later".to_owned())]]);
+        store.append_rows(vec![vec![Value::Int(4), Value::Text("later".to_owned())]]);
         let mut cursor = Cursor::new(store, Some(vec![2, 0, 1].into()));
 
         let window = read(cursor.fetch(0, 50, 0, 2, 100).unwrap());
@@ -354,7 +379,7 @@ mod tests {
     fn breaks() -> Arc<ResultStore> {
         let columns: Arc<[ResultColumn]> = vec![ResultColumn::new("note", ColumnType::untyped_text(""))].into();
         let store = Arc::new(ResultStore::new(columns));
-        store.append(&[
+        store.append_rows(vec![
             vec![Value::Text("first\r\nsecond\u{2028}third".to_owned())],
             vec![Value::Text("tab\there".to_owned())],
             vec![Value::Null],
@@ -396,11 +421,96 @@ mod tests {
         assert_eq!(again.texts, [Some("first\nsecond\nthird".to_owned())]);
     }
 
+    fn dates() -> Arc<ResultStore> {
+        let columns: Arc<[ResultColumn]> = vec![
+            ResultColumn::new("day", ColumnType::untyped_text("")),
+            ResultColumn::new("note", ColumnType::untyped_text("")),
+        ]
+        .into();
+        let store = Arc::new(ResultStore::new(columns));
+        let day = NaiveDate::from_ymd_opt(2024, 12, 31).unwrap();
+        store.append_rows(vec![
+            vec![
+                Value::Timestamp(Temporal::Finite(day.and_hms_opt(23, 59, 58).unwrap())),
+                Value::Text("2024-12-31".to_owned()),
+            ],
+            vec![Value::Date(Temporal::Finite(day)), Value::Null],
+        ]);
+        store
+    }
+
+    #[test]
+    fn a_window_lays_out_dates_as_its_cursor_was_told_until_told_again() {
+        let mut cursor = Cursor::new(dates(), Some(vec![1, 0].into()));
+
+        let iso = read(cursor.fetch(0, 2, 0, 2, 100).unwrap());
+        cursor.set_date_format(DateFormat::UsLong);
+        let american = read(cursor.fetch(0, 2, 0, 2, 100).unwrap());
+        let cut = read(cursor.fetch_lines(1, 1, 0, 1, 10).unwrap());
+        cursor.set_date_format(DateFormat::Iso);
+        let again = read(cursor.fetch(0, 2, 0, 2, 100).unwrap());
+
+        assert_eq!(
+            iso.texts,
+            [
+                Some("2024-12-31".to_owned()),
+                Some("2024-12-31 23:59:58".to_owned()),
+                None,
+                Some("2024-12-31".to_owned()),
+            ]
+        );
+        assert_eq!(
+            american.texts,
+            [
+                Some("12/31/2024".to_owned()),
+                Some("12/31/2024 11:59:58 PM".to_owned()),
+                None,
+                Some("2024-12-31".to_owned()),
+            ],
+            "the text column keeps its own text"
+        );
+        assert_eq!((american.kinds.clone(), american.raw.clone()), (iso.kinds, iso.raw));
+        assert_eq!(
+            (cut.texts, cut.truncated),
+            (vec![Some("12/31/2024".to_owned())], vec![true])
+        );
+        assert_eq!(again.texts[1], Some("2024-12-31 23:59:58".to_owned()));
+    }
+
     #[test]
     fn a_window_whose_text_could_pass_four_gib_is_refused() {
         let mut cursor = Cursor::new(store(), None);
 
         assert!(cursor.fetch(0, 3, 0, 2, u32::MAX).is_none());
         assert!(cursor.fetch_lines(0, 3, 0, 2, u32::MAX).is_none());
+    }
+
+    #[test]
+    fn a_spilled_store_reads_its_rows_back_through_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store();
+        store.finish();
+        assert!(store.spill(dir.path()).unwrap());
+        assert!(store.is_spilled());
+        let mut cursor = Cursor::new(store.clone(), None);
+
+        let window = read(cursor.fetch(0, 50, 0, 2, 100).unwrap());
+
+        assert_eq!((window.rows, window.total_rows), (3, 3));
+        assert_eq!(
+            window.texts,
+            [
+                Some("1".to_owned()),
+                Some("2".to_owned()),
+                Some("3".to_owned()),
+                Some("first line".to_owned()),
+                None,
+                Some("ünïcode text".to_owned()),
+            ]
+        );
+        assert!(
+            !store.is_spilled(),
+            "packing the window read the rows back with no query"
+        );
     }
 }

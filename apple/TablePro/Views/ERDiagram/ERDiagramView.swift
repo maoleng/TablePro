@@ -9,39 +9,47 @@ struct ERDiagramView: View {
     private var viewport: DiagramViewportController { viewModel.viewport }
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            switch viewModel.loadState {
-            case .loading:
-                ProgressView(String(localized: "Loading schema…"))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            case .failed(let message):
-                VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.largeTitle)
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    RevealedTextView(message)
-                        .foregroundStyle(.secondary)
-                    Button(String(localized: "Retry")) {
-                        Task { await viewModel.loadDiagram() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
+        VStack(spacing: 0) {
+            content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if viewModel.hasStagedEdits {
+                Divider()
+                PendingChangesBar(
+                    summary: viewModel.stagedSummary,
+                    isCommitting: viewModel.isSavingEdits,
+                    onReview: review,
+                    onDiscard: confirmDiscard,
+                    onCommit: save
+                )
+            }
+        }
+        .task { await viewModel.loadDiagram() }
+    }
 
-            case .loaded:
+    @ViewBuilder
+    private var content: some View {
+        switch viewModel.loadState {
+        case .loading:
+            StatePane(.loading(PaneState.Loading(title: String(localized: "Loading schema…"))))
+                .gridStandInBackground()
+        case .failed(let message):
+            StatePane(.failed(PaneState.Failure(
+                title: String(localized: "Couldn't Load the Diagram"),
+                message: message,
+                primary: PaneAction(String(localized: "Try Again"), identifier: "er-diagram-retry") {
+                    Task { await viewModel.loadDiagram() }
+                }
+            )))
+            .gridStandInBackground()
+        case .loaded:
+            ZStack(alignment: .bottomTrailing) {
                 if viewModel.graph.nodes.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "tablecells")
-                            .font(.largeTitle)
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                        Text("No tables found")
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    StatePane(.empty(PaneState.Empty(
+                        title: String(localized: "No Tables"),
+                        message: String(localized: "This schema has no tables to draw."),
+                        systemImage: "tablecells"
+                    )))
+                    .gridStandInBackground()
                 } else {
                     diagramCanvas
                 }
@@ -54,58 +62,33 @@ struct ERDiagramView: View {
                 )
             }
         }
-        .task { await viewModel.loadDiagram() }
-        .sheet(item: $viewModel.editSheet) { sheet in
-            editSheet(sheet)
-        }
     }
 
-    // MARK: - Edit Sheets
+    // MARK: - Pending Changes
 
-    @ViewBuilder
-    private func editSheet(_ sheet: ERDiagramEditSheet) -> some View {
+    private func save() {
         let viewModel = viewModel
-        switch sheet {
-        case .addForeignKey(let draft):
-            ERDiagramForeignKeySheet(
-                draft: draft,
-                tables: viewModel.referenceableTables,
-                columns: { viewModel.columnNames(of: $0) },
-                referencedKeyColumns: { viewModel.referencedKeyColumns(in: $0) },
-                isNameTaken: { viewModel.isForeignKeyNameTaken($0) },
-                dialect: ForeignKeyDialect.forType(viewModel.editingConnection?.type ?? .mysql),
-                onAdd: { draft in
-                    viewModel.editSheet = nil
-                    viewModel.stageForeignKey(draft)
-                },
-                onCancel: { viewModel.editSheet = nil }
+        Task { _ = await viewModel.applyStagedEdits(coordinator: viewModel.coordinator) }
+    }
+
+    private func review() {
+        let viewModel = viewModel
+        guard let coordinator = viewModel.coordinator else { return }
+        Task { await viewModel.previewStagedEdits(coordinator: coordinator) }
+    }
+
+    private func confirmDiscard() {
+        let viewModel = viewModel
+        Task { @MainActor in
+            let confirmed = await AlertHelper.confirmLoss(
+                title: String(localized: "Discard Changes?"),
+                message: String(localized: "The schema changes staged in this diagram will be lost."),
+                confirmButton: String(localized: "Discard"),
+                window: viewModel.coordinator?.contentWindow
             )
-        case .addColumn(let table):
-            ERDiagramColumnSheet(
-                table: table,
-                mode: .add,
-                databaseType: viewModel.editingConnection?.type ?? .mysql,
-                isNameTaken: { viewModel.isColumnNameTaken($0, in: table) },
-                onAdd: { column in
-                    viewModel.editSheet = nil
-                    viewModel.stageColumn(column, in: table)
-                },
-                onRename: { _ in },
-                onCancel: { viewModel.editSheet = nil }
-            )
-        case .renameColumn(let table, let column):
-            ERDiagramColumnSheet(
-                table: table,
-                mode: .rename(column),
-                databaseType: viewModel.editingConnection?.type ?? .mysql,
-                isNameTaken: { viewModel.isColumnNameTaken($0, in: table, ignoring: column) },
-                onAdd: { _ in },
-                onRename: { newName in
-                    viewModel.editSheet = nil
-                    viewModel.stageRename(of: column, to: newName, in: table)
-                },
-                onCancel: { viewModel.editSheet = nil }
-            )
+            if confirmed {
+                viewModel.discardStagedEdits()
+            }
         }
     }
 
@@ -148,7 +131,6 @@ struct ERDiagramView: View {
             },
             toggleSelection: { viewModel.toggleSelection($0) },
             buildJoinQuery: buildJoinQuery,
-            edgeAt: { viewModel.edgeId(at: $0, tolerance: $1) },
             columnAt: { viewModel.columnHit(at: $0) },
             selectEdge: { viewModel.selectEdge($0) },
             openTable: { id in
@@ -176,7 +158,8 @@ struct ERDiagramView: View {
             clusterColors: nodeClusterColors(nodes: viewModel.graph.nodes),
             selectedNodeIds: viewModel.selectedNodeIds,
             selectedEdgeId: viewModel.selectedEdgeId,
-            size: viewModel.cachedCanvasSize
+            size: viewModel.cachedCanvasSize,
+            connectsColumns: viewModel.connectsColumns
         )
     }
 

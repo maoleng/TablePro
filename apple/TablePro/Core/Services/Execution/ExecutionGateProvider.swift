@@ -3,6 +3,7 @@
 //  TablePro
 //
 
+import Combine
 import Foundation
 import TableProPluginKit
 import TableProSQLGrammar
@@ -18,13 +19,14 @@ internal enum ExecutionGateProvider {
     // The level the gate decides with. A run reads it here too, so the statement carries the level it was approved under.
     @MainActor
     static func effectiveSafeModeLevel(for connectionId: UUID, in manager: DatabaseManager? = nil) -> SafeModeLevel {
+        let manager = manager ?? .shared
         let connectionLevel: SafeModeLevel
-        switch (manager ?? .shared).connectionState(connectionId) {
-        case .live(_, let session):
+        // A session whose database is down keeps the level in force, which its stored connection may not have.
+        if let session = manager.session(for: connectionId) {
             connectionLevel = session.safeModeLevel
-        case .stored(let connection):
+        } else if case .stored(let connection) = manager.connectionState(connectionId) {
             connectionLevel = connection.safeModeLevel
-        case .unknown:
+        } else {
             connectionLevel = .silent
         }
         return ManagedPolicyResolver.effectiveSafeModeLevel(
@@ -36,6 +38,20 @@ internal enum ExecutionGateProvider {
     @MainActor
     static func runsAtReadOnly(_ connectionId: UUID, in manager: DatabaseManager? = nil) -> Bool {
         effectiveSafeModeLevel(for: connectionId, in: manager).blocksAllWrites
+    }
+
+    // For a control the gate would refuse: its state now, then again whenever the session changes, its level included,
+    // or a configuration profile changes the minimum. The policy's publisher sends its value at once.
+    @MainActor
+    static func readOnlyUpdates(for connectionId: UUID, services: AppServices) -> AnyPublisher<Bool, Never> {
+        let manager = services.databaseManager
+        return services.appEvents.connectionStatusChanged
+            .filter { $0.connectionId == connectionId }
+            .map { _ in () }
+            .merge(with: ManagedPolicyCenter.shared.$snapshot.map { _ in () })
+            .map { runsAtReadOnly(connectionId, in: manager) }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
     }
 
     @MainActor

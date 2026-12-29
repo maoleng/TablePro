@@ -25,6 +25,9 @@ final class ObjectSourceLoader: ObservableObject {
     }
 
     @Published private(set) var state: State = .loading
+    // Why the definition on screen is older than the last reload asked for.
+    @Published private(set) var reloadFailure: String?
+    private var generation = 0
 
     private let connectionId: UUID
     private let objectRef: DatabaseObjectRef
@@ -51,18 +54,28 @@ final class ObjectSourceLoader: ObservableObject {
     }
 
     /// A refresh fetches before it commits, so a failed reload leaves the definition the reader is
-    /// looking at on screen rather than replacing it with an error.
+    /// looking at on screen and says why in `reloadFailure`, rather than replacing it with an error.
     func load(isRefresh: Bool = false) async {
-        if !isRefresh { state = .loading }
+        generation += 1
+        let current = generation
+        if !isRefresh {
+            state = .loading
+            reloadFailure = nil
+        }
         do {
             let fetched = try await fetch()
+            // A later load started while this one ran, as View > Include Owner and Privileges starts one: it wins.
+            guard current == generation else { return }
             state = .loaded(source: fetched.source, attributes: fetched.attributes)
+            reloadFailure = nil
         } catch is CancellationError {
         } catch {
+            guard current == generation else { return }
             guard case .loaded = state, isRefresh else {
                 state = .failed(error.localizedDescription)
                 return
             }
+            reloadFailure = error.localizedDescription
         }
     }
 
@@ -81,6 +94,7 @@ final class ObjectSourceLoader: ObservableObject {
             database: objectRef.database,
             schema: objectRef.isDatabaseScoped ? nil : objectRef.schema
         )
+        let includesAccess = TableDDLAccessPreference.isIncluded
         return try await metadata.withMetadataDriver(scope: scope) { [objectRef] driver in
             switch objectRef.kind {
             case .procedure, .function:
@@ -118,6 +132,7 @@ final class ObjectSourceLoader: ObservableObject {
                     for: objectRef.name,
                     using: driver,
                     includesDependencies: true,
+                    includesAccess: includesAccess,
                     schema: objectRef.schema
                 )
                 return Fetched(source: source, attributes: objectRef.attributes)
@@ -126,12 +141,13 @@ final class ObjectSourceLoader: ObservableObject {
     }
 }
 
+// The definition fills the tab with no bar of its own (CC-8): its facts are in the inspector, Copy is Edit > Copy,
+// export is File > Save As, editing starts with File > Open in New Tab, and View > Refresh reloads it.
 struct ObjectSourceTabView: View {
     let tabId: UUID
-    let connectionId: UUID
     let databaseType: DatabaseType
     let objectRef: DatabaseObjectRef
-    let onOpenInEditor: (String) -> Void
+    let coordinator: MainContentCoordinator?
 
     @StateObject private var loader: ObjectSourceLoader
 
@@ -140,87 +156,72 @@ struct ObjectSourceTabView: View {
         connectionId: UUID,
         databaseType: DatabaseType,
         objectRef: DatabaseObjectRef,
-        onOpenInEditor: @escaping (String) -> Void
+        coordinator: MainContentCoordinator?
     ) {
         self.tabId = tabId
-        self.connectionId = connectionId
         self.databaseType = databaseType
         self.objectRef = objectRef
-        self.onOpenInEditor = onOpenInEditor
+        self.coordinator = coordinator
         _loader = StateObject(wrappedValue: ObjectSourceLoader(connectionId: connectionId, objectRef: objectRef))
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            content
-        }
-        .task { await loader.loadIfNeeded() }
-        .onReceive(AppEvents.shared.tabRefreshRequested) { requestedTabId in
-            guard requestedTabId == tabId else { return }
-            Task { await loader.load(isRefresh: true) }
-        }
+        content
+            .task { await loader.loadIfNeeded() }
+            .onReceive(AppEvents.shared.tabRefreshRequested) { requestedTabId in
+                guard requestedTabId == tabId else { return }
+                Task { await loader.load(isRefresh: true) }
+            }
+            .onReceive(TableDDLAccessPreference.changed) { _ in
+                guard objectRef.kind == .view || objectRef.kind == .materializedView else { return }
+                Task { await loader.load(isRefresh: true) }
+            }
+            .onChange(of: loader.attributes) { attributes in
+                coordinator?.objectInspectors[tabId]?.adopt(attributes: attributes)
+            }
+            .showsCode(shownCode)
     }
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: objectRef.kindIconName)
-                .foregroundStyle(Color.accentColor)
-            Text(objectRef.displayIdentity)
-                .font(.headline)
-                .textSelection(.enabled)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Text(objectRef.kindDisplayName)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .fixedSize()
-            Spacer()
-            Text("Read Only")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Button {
-                Task { await loader.load(isRefresh: true) }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .buttonStyle(.borderless)
-            .help(String(localized: "Reload from the database"))
-            .accessibilityLabel(String(localized: "Reload"))
-        }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
-        .paneBarBackground()
+    private var shownCode: ShownCode? {
+        guard !loader.source.isEmpty else { return nil }
+        return ShownCode(
+            text: loader.source,
+            fileName: objectRef.suggestedFileName,
+            queryTabTitle: objectRef.displayIdentity,
+            database: objectRef.database,
+            schema: objectRef.isDatabaseScoped ? nil : objectRef.schema
+        )
     }
 
     @ViewBuilder
     private var content: some View {
         switch loader.state {
         case .loading:
-            ProgressView()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            StatePane(.loading(PaneState.Loading(title: String(localized: "Reading the Definition…"))))
                 .themeBackground(.editorBackground, native: Color(nsColor: .textBackgroundColor))
         case .failed(let message):
-            UnavailableStateView {
-                Label("Source Unavailable", systemImage: "exclamationmark.triangle")
-            } description: {
-                RevealedTextView(message)
-            } actions: {
-                Button("Try Again") {
+            StatePane(.failed(PaneState.Failure(
+                title: String(localized: "Couldn't Read the Definition"),
+                message: message,
+                primary: PaneAction(String(localized: "Try Again"), identifier: "object-source-retry") {
                     Task { await loader.load() }
                 }
-            }
+            )))
             .themeBackground(.editorBackground, native: Color(nsColor: .textBackgroundColor))
         case .loaded:
-            ObjectSourceView(
-                source: loader.source,
-                databaseType: databaseType,
-                exportFileName: objectRef.suggestedFileName,
-                attributes: loader.attributes,
-                onOpenInEditor: { onOpenInEditor(loader.source) }
-            )
+            VStack(spacing: 0) {
+                if let reason = loader.reloadFailure {
+                    DefinitionReloadNotice(reason: reason) {
+                        Task { await loader.load(isRefresh: true) }
+                    }
+                }
+                CodeViewer(
+                    loader.source,
+                    databaseType: databaseType,
+                    layout: .source,
+                    accessibilityIdentifier: "object-source-code"
+                )
+            }
         }
     }
 }

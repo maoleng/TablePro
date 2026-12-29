@@ -43,6 +43,21 @@ extension MainContentCoordinator {
         )
     }
 
+    /// The selected row need not be in the browsed database, so the window goes there first.
+    @discardableResult
+    func showStructure(of ref: DatabaseTreeTableRef) -> Task<Void, Never> {
+        Task { @MainActor in
+            guard await switchContainers(database: ref.database, schema: ref.schema) else { return }
+            openTableTab(
+                ref.table,
+                schema: ref.schema,
+                showStructure: true,
+                forceNonPreview: true,
+                activateGridFocus: true
+            )
+        }
+    }
+
     /// `database` names the target when the caller knows it, which a foreign key does and the
     /// sidebar does not: a reference can point into another database, and taking the browse cursor
     /// there opens a tab on whichever one the sidebar happens to be showing.
@@ -77,7 +92,7 @@ extension MainContentCoordinator {
             schema, inDatabase: currentDatabase, for: connectionId
         )
         let createAsPreview = !forceNonPreview && !forceNewTab
-            && AppSettingsManager.shared.tabs.enablePreviewTabs
+            && AppSettingsManager.shared.tabs.tableClickAction == .openInPreviewTab
 
         if !forceNewTab, let disposition = activateIfAlreadyOpen(
             tableName: tableName,
@@ -92,6 +107,9 @@ extension MainContentCoordinator {
             navigationLogger.debug(
                 "[tableload] activateExistingTab table=\(tableName, privacy: .private(mask: .hash))"
             )
+            if navigationModel == .inPlace, let dbIndex = Int(currentDatabase) {
+                followRedisDatabase(dbIndex)
+            }
             return disposition
         }
 
@@ -103,10 +121,9 @@ extension MainContentCoordinator {
             requestGridFocus()
         }
 
-        // In-place navigation would retarget the selected tab, so it keeps one that is pinned, named or holds work.
-        let keepsSelectedTab = navigationModel == .inPlace && tabManager.selectedTab.map { tab in
-            tab.isPinned || tab.isNamedByUser || selectedTabResistsRetarget(tab)
-        } == true
+        // In-place navigation retargets the selected tab, so it takes only one a click may reuse.
+        let keepsSelectedTab = navigationModel == .inPlace
+            && (forceNewTab || !isActiveTabReusable || tabManager.selectedTab?.isNamedByUser == true)
         if tabManager.tabs.isEmpty || keepsSelectedTab {
             let didOpen = addFirstTableTab(
                 tableName: tableName,
@@ -115,7 +132,9 @@ extension MainContentCoordinator {
                 isView: isView,
                 objectType: objectType,
                 isTemporary: isTemporary,
+                showStructure: showStructure,
                 createAsPreview: createAsPreview,
+                allowsDuplicate: forceNewTab,
                 isInPlace: navigationModel == .inPlace
             )
             return didOpen ? .currentCoordinator : nil
@@ -124,7 +143,7 @@ extension MainContentCoordinator {
         // In-place navigation: replace current tab content rather than
         // opening new native window tabs (e.g. Redis database switching).
         /// Deliberately records no history entry. This retarget also moves the driver's selected
-        /// database (`selectRedisDatabaseAndQuery`), which a restore does not do, so a Back would
+        /// database (`selectRedisDatabase`), which a restore does not do, so a Back would
         /// put the table back while leaving the connection on another database index.
         if navigationModel == .inPlace {
             if let oldTab = tabManager.selectedTab {
@@ -144,15 +163,17 @@ extension MainContentCoordinator {
                     tableName: tableName,
                     databaseType: connection.type,
                     databaseName: currentDatabase,
-                    schemaName: resolvedSchema
+                    schemaName: resolvedSchema,
+                    isPreview: createAsPreview
                 )
                 if replaced, let tabId = tabManager.selectedTabId {
                     clearFilterState()
                     discardRowsForRetarget(ofTab: tabId)
                     restoreLastHiddenColumnsForTable()
                     restoreFiltersForSelectedTab()
+                    applyStructureMode(showStructure, toTab: tabId, in: tabManager)
                     if let dbIndex = Int(currentDatabase) {
-                        selectRedisDatabaseAndQuery(dbIndex)
+                        selectRedisDatabase(dbIndex, readsTab: !showStructure)
                     }
                 }
                 return replaced ? .currentCoordinator : nil
@@ -235,11 +256,13 @@ extension MainContentCoordinator {
         for sibling in MainContentCoordinator.allActiveCoordinators()
             where sibling !== self && sibling.connectionId == connectionId {
             guard let match = match(in: sibling.tabManager) else { continue }
-            sibling.pendingGridFocusOnOpen = activateGridFocus
             applyStructureMode(showStructure, toTab: match.id, in: sibling.tabManager)
             sibling.selectTabAndFocusWindow(match.id)
             if forceNonPreview {
                 sibling.promotePreviewTab()
+            }
+            if activateGridFocus {
+                sibling.requestGridFocus()
             }
             return .focusedElsewhere
         }
@@ -258,7 +281,9 @@ extension MainContentCoordinator {
         isView: Bool,
         objectType: TableInfo.TableType?,
         isTemporary: Bool,
+        showStructure: Bool,
         createAsPreview: Bool,
+        allowsDuplicate: Bool,
         isInPlace: Bool
     ) -> Bool {
         do {
@@ -270,7 +295,8 @@ extension MainContentCoordinator {
                 isView: isView,
                 objectType: objectType,
                 isTemporary: isTemporary,
-                isPreview: createAsPreview
+                isPreview: createAsPreview,
+                allowsDuplicate: allowsDuplicate
             )
         } catch {
             navigationLogger.error("openTableTab tab creation failed: \(error.publicLogShape, privacy: .public)")
@@ -291,6 +317,7 @@ extension MainContentCoordinator {
                 tab.tableContext.isTemporary = isTemporary
                 tab.tableContext.isEditable = !isView
                 tab.tableContext.schemaName = resolvedSchema
+                if showStructure { tab.display.resultsViewMode = .structure }
                 tab.pagination.reset()
             }
             toolbarState.isTableTab = true
@@ -298,7 +325,7 @@ extension MainContentCoordinator {
         restoreLastHiddenColumnsForTable()
         restoreFiltersForSelectedTab()
         if isInPlace, let dbIndex = Int(currentDatabase) {
-            selectRedisDatabaseAndQuery(dbIndex)
+            selectRedisDatabase(dbIndex, readsTab: !showStructure)
         } else {
             lazyLoadCurrentTabIfNeeded()
         }
@@ -428,9 +455,13 @@ extension MainContentCoordinator {
     }
 
     // Retargeting drops the tab's work, filters, sort and pinned results, so both reuse paths ask this first.
-    private func selectedTabResistsRetarget(_ tab: QueryTab) -> Bool {
-        selectedTabHoldsProtectedContent
+    // A transient tab holds a live session (a debugger, a subscription, a terminal's program) that a retarget would
+    // leave running under a table tab.
+    func selectedTabResistsRetarget(_ tab: QueryTab) -> Bool {
+        tab.tabType.isTransient
+            || selectedTabHoldsProtectedContent
             || selectedTabFilterState.isFiltering
+            || selectedTabFilterState.hasActiveBrowseSearch
             || tab.hasUserActiveSort
             || tab.display.hasPinnedResults
     }
@@ -463,7 +494,7 @@ extension MainContentCoordinator {
     }
 
     /// The schema the sidebar lists, which a cross-database tab can leave the shared driver off.
-    private var browseSchemaName: String? {
+    var browseSchemaName: String? {
         DatabaseManager.shared.session(for: connectionId)?.browseSchema
             ?? (DatabaseManager.shared.driver(for: connectionId) as? SchemaSwitchable)?.currentSchema
     }
@@ -494,14 +525,12 @@ extension MainContentCoordinator {
 
     // MARK: - Database Switching
 
-    private func keepsShownCatalog() -> Bool {
-        let schemaService = services.schemaService
-        guard schemaService.hasLoadedContent(for: connectionId),
-              schemaService.isCatalogCurrent(for: connectionId),
-              let scope = services.databaseManager.browseScope(for: connectionId),
-              schemaService.loadedScope(for: connectionId) == scope
-        else { return false }
-        return SchemaProviderRegistry.shared.isPopulated(scope)
+    func keepsShownCatalog() -> Bool {
+        services.schemaService.keepsCurrentCatalog(
+            for: connectionId,
+            browsing: services.databaseManager.browseScope(for: connectionId),
+            providers: SchemaProviderRegistry.shared
+        )
     }
 
     /// Moves the browse cursor: what the sidebar lists and which database a new tab
@@ -534,13 +563,14 @@ extension MainContentCoordinator {
             /// A user who dismissed the password prompt already knows why nothing happened, and
             /// telling them their own decision failed is noise, not news.
             guard !DatabaseCancellationDiagnosis.isCancellation(error) else { return false }
-            AlertHelper.showErrorSheet(
+            AlertHelper.showError(
+                error,
                 title: String(
-                    format: String(localized: "%@ Switch Failed"),
+                    format: String(localized: "Couldn't Switch %@"),
                     PluginManager.shared.containerEntityName(for: connection.type)
                 ),
-                message: error.localizedDescription,
-                window: contentWindow
+                window: contentWindow,
+                connection: connection
             )
             return false
         }
@@ -600,6 +630,10 @@ extension MainContentCoordinator {
                 /// A schema belongs to a database, so a failed database switch stops the plan
                 /// rather than applying the schema against whatever is still open.
                 guard await switchDatabase(to: name) else { return false }
+                // A newer move can land while this one reloads the catalog, and what the caller opens next would open there.
+                guard services.databaseManager.session(for: connectionId)?.resolvedBrowseDatabase == name else {
+                    return false
+                }
             case .schema(let name):
                 guard name != session?.browseSchema || !isSettled else { continue }
                 didSwitch = true
@@ -626,7 +660,7 @@ extension MainContentCoordinator {
             navigationLogger.warning(
                 "switchSchema(to: \(schema, privacy: .private(mask: .hash))) ignored: \(self.connection.type.rawValue, privacy: .public) does not support schema switching"
             )
-            AlertHelper.showErrorSheet(
+            AlertHelper.showError(
                 title: String(localized: "Schema Switching Not Supported"),
                 message: String(
                     format: String(localized: "%@ does not support switching schemas in TablePro."),
@@ -660,10 +694,11 @@ extension MainContentCoordinator {
             toolbarState.currentSchema = previousSchema
 
             navigationLogger.error("Failed to switch schema: \(error.publicLogShape, privacy: .public)")
-            AlertHelper.showErrorSheet(
-                title: String(format: String(localized: "%@ Switch Failed"), schemaEntityName),
-                message: error.localizedDescription,
-                window: contentWindow
+            AlertHelper.showError(
+                error,
+                title: String(format: String(localized: "Couldn't Switch %@"), schemaEntityName),
+                window: contentWindow,
+                connection: connection
             )
         }
     }
@@ -684,39 +719,15 @@ extension MainContentCoordinator {
         )
     }
 
-    /// Drop every container in the request, reporting the ones that failed.
-    /// A failure on one target never stops the rest: the user asked for all of them.
-    func dropContainers(_ request: DatabaseDropRequest) async {
-        var failures: [(name: String, message: String)] = []
-
+    func stageContainerDrop(_ request: DatabaseDropRequest) {
         for target in request.targets {
-            do {
-                try await dropContainer(target)
-                services.catalogChangeService.record(.containerDropped(target, connectionId: connectionId))
-            } catch {
-                let failure = GatedOperationFailure(error)
-                if failure.reportsFailure {
-                    navigationLogger.error(
-                        "Failed to drop \(target.id, privacy: .public): \(error.publicLogShape, privacy: .public)"
-                    )
-                }
-                if let message = failure.message { failures.append((target.name, message)) }
-            }
+            stageObjectOperation(.dropContainer(target, dropsDependentObjects: request.dropsDependentObjects))
         }
-
-        guard !failures.isEmpty else { return }
-        AlertHelper.showErrorSheet(
-            title: String(localized: "Drop Failed"),
-            message: dropFailureMessage(failures),
-            window: contentWindow
-        )
     }
 
-    /// Through the container DDL path, like every other write: a drop used to call the driver
-    /// directly, so Safe Mode's confirmation and Touch ID tiers never fired and no audit record
-    /// was written for the operation that destroys the most. The driver runs the drop itself, so
-    /// there is no statement to show and the description is what the gate presents.
-    private func dropContainer(_ target: DatabaseContainerRef) async throws {
+    // Through the container DDL path, so Safe Mode, Touch ID and the audit record apply. The driver runs the drop
+    // itself, so there is no statement to show and the description is what the gate presents.
+    func dropContainer(_ target: DatabaseContainerRef) async throws {
         guard let scope = DatabaseManager.shared.resolvedScope(
             database: target.kind == .database ? nil : target.database, schema: nil, for: connectionId
         ) else {
@@ -729,21 +740,19 @@ extension MainContentCoordinator {
         let kind = target.kind
         let connectionId = connectionId
         try await DatabaseManager.shared.runContainerOperation(
-            description: String(format: String(localized: "Drop %1$@ \"%2$@\""), entity, name),
+            description: String(format: String(localized: "Drop %1$@ “%2$@”"), entity, name),
             kind: .destructiveQuery,
             scope: scope,
             databaseType: connection.type,
             event: nil,
-            /// The sidebar already presented the destructive confirmation, once for the whole
-            /// batch. Without this the gate presents its own on top, asking twice for one drop and
-            /// once per target for a multi-row selection. Touch ID and the audit record still apply.
+            // The sidebar confirmed when the drop was staged, once for the whole batch, and Save ran it.
+            // Without this the gate asks again per target. Touch ID and the audit record still apply.
             isConfirmationPreCleared: true
         ) { driver in
             switch kind {
             case .database:
-                /// PostgreSQL refuses to drop a database while a backend is attached to it, and the
-                /// connection kept for it and the pooled ones are such backends. Closed only here,
-                /// once the drop is authorized: a refused drop must not end the session on it.
+                // PostgreSQL refuses to drop a database a backend is attached to, pooled ones included. Closed only
+                // once the drop is authorized: a refused drop must not end the session on it.
                 await MainActor.run {
                     MetadataConnectionPool.shared.closeAll(connectionId: connectionId, database: name)
                     DatabaseManager.shared.sessionLanes.close(database: name, for: connectionId)
@@ -754,12 +763,6 @@ extension MainContentCoordinator {
         }
     }
 
-    private func dropFailureMessage(_ failures: [(name: String, message: String)]) -> String {
-        failures
-            .map { String(format: String(localized: "%1$@: %2$@"), $0.name, $0.message) }
-            .joined(separator: "\n")
-    }
-
     // MARK: - Redis Database Selection
 
     /// Select a Redis database index and then run the query.
@@ -767,18 +770,24 @@ extension MainContentCoordinator {
     /// to call the async selectDatabase before executing the query.
     /// Cancels any previous in-flight switch to prevent race conditions
     /// from rapid sidebar clicks.
-    private func selectRedisDatabaseAndQuery(_ dbIndex: Int) {
+    private func selectRedisDatabase(_ dbIndex: Int, readsTab: Bool) {
+        let tabId = tabManager.selectedTabId
+        // The superseded switch would have read for its own tab, which now loads when it is opened again.
+        if let waiting = redisDatabaseSwitchTarget?.tabId, waiting != tabId {
+            declineTableLoad(for: waiting)
+        }
         cancelRedisDatabaseSwitchTask()
 
         let connId = connectionId
         let database = String(dbIndex)
-        let tabId = tabManager.selectedTabId
+        redisDatabaseSwitchTarget = (dbIndex, tabId)
         redisDatabaseSwitchTask = Task { [weak self] in
             guard let self else { return }
             do {
                 try await DatabaseManager.shared.switchDatabase(to: database, for: connId, persist: false)
             } catch {
                 guard !Task.isCancelled else { return }
+                redisDatabaseSwitchTarget = nil
                 navigationLogger.error("Failed to SELECT Redis db\(dbIndex): \(error.publicLogShape, privacy: .public)")
                 if let tabId {
                     reportRedisSelectionFailure(error, onTab: tabId)
@@ -786,17 +795,41 @@ extension MainContentCoordinator {
                 return
             }
             guard !Task.isCancelled else { return }
+            redisDatabaseSwitchTarget = nil
             toolbarState.currentDatabase = database
             if let tabId {
+                if redisRefusedTabIds.remove(tabId) != nil {
+                    tabManager.mutate(tabId: tabId) { $0.execution.errorMessage = nil }
+                }
                 if tabManager.selectedTabId != tabId {
                     declineTableLoad(for: tabId)
-                } else {
+                } else if readsTab {
                     executeTableTabQueryDirectly(onTab: tabId, viewport: .firstRow)
+                } else {
+                    lazyLoadCurrentTabIfNeeded()
                 }
             }
 
             loadRedisKeyTree(databaseIndex: dbIndex)
         }
+    }
+
+    // A database tab opened again keeps its rows and edits; only the session and the key tree move to its database.
+    private func followRedisDatabase(_ dbIndex: Int) {
+        guard let session = DatabaseManager.shared.session(for: connectionId) else { return }
+        let wasRefused = tabManager.selectedTabId.map(redisRefusedTabIds.contains) == true
+        // Unknown after a refused selection at connect, which leaves nothing to say the session is there already.
+        let heading = redisDatabaseSwitchTarget?.databaseIndex ?? session.browseDatabase.flatMap { Int($0) }
+        guard wasRefused || heading != dbIndex else { return }
+        selectRedisDatabase(dbIndex, readsTab: false)
+    }
+
+    // Reading the tab again would read whatever database the session is still on, so the refused one is asked for first.
+    func reselectRefusedRedisDatabase() -> Bool {
+        guard let tab = tabManager.selectedTab, redisRefusedTabIds.contains(tab.id),
+              let dbIndex = Int(tab.tableContext.databaseName) else { return false }
+        followRedisDatabase(dbIndex)
+        return true
     }
 
     /// The session's own database rather than the connection's saved index: a Cluster serves
@@ -828,17 +861,53 @@ extension MainContentCoordinator {
 
     // MARK: - Redis Key Tree Navigation
 
+    // The pattern filters the database the tree lists, whose tab need not be the one in front.
     func browseRedisNamespace(_ prefix: String) {
-        applyBrowseSearch(BrowseSearchState(pattern: "\(prefix)*"))
+        let search = BrowseSearchState(pattern: "\(prefix)*")
+        guard let databaseIndex = shownRedisDatabaseIndex else { return }
+        let front = tabManager.selectedTab
+        if front?.tabType != .table || front?.tableContext.databaseName != String(databaseIndex) {
+            let isOpen = tabManager.tabs.contains {
+                $0.tabType == .table && $0.tableContext.databaseName == String(databaseIndex)
+            }
+            openTableTab("db\(databaseIndex)")
+            if !isOpen {
+                // The new tab reads once its database is selected, so that read carries the pattern.
+                filterCoordinator.installBrowseSearch(search)
+                return
+            }
+        }
+        if let front = tabManager.selectedTab, front.display.resultsViewMode == .structure {
+            tabManager.mutate(tabId: front.id) { $0.display.resultsViewMode = .data }
+        }
+        applyBrowseSearch(search)
     }
 
     func openRedisKey(_ keyName: String, keyType: String?) {
-        let keyTree = SharedSidebarState.forConnection(connectionId).redisKeyTreeViewModel
-        guard let databaseIndex = keyTree?.shownDatabaseIndex else {
-            navigationLogger.warning("Not opening a Redis key: the key tree shows no database")
+        guard let databaseIndex = shownRedisDatabaseIndex else { return }
+        openRedisKey(keyName, keyType: keyType, inDatabase: databaseIndex)
+    }
+
+    // The row's own open: a key whose command is still in a tab goes back to that tab. By bytes, as Redis tells keys apart.
+    func showRedisKey(_ keyName: String, keyType: String?) {
+        guard let databaseIndex = shownRedisDatabaseIndex else { return }
+        showRedisKey(keyName, keyType: keyType, inDatabase: databaseIndex)
+    }
+
+    func showRedisKey(_ keyName: String, keyType: String?, inDatabase databaseIndex: Int) {
+        let command = RedisKeyTreeCommand.openKey(keyName, keyType: keyType, inDatabase: databaseIndex)
+        if let open = tabManager.tabs.first(where: { $0.tabType == .query && $0.content.query.utf8.elementsEqual(command.utf8) }) {
+            tabManager.selectedTabId = open.id
+            // Read again: a restored tab holds the command without its value, an edited one another key's.
+            // The command itself, as the editor may hold a selection.
+            runStatement(command, onTab: open.id)
             return
         }
         openRedisKey(keyName, keyType: keyType, inDatabase: databaseIndex)
+    }
+
+    var shownRedisDatabaseIndex: Int? {
+        SharedSidebarState.forConnection(connectionId).redisKeyTreeViewModel?.shownDatabaseIndex
     }
 
     func openRedisKey(_ keyName: String, keyType: String?, inDatabase databaseIndex: Int) {

@@ -9,10 +9,10 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use libadwaita as adw;
-use libadwaita::prelude::{AdwDialogExt, AlertDialogExt, BinExt, PreferencesGroupExt};
+use libadwaita::prelude::{AdwDialogExt, BinExt};
 use tablepro_core::DataModel;
 use tablepro_storage::saved_queries::SavedQuery;
-use tablepro_storage::{QueryHistory, SavedQueriesSnapshot};
+use tablepro_storage::{SavedQueriesSnapshot, SavedQueryDatabase};
 use uuid::Uuid;
 
 use super::health_banner::REVIEW_HOST_KEY;
@@ -24,6 +24,7 @@ use crate::i18n::{gettext, gettext_f};
 use crate::runtime::{DeliverInput, InputSender};
 use crate::ui::SessionWindowInput;
 use crate::ui::a11y::describe_icon_button;
+use crate::ui::saved_query_commands::{self, KeywordPrompt, QueryChange};
 use crate::ui::shell::{SESSION_MENU, TAB_OVERVIEW_MENU, app_menu, primary_menu_button};
 
 /// The window action that shows and hides the sidebar, as GNOME Files
@@ -65,11 +66,6 @@ pub(super) fn describe_buttons(shell: &WorkspaceShell) {
         Some("win.show-sidebar"),
     );
     describe_icon_button(
-        &imp.save_changes_button.get(),
-        &gettext("Save Changes"),
-        Some("table.save"),
-    );
-    describe_icon_button(
         &imp.refresh_page_button.get(),
         &gettext("Refresh Tab"),
         Some("win.refresh-page"),
@@ -107,7 +103,7 @@ impl WorkspaceShell {
         let shell: Self = glib::Object::new();
         let imp = shell.imp();
         imp.window.set(Some(window));
-        let tree = ConnectionTree::new(services.saved_connections.clone());
+        let tree = ConnectionTree::new(services.saved_connections.clone(), services.settings.clone());
         let sidebar = gtk::Stack::new();
         sidebar.add_named(&tree.widget(), Some(TABLES));
         let favorites = super::sidebar::FavoritesPane::new(
@@ -146,23 +142,14 @@ impl WorkspaceShell {
             move |_| shell.on_scope_changed()
         ));
         shell.connect_sidebar_bar();
+        shell.follow_support_prompt(services.shows_support_prompt());
         tree.follow_search(&imp.table_search);
         let _ = imp.tree.set(tree);
         crate::ui::picker::install_picker_actions(&shell, services.saved_connections.clone(), sender.clone());
         let _ = imp.sender.set(sender);
 
         let app = window.application();
-        imp.sidebar_header.pack_end(&primary_menu_button(app.as_ref()));
-        let session_menu = gtk::MenuButton::builder()
-            .icon_name(crate::ui::icons::VIEW_MORE)
-            .build();
-        crate::ui::a11y::describe_icon_button(&session_menu, &gettext("Session Menu"), None);
-        match app_menu(app.as_ref(), SESSION_MENU) {
-            Some(menu) => session_menu.set_menu_model(Some(&with_safe_mode(&menu))),
-            None => session_menu.set_sensitive(false),
-        }
-        imp.content_header.pack_end(&session_menu);
-        imp.safe_mode_button.set_menu_model(Some(&safe_mode_levels()));
+        shell.connect_header_menus(app.as_ref());
 
         super::workspace_actions::install(window, &shell);
         imp.history_gate
@@ -213,6 +200,23 @@ impl WorkspaceShell {
     /// The overview's new tab opens an editor on the session in front,
     /// and shows only while there is one. The overview selects the page
     /// it gets back.
+    fn connect_header_menus(&self, app: Option<&gtk::Application>) {
+        let imp = self.imp();
+        imp.sidebar_header.pack_end(&primary_menu_button(app));
+        // pack_end prepends, so packing it after the menu puts it on the menu's left.
+        imp.sidebar_header.pack_end(&imp.support_button.get());
+        let session_menu = gtk::MenuButton::builder()
+            .icon_name(crate::ui::icons::VIEW_MORE)
+            .build();
+        crate::ui::a11y::describe_icon_button(&session_menu, &gettext("Session Menu"), None);
+        match app_menu(app, SESSION_MENU) {
+            Some(menu) => session_menu.set_menu_model(Some(&with_safe_mode(&menu))),
+            None => session_menu.set_sensitive(false),
+        }
+        imp.content_header.pack_end(&session_menu);
+        imp.safe_mode_button.set_menu_model(Some(&safe_mode_levels()));
+    }
+
     fn connect_overview(&self, app: Option<&gtk::Application>) {
         let overview = self.imp().tab_overview.get();
         if let Some(menu) = app_menu(app, TAB_OVERVIEW_MENU) {
@@ -433,6 +437,7 @@ impl WorkspaceShell {
                 (SHOW_ASSISTANT, "assistant-available"),
                 (REVIEW_HOST_KEY, "can-review-host-key"),
                 ("refresh-page", "can-refresh"),
+                (super::workspace_actions::SAVE_PENDING, "can-save-pending"),
             ] {
                 if let Some(action) = window.lookup_action(name).and_downcast::<gio::SimpleAction>() {
                     // Off until a session is in front to say.
@@ -489,6 +494,7 @@ impl WorkspaceShell {
         let handlers = self.follow_session(workspace);
         imp.session_banners.add_child(workspace);
         imp.list_banners.add_child(&workspace.imp().list_banners.get());
+        imp.pending_bars.append(&workspace.imp().pending_bar.get());
         if let Some(pane) = workspace.assistant_pane() {
             imp.assistant_stack.add_child(&pane);
         }
@@ -497,7 +503,10 @@ impl WorkspaceShell {
             all.append(list);
         }
         if let (Some(tree), Some(key), Some(sidebar)) = (imp.tree.get(), workspace.key(), workspace.sidebar_view()) {
-            tree.add_session(&key, &workspace.connection_name(), &sidebar);
+            let held = workspace.downgrade();
+            let client: super::sidebar::ClientName =
+                std::rc::Rc::new(move || held.upgrade().and_then(|workspace| workspace.client_to_open()));
+            tree.add_session(&key, &workspace.connection_name(), &sidebar, client);
         }
         imp.sessions.borrow_mut().push(HeldSession {
             workspace: workspace.clone(),
@@ -575,6 +584,10 @@ impl WorkspaceShell {
         if holds_child(&imp.list_banners, &banners) {
             imp.list_banners.remove(&banners);
         }
+        let pending = workspace.imp().pending_bar.get();
+        if pending.parent().as_ref() == Some(imp.pending_bars.upcast_ref()) {
+            imp.pending_bars.remove(&pending);
+        }
         if let Some(pane) = workspace.assistant_pane()
             && holds_child(&imp.assistant_stack, &pane)
         {
@@ -623,7 +636,6 @@ impl WorkspaceShell {
     /// The tab on screen changed: its session comes to the front. With
     /// no tab the front stays where it was.
     pub(super) fn follow_selected_page(&self) {
-        self.refresh_save_changes();
         self.refresh_rename_action();
         let Some(page) = self.imp().tab_view.selected_page() else {
             return;
@@ -631,79 +643,6 @@ impl WorkspaceShell {
         self.note_shown_tab();
         if let Some((owner, _)) = self.owner_of(&page) {
             self.set_front(Some(&owner));
-        }
-    }
-
-    fn selected_save_action(&self) -> Option<gio::SimpleAction> {
-        let child = self.imp().tab_view.selected_page()?.child();
-        if let Some(tab) = child.downcast_ref::<crate::ui::browse_tab::BrowseTab>() {
-            return tab.shown_save_action();
-        }
-        if let Some(tab) = child.downcast_ref::<crate::ui::structure_tab::StructureTab>() {
-            return tab.save_action();
-        }
-        child
-            .downcast_ref::<crate::ui::editor::SqlEditor>()?
-            .save_changes_action()
-    }
-
-    pub(super) fn refresh_save_changes(&self) {
-        self.forget_table_view();
-        let imp = self.imp();
-        if let Some(tab) = imp
-            .tab_view
-            .selected_page()
-            .and_then(|page| page.child().downcast::<crate::ui::browse_tab::BrowseTab>().ok())
-        {
-            // Data and Structure save different things, so a switch rebinds.
-            let shell = self.downgrade();
-            let handler = tab.connect_save_action_changed(move |_| {
-                if let Some(shell) = shell.upgrade() {
-                    shell.bind_save_changes();
-                }
-            });
-            imp.save_changes_view.replace(Some((tab.downgrade(), handler)));
-        }
-        self.bind_save_changes();
-    }
-
-    fn forget_table_view(&self) {
-        if let Some((tab, handler)) = self.imp().save_changes_view.take()
-            && let Some(tab) = tab.upgrade()
-        {
-            tab.disconnect(handler);
-        }
-    }
-
-    fn bind_save_changes(&self) {
-        let imp = self.imp();
-        if let Some(binding) = imp.save_changes_binding.take() {
-            binding.unbind();
-        }
-        let Some(action) = imp
-            .window
-            .upgrade()
-            .and_then(|window| window.lookup_action("save-changes"))
-            .and_downcast::<gio::SimpleAction>()
-        else {
-            return;
-        };
-        match self.selected_save_action() {
-            Some(source) => {
-                imp.save_changes_binding.replace(Some(
-                    source
-                        .bind_property("enabled", &action, "enabled")
-                        .sync_create()
-                        .build(),
-                ));
-            }
-            None => action.set_enabled(false),
-        }
-    }
-
-    pub(super) fn save_changes(&self) {
-        if let Some(action) = self.selected_save_action() {
-            action.activate(None);
         }
     }
 
@@ -729,11 +668,10 @@ impl WorkspaceShell {
         let Some(level) = level else {
             return;
         };
-        button.set_icon_name(match level {
-            tablepro_core::SafeModeLevel::Off => crate::ui::icons::CHANGES_ALLOW,
-            tablepro_core::SafeModeLevel::ConfirmWrites | tablepro_core::SafeModeLevel::ReadOnly => {
-                crate::ui::icons::CHANGES_PREVENT
-            }
+        button.set_icon_name(if level == tablepro_core::SafeModeLevel::Silent {
+            crate::ui::icons::CHANGES_ALLOW
+        } else {
+            crate::ui::icons::CHANGES_PREVENT
         });
         let said = gettext_f("Safe Mode: {level}", &[("level", &crate::ui::safe_mode::label(level))]);
         describe_icon_button(&button, &said, None);
@@ -747,7 +685,6 @@ impl WorkspaceShell {
         }
         // The search reads connections and tables, which this scope does not list.
         imp.table_search_toggle.set_visible(!favorites);
-        imp.refresh_tables_button.set_visible(!favorites);
         if favorites {
             imp.table_search_bar.set_search_mode(false);
             imp.table_search_bar.set_key_capture_widget(None::<&gtk::Widget>);
@@ -760,13 +697,6 @@ impl WorkspaceShell {
 
     fn connect_sidebar_bar(&self) {
         let imp = self.imp();
-        for button in [imp.sidebar_add_button.get(), imp.schema_filter_button.get()] {
-            button.connect_visible_notify(glib::clone!(
-                #[weak(rename_to = shell)]
-                self,
-                move |_| shell.show_sidebar_bar()
-            ));
-        }
         imp.schema_filter_button.set_create_popup_func(glib::clone!(
             #[weak(rename_to = shell)]
             self,
@@ -780,23 +710,30 @@ impl WorkspaceShell {
         ));
     }
 
-    // Its controls act on the tree, which the Favorites scope does not list.
+    fn follow_support_prompt(&self, shows: tokio::sync::watch::Receiver<bool>) {
+        let imp = self.imp();
+        imp.support_prompt.replace(Some(crate::ui::shell::follow_support_prompt(
+            &imp.support_button,
+            shows,
+        )));
+    }
+
+    // Its controls act on the front session's branch of the tree, which the Saved Queries scope does not list.
     fn show_sidebar_bar(&self) {
         let imp = self.imp();
         let tables = imp.scope_toggle.active_name().as_deref() != Some(FAVORITES);
-        let used = imp.sidebar_add_button.is_visible() || imp.schema_filter_button.is_visible();
-        imp.sidebar_bar.set_revealed(tables && used);
+        imp.sidebar_bar.set_revealed(tables && self.front().is_some());
     }
 
     fn follow_favorites(&self) {
         let imp = self.imp();
         if imp.favorites_watch.borrow().is_none()
             && let Some((history, _)) = imp.favorites_source.get()
-            && let Some(history) = history.store()
+            && let Some(saved) = history.saved()
         {
             imp.favorites_watch
                 .replace(Some(tablepro_session::runtime::WatchForwarder::new(
-                    history.saved_queries().changes(),
+                    saved.saved_queries().changes(),
                     glib::clone!(
                         #[weak(rename_to = shell)]
                         self,
@@ -829,12 +766,12 @@ impl WorkspaceShell {
             return;
         };
         pane.loading();
-        let ready = history.ready_store();
+        let ready = history.ready_saved();
         crate::runtime::spawn_and_deliver(
             tasks,
             async move {
-                let history = ready.await?;
-                Some(history.saved_queries().snapshot(connection).await)
+                let saved = ready.await?;
+                Some(saved.saved_queries().snapshot(connection).await)
             },
             glib::clone!(
                 #[weak(rename_to = shell)]
@@ -857,7 +794,7 @@ impl WorkspaceShell {
             Ok(Some(Ok(favorites))) => pane.show(favorites),
             Ok(None) => pane.unavailable(),
             other => {
-                tracing::warn!(?other, "could not read favorites");
+                tracing::warn!(?other, "could not read the saved queries");
                 pane.failed();
             }
         }
@@ -871,7 +808,16 @@ impl WorkspaceShell {
                     sender.deliver(super::WorkspaceInput::OpenHistoryQuery(sql));
                 }
             }
+            FavoriteAction::Replace(sql) => {
+                if let Some(sender) = self.front().and_then(|front| front.sender()) {
+                    sender.deliver(super::WorkspaceInput::ReplaceActiveTabQuery(sql));
+                }
+            }
+            FavoriteAction::Copy(sql) => crate::ui::clipboard::copy_text(self, sql, |message| {
+                crate::ui::add_page_toast(&self.toast_overlay(), crate::ui::plain_toast(message));
+            }),
             FavoriteAction::Rename(favorite) => self.ask_favorite_name(favorite),
+            FavoriteAction::Keyword(favorite) => self.ask_favorite_keyword(favorite),
             FavoriteAction::Delete(favorite) => self.ask_favorite_deletion(favorite),
             FavoriteAction::MoveTo(favorite) => self.ask_folder_for(favorite),
             FavoriteAction::Share(favorite) => {
@@ -893,80 +839,82 @@ impl WorkspaceShell {
     }
 
     fn ask_favorite_name(&self, favorite: SavedQuery) {
-        let dialog = adw::AlertDialog::new(Some(&gettext("Rename Favorite")), None);
-        let entry = adw::EntryRow::builder()
-            .title(gettext("Name"))
-            .activates_default(true)
-            .build();
-        entry.set_text(&favorite.name);
-        let group = adw::PreferencesGroup::new();
-        group.add(&entry);
-        dialog.set_extra_child(Some(&group));
-        dialog.add_response("cancel", &gettext("Cancel"));
-        dialog.add_response("rename", &gettext("Rename"));
-        dialog.set_response_appearance("rename", adw::ResponseAppearance::Suggested);
-        dialog.set_default_response(Some("rename"));
-        dialog.set_close_response("cancel");
-        crate::ui::name_entry::require_name(&dialog, "rename", &entry);
-        dialog.set_focus(Some(&entry));
         let shell = self.downgrade();
-        dialog.connect_response(None, move |_, response| {
-            let name = entry.text().trim().to_owned();
-            if let (true, Some(shell)) = (
-                response == "rename" && !name.is_empty() && name != favorite.name,
-                shell.upgrade(),
-            ) {
+        saved_query_commands::ask_name(self.imp().window.upgrade().as_ref(), &favorite, move |name| {
+            if let Some(shell) = shell.upgrade() {
                 shell.rename_favorite(favorite.id, name);
             }
         });
-        dialog.present(self.imp().window.upgrade().as_ref());
+    }
+
+    fn ask_favorite_keyword(&self, favorite: SavedQuery) {
+        let imp = self.imp();
+        let Some((history, tasks)) = imp.favorites_source.get() else {
+            return;
+        };
+        let Some(saved) = history.saved() else {
+            return;
+        };
+        let prompt = KeywordPrompt::new(favorite.keyword.as_deref().unwrap_or_default());
+        prompt.follow(
+            saved.saved_queries(),
+            tasks.clone(),
+            favorite.connection_id,
+            favorite.id,
+        );
+        let shell = self.downgrade();
+        prompt.connect_set(move |keyword| {
+            if let Some(shell) = shell.upgrade() {
+                shell.set_favorite_keyword(favorite.id, keyword);
+            }
+        });
+        prompt.dialog.present(imp.window.upgrade().as_ref());
     }
 
     fn ask_favorite_deletion(&self, favorite: SavedQuery) {
-        let dialog = adw::AlertDialog::new(
-            Some(&gettext_f("Delete “{name}”?", &[("name", &favorite.name)])),
-            Some(&gettext("The saved query is deleted. This cannot be undone.")),
-        );
-        dialog.add_response("cancel", &gettext("Cancel"));
-        dialog.add_response("delete", &gettext("Delete"));
-        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
         let shell = self.downgrade();
-        dialog.connect_response(None, move |_, response| {
-            if let (true, Some(shell)) = (response == "delete", shell.upgrade()) {
+        saved_query_commands::ask_deletion(self.imp().window.upgrade().as_ref(), &favorite, move || {
+            if let Some(shell) = shell.upgrade() {
                 shell.delete_favorite(favorite.id);
             }
         });
-        dialog.present(self.imp().window.upgrade().as_ref());
     }
 
-    pub(crate) fn rename_favorite(&self, id: i64, name: String) {
-        self.change_favorites(
-            async move |history| history.saved_queries().rename(id, &name).await,
-            gettext("Could not rename that saved query."),
-        );
+    pub(crate) fn rename_favorite(&self, id: Uuid, name: String) {
+        self.change_favorite(QueryChange::Rename, async move |saved| {
+            saved.saved_queries().rename(id, &name).await
+        });
     }
 
-    pub(crate) fn delete_favorite(&self, id: i64) {
-        self.change_favorites(
-            async move |history| history.saved_queries().delete(id).await,
-            gettext("Could not delete that saved query."),
-        );
+    fn set_favorite_keyword(&self, id: Uuid, keyword: String) {
+        self.change_favorite(QueryChange::Keyword, async move |saved| {
+            saved.saved_queries().set_keyword(id, Some(&keyword)).await
+        });
     }
 
-    pub(super) fn change_favorites<W>(&self, change: impl FnOnce(QueryHistory) -> W + Send + 'static, failure: String)
-    where
+    pub(crate) fn delete_favorite(&self, id: Uuid) {
+        self.change_favorite(QueryChange::Delete, async move |saved| {
+            saved.saved_queries().delete(id).await
+        });
+    }
+
+    pub(super) fn change_favorite<W>(
+        &self,
+        change: QueryChange,
+        work: impl FnOnce(SavedQueryDatabase) -> W + Send + 'static,
+    ) where
         W: std::future::Future<Output = Result<(), tablepro_storage::StorageError>> + Send + 'static,
     {
-        self.change_favorites_with(change, failure, favorite_failure_text);
+        self.change_favorites_with(work, change.failure_text(None), move |error, _| {
+            change.failure_text(Some(error))
+        });
     }
 
     pub(super) fn change_favorites_with<W>(
         &self,
-        change: impl FnOnce(QueryHistory) -> W + Send + 'static,
+        change: impl FnOnce(SavedQueryDatabase) -> W + Send + 'static,
         failure: String,
-        describe: fn(&tablepro_storage::StorageError, &str) -> String,
+        describe: impl Fn(&tablepro_storage::StorageError, &str) -> String + 'static,
     ) where
         W: std::future::Future<Output = Result<(), tablepro_storage::StorageError>> + Send + 'static,
     {
@@ -977,11 +925,11 @@ impl WorkspaceShell {
         let Some(hold) = imp.favorites_hold.get() else {
             return;
         };
-        let ready = history.ready_store();
+        let ready = history.ready_saved();
         let (send, received) = tokio::sync::oneshot::channel();
         crate::runtime::spawn_held(tasks, hold.as_ref(), async move {
             let result = match ready.await {
-                Some(history) => change(history).await,
+                Some(saved) => change(saved).await,
                 None => Err(tablepro_storage::StorageError::NotInitialised),
             };
             let _ = send.send(result);
@@ -995,15 +943,15 @@ impl WorkspaceShell {
             let message = match result {
                 Ok(Ok(())) => return,
                 Ok(Err(error)) => {
-                    tracing::warn!(%error, "could not change a favorite");
+                    tracing::warn!(%error, "could not change the saved queries");
                     describe(&error, &failure)
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "favorite change did not finish");
+                    tracing::warn!(%error, "a saved query change did not finish");
                     failure
                 }
             };
-            shell.toast_overlay().add_toast(crate::ui::plain_toast(&message));
+            crate::ui::add_page_toast(&shell.toast_overlay(), crate::ui::plain_toast(&message));
             shell.reload_favorites();
         });
     }
@@ -1025,6 +973,7 @@ impl WorkspaceShell {
             }
         }
         self.describe_front();
+        self.show_sidebar_bar();
         self.reload_favorites();
         self.sync_assistant_column();
         self.follow_front_for_new_tabs();
@@ -1045,17 +994,17 @@ impl WorkspaceShell {
             Some(DataModel::KeyValue) => (
                 gettext("Select a Key"),
                 gettext("Choose a key in the sidebar or open the editor."),
-                gettext("Open Editor"),
+                gettext("_Open Editor"),
             ),
             Some(DataModel::Document) => (
                 gettext("Select a Collection"),
                 gettext("Choose a collection in the sidebar or open the editor."),
-                gettext("Open Editor"),
+                gettext("_Open Editor"),
             ),
             Some(DataModel::Relational) | None => (
                 gettext("Select a Table"),
                 gettext("Choose a table in the sidebar or open the SQL editor."),
-                gettext("Open SQL Editor"),
+                gettext("_Open SQL Editor"),
             ),
         };
         imp.empty_page.set_title(&title);
@@ -1140,9 +1089,10 @@ impl WorkspaceShell {
         match reopened {
             Some((input, tab)) => input.deliver(WorkspaceInput::ReopenClosedTab(tab)),
             // Without a toast the shortcut would read as broken.
-            None => self
-                .toast_overlay()
-                .add_toast(crate::ui::plain_toast(&gettext("No recently closed tab"))),
+            None => crate::ui::add_page_toast(
+                &self.toast_overlay(),
+                crate::ui::plain_toast(&gettext("No recently closed tab")),
+            ),
         }
     }
 
@@ -1153,14 +1103,11 @@ impl WorkspaceShell {
     pub(crate) fn shutdown(&self) {
         let imp = self.imp();
         self.end_rename(true);
-        self.forget_table_view();
-        if let Some(binding) = imp.save_changes_binding.take() {
-            binding.unbind();
-        }
         imp.favorites_generation
             .set(imp.favorites_generation.get().wrapping_add(1));
         imp.favorites_watch.take();
         imp.favorites_availability.take();
+        imp.support_prompt.take();
         for watch in imp.watches.take() {
             watch.unwatch();
         }
@@ -1188,18 +1135,6 @@ impl WorkspaceShell {
             window.remove_action(SHOW_ASSISTANT);
             super::workspace_actions::remove(&window);
         }
-    }
-}
-
-fn favorite_failure_text(error: &tablepro_storage::StorageError, fallback: &str) -> String {
-    use tablepro_storage::StorageError;
-    match error {
-        StorageError::NameTaken => gettext("That name is already used by another saved query."),
-        StorageError::TooLarge { .. } => gettext("That name is too long."),
-        StorageError::EmptyName => gettext("Enter a name for the saved query."),
-        StorageError::NotFound => gettext("That saved query was deleted elsewhere."),
-        StorageError::NotInitialised => gettext("Saved queries are unavailable. Restart TablePro to try again."),
-        _ => fallback.to_owned(),
     }
 }
 
@@ -1246,9 +1181,7 @@ fn tab_menu() -> gio::Menu {
     let rename = gio::Menu::new();
     let item = gio::MenuItem::new(Some(&gettext("_Rename Tab…")), Some("tab.rename"));
     // F2 is the shell's own key, which GtkPopoverMenu does not show by itself.
-    if let Some(key) = crate::application::triggers_for(&format!("win.{}", super::tab_rename::RENAME_TAB)).first() {
-        item.set_attribute_value("accel", Some(&key.to_variant()));
-    }
+    crate::application::keymap::show_key_of(&item, &format!("win.{}", super::tab_rename::RENAME_TAB));
     rename.append_item(&item);
     let others = gio::Menu::new();
     others.append(Some(&gettext("Close _Other Tabs")), Some("tab.close-others"));
@@ -1259,12 +1192,13 @@ fn tab_menu() -> gio::Menu {
     menu.append_section(None, &rename);
     menu.append_section(None, &others);
     menu.append_section(None, &close);
+    crate::application::keymap::follow_menu(&menu);
     menu
 }
 
 fn safe_mode_levels() -> gio::Menu {
     let levels = gio::Menu::new();
-    for level in tablepro_core::SafeModeLevel::ALL {
+    for level in tablepro_core::SafeModeLevel::ENFORCED {
         let item = gio::MenuItem::new(Some(&crate::ui::safe_mode::menu_label(level)), None);
         item.set_action_and_target_value(
             Some("win.safe-mode"),
@@ -1281,12 +1215,17 @@ fn with_safe_mode(menu: &gio::MenuModel) -> gio::Menu {
     section.append_submenu(Some(&gettext("_Safe Mode")), &levels);
     let whole = gio::Menu::new();
     whole.append_section(None, &section);
-    whole.append_section(None, menu);
+    // GTK draws no line between the sections of a section, so each of the menu's own goes in beside this one.
+    for position in 0..menu.n_items() {
+        whole.append_item(&gio::MenuItem::from_model(menu, position));
+    }
     whole
 }
 
 #[cfg(test)]
 mod tests {
+    use libadwaita::prelude::AlertDialogExt;
+
     use super::*;
     use crate::config::RESOURCE_BASE_PATH;
     use crate::test_support::assert_access_keys;
@@ -1299,7 +1238,7 @@ mod tests {
         test.workspace()
             .with_model(|model| model.on_save_query_named(name.to_owned(), "SELECT 1".to_owned()));
         wait_until(WAIT, || test.hold.live() == 0).expect("save complete");
-        let store = test.services.history().store().expect("history").saved_queries();
+        let store = test.services.history().saved().expect("saved queries").saved_queries();
         let name = name.to_owned();
         let reading = test.services.tasks.spawn_task(async move {
             store
@@ -1324,13 +1263,10 @@ mod tests {
         let shell = test.window.shell().expect("shell");
         let (release, released) = tokio::sync::oneshot::channel();
         let id = favorite.id;
-        shell.change_favorites(
-            move |store| async move {
-                released.await.expect("release write");
-                store.saved_queries().rename(id, "After close").await
-            },
-            "Rename failed".to_owned(),
-        );
+        shell.change_favorite(QueryChange::Rename, move |store| async move {
+            released.await.expect("release write");
+            store.saved_queries().rename(id, "After close").await
+        });
         assert_eq!(test.hold.live(), 1);
         let write_hold = test.hold_tokens.borrow().last().expect("rename hold").clone();
         test.window.close();
@@ -1342,7 +1278,7 @@ mod tests {
         release.send(()).expect("write still running");
         wait_until(WAIT, || write_hold.upgrade().is_none()).expect("rename hold released");
         wait_until(WAIT, || test.hold.live() == 0).expect("write complete");
-        let store = test.services.history().store().expect("history").saved_queries();
+        let store = test.services.history().saved().expect("saved queries").saved_queries();
         let reading = test.services.tasks.spawn_task(async move { store.get(id).await });
         let saved = finish_on_main(WAIT, reading)
             .expect("read complete")
@@ -1358,33 +1294,60 @@ mod tests {
     #[gtk4::test]
     fn favorite_rename_rejects_blank_names_and_reports_collisions() {
         use crate::test_support::{descendants, wait_until};
+        use crate::ui::name_prompt::tests::ShownPrompt;
         use crate::ui::session_window::tests::{TestWindow, WAIT};
-        use crate::workspace::{answer, visible_alert};
         let test = TestWindow::connected("FavoriteRenameErrors");
         let favorite = saved_favorite(&test, "Orders");
         saved_favorite(&test, "Taken");
         let shell = test.window.shell().expect("shell");
         shell.ask_favorite_name(favorite.clone());
-        let dialog = visible_alert(&test.window).expect("rename prompt");
-        let entry = descendants(&dialog)
-            .into_iter()
-            .find_map(|widget| widget.downcast::<adw::EntryRow>().ok())
-            .expect("name entry");
-        assert_eq!(entry.text(), "Orders");
-        entry.set_text("   ");
-        assert!(!dialog.is_response_enabled("rename"));
-        answer(&test.window, "cancel");
-        wait_until(WAIT, || visible_alert(&test.window).is_none()).expect("cancelled");
+        let prompt = ShownPrompt::wait(&test.window);
+        assert_eq!(prompt.title(), "Rename Saved Query");
+        assert_eq!(prompt.entry.text(), "Orders");
+        prompt.entry.set_text("   ");
+        assert!(!prompt.can_submit());
+        prompt.cancel();
+        wait_until(WAIT, || ShownPrompt::find(&test.window).is_none()).expect("cancelled");
         shell.rename_favorite(favorite.id, "Taken".to_owned());
         assert_eq!(test.hold.live(), 1);
         wait_until(WAIT, || {
             descendants(&shell.toast_overlay())
                 .iter()
                 .filter_map(|widget| widget.downcast_ref::<gtk::Label>())
-                .any(|label| label.label() == "That name is already used by another saved query.")
+                .any(|label| label.label() == "That name is already used by another saved query")
         })
         .expect("name conflict explained");
         wait_until(WAIT, || test.hold.live() == 0).expect("hold ended after failure");
+    }
+
+    #[gtk4::test]
+    fn a_keyword_is_set_from_the_sidebar() {
+        use crate::test_support::{finish_on_main, wait_until};
+        use crate::ui::name_prompt::tests::ShownPrompt;
+        use crate::ui::session_window::tests::{TestWindow, WAIT};
+        let test = TestWindow::connected("FavoriteKeyword");
+        let favorite = saved_favorite(&test, "Orders");
+        let shell = test.window.shell().expect("shell");
+        shell.ask_favorite_keyword(favorite.clone());
+        let prompt = ShownPrompt::wait(&test.window);
+        assert_eq!(prompt.title(), "Set Keyword");
+        prompt.entry.set_text("two words");
+        assert!(!prompt.can_submit());
+        prompt.entry.set_text("ords");
+        wait_until(WAIT, || prompt.can_submit()).expect("a free keyword");
+        prompt.submit();
+        wait_until(WAIT, || test.hold.live() == 0).expect("keyword stored");
+        let store = test.services.history().saved().expect("saved queries").saved_queries();
+        let reading = test
+            .services
+            .tasks
+            .spawn_task(async move { store.get(favorite.id).await });
+        let saved = finish_on_main(WAIT, reading)
+            .expect("read complete")
+            .expect("task")
+            .expect("get")
+            .expect("saved query");
+        assert_eq!(saved.keyword.as_deref(), Some("ords"));
     }
 
     #[gtk4::test]
@@ -1396,7 +1359,7 @@ mod tests {
         let favorite = saved_favorite(&test, "Orders");
         let shell = test.window.shell().expect("shell");
         let read = || {
-            let store = test.services.history().store().expect("history").saved_queries();
+            let store = test.services.history().saved().expect("saved queries").saved_queries();
             let id = favorite.id;
             let reading = test.services.tasks.spawn_task(async move { store.get(id).await });
             finish_on_main(WAIT, reading)
@@ -1433,10 +1396,10 @@ mod tests {
         shell.reload_favorites();
         let current = shell.imp().favorites_generation.get();
         let saved = SavedQuery {
-            id: 1,
+            id: Uuid::from_u128(1),
             name: "Current".to_owned(),
             query: "SELECT 1".to_owned(),
-            connection_id: connection,
+            connection_id: Some(connection),
             connection_name: "Database".to_owned(),
             keyword: None,
             folder_id: None,
@@ -1491,6 +1454,15 @@ mod tests {
         let session: gio::MenuModel = builder.object(SESSION_MENU).expect("the session menu");
 
         assert_access_keys(&tab_menu());
-        assert_access_keys(&with_safe_mode(&session));
+        let whole = with_safe_mode(&session);
+        assert_access_keys(&whole);
+        assert!(whole.n_items() > 2, "the menu's commands are one block");
+        for position in 0..whole.n_items() {
+            let section = whole.item_link(position, "section").expect("a section");
+            assert!(
+                (0..section.n_items()).all(|item| section.item_link(item, "section").is_none()),
+                "section {position} holds sections GTK draws no line between"
+            );
+        }
     }
 }

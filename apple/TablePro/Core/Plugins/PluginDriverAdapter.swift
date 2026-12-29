@@ -32,9 +32,12 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         // before anyone asks: a driver forgets its server's version when it disconnects.
         var connectionWarning: String?
         var signInServerVersion: String?
+        var signInServerIdentity: PluginServerIdentity?
         // Only a yes is kept, so the driver's own code is not asked again on every read.
         var buildsBrowseQueries = false
         var databaseMoves = 0
+        var identityInsertHolder = ExplicitIdentityInsert.Holder.none
+        var takesSavepoints: Bool?
     }
 
     let connection: DatabaseConnection
@@ -57,6 +60,12 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
     }
 
     var serverVersion: String? { pluginDriver.serverVersion ?? state.withLock { $0.signInServerVersion } }
+
+    // A plugin that keeps a stale or partial server once it disconnected never outranks what its last connect read.
+    var serverIdentity: PluginServerIdentity? {
+        let (isOpen, signedIn) = state.withLock { ($0.connectionMayBeOpen, $0.signInServerIdentity) }
+        return isOpen ? pluginDriver.serverIdentity ?? signedIn : signedIn
+    }
     var connectionWarning: String? { state.withLock { $0.connectionWarning } }
     var sessionLexicalState: PluginSessionLexicalState? { pluginDriver.sessionLexicalState }
     var parameterStyle: ParameterStyle { pluginDriver.parameterStyle }
@@ -166,7 +175,10 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
             let generation = state.nextConnectGeneration
             state.status = .connecting
             state.connectionWarning = nil
+            state.identityInsertHolder = .none
+            state.takesSavepoints = nil
             state.signInServerVersion = nil
+            state.signInServerIdentity = nil
             state.connectAttempt = ConnectAttempt(generation: generation, gate: gate, deadline: connectionDeadline.instant)
             return generation
         }
@@ -359,6 +371,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
     ) {
         let warning = succeeded ? pluginDriver.connectionWarning : nil
         let version = succeeded ? pluginDriver.serverVersion : nil
+        let identity = succeeded ? pluginDriver.serverIdentity ?? fallbackServerIdentity : nil
         let shouldDisconnect = state.withLock { state in
             guard let attempt = state.connectAttempt, attempt.generation == generation else {
                 return false
@@ -370,6 +383,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
                 state.status = .connected
                 state.connectionWarning = warning
                 state.signInServerVersion = version
+                state.signInServerIdentity = identity
                 return false
             }
             if let error, adopted {
@@ -387,18 +401,22 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         state.withLock { $0.disconnectInProgress = false }
     }
 
+    @concurrent
     func ping() async throws {
         try await pluginDriver.ping()
     }
 
+    @concurrent
     func applyQueryTimeout(_ seconds: Int) async throws {
         try await pluginDriver.applyQueryTimeout(seconds)
     }
 
+    @concurrent
     func openSessionScope(for purpose: PluginSessionPurpose) async throws -> PluginSessionScope? {
         try await pluginDriver.openSessionScope(for: purpose)
     }
 
+    @concurrent
     func closeSessionScope(_ scope: PluginSessionScope) async throws {
         try await pluginDriver.closeSessionScope(scope)
     }
@@ -407,14 +425,17 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         pluginDriver.releasableResourceCommandTitle
     }
 
+    @concurrent
     func releaseIdleResource() async throws -> PluginResourceRelease {
         try await pluginDriver.releaseIdleResource()
     }
 
+    @concurrent
     func importExportedDatabase(from folder: URL, into file: URL) async throws {
         try await pluginDriver.importExportedDatabase(from: folder, into: file)
     }
 
+    @concurrent
     func resolveQueryCompletionProfile(
         databaseTypeId: String,
         base: QueryCompletionProfile
@@ -430,6 +451,18 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
     // Texts this driver sent that may have left its session in another database, counted before each goes out so a
     // failed or cancelled one counts too. The host compares it with the count where it last placed the driver.
     var databaseMoves: Int { state.withLock { $0.databaseMoves } }
+
+    var identityInsertHolder: ExplicitIdentityInsert.Holder { state.withLock { $0.identityInsertHolder } }
+
+    var takesSavepoints: Bool? { state.withLock { $0.takesSavepoints } }
+
+    func noteTakesSavepoints(_ takes: Bool) {
+        state.withLock { $0.takesSavepoints = takes }
+    }
+
+    func updateIdentityInsertHolder(_ change: @Sendable (ExplicitIdentityInsert.Holder) -> ExplicitIdentityInsert.Holder) {
+        state.withLock { $0.identityInsertHolder = change($0.identityInsertHolder) }
+    }
 
     // The door every text takes to the plugin: a NUL is refused, and one that may move the database is counted.
     func admit(_ statement: String) throws {
@@ -451,12 +484,16 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         state.withLock { $0.databaseMoves += 1 }
     }
 
+    // Both `execute` overloads stay on their caller. A script's statements and the cleanup that must run after Stop
+    // share them, so neither can check for cancellation, and off the caller Stop could land between the checks and
+    // a driver that only cancels a query already running.
     func execute(query: String) async throws -> QueryResult {
         try admit(query)
-        let pluginResult = try await pluginDriver.execute(query: query, context: statementContext(query))
-        return mapQueryResult(pluginResult)
+        let context = statementContext(query)
+        return mapQueryResult(try await noteIdentityInsert(after: [query]) { try await pluginDriver.execute(query: query, context: context) })
     }
 
+    @concurrent
     func executeRead(query: String) async throws -> QueryResult {
         try admit(query)
         var context = PluginStatementContext()
@@ -491,6 +528,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
     }
 
 
+    @concurrent
     func executeBoundedQuery(query: String, rowCap: Int) async throws -> QueryResult? {
         try admit(query)
         guard let pluginResult = try await pluginDriver.executeBoundedQuery(query: query, rowCap: rowCap) else {
@@ -503,22 +541,20 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         pluginDriver.capabilities.contains(.resultSetBatches)
     }
 
+    // The parameters are made Sendable here, on the caller's actor, so the driver call itself can leave it.
     func executeBatch(query: String, rowCap: Int?, parameters: [Any?]?) async throws -> QueryBatchResult? {
+        try await executeBatch(query: query, rowCap: rowCap, cellValues: parameters?.map(Self.cellValue(for:)))
+    }
+
+    @concurrent
+    private func executeBatch(query: String, rowCap: Int?, cellValues: [PluginCellValue]?) async throws -> QueryBatchResult? {
         try admit(query)
-        guard let batch = try await pluginDriver.executeBatch(
-            query: query,
-            rowCap: rowCap,
-            parameters: parameters?.map(Self.cellValue(for:))
-        ) else {
-            return nil
+        try Task.checkCancellation()
+        let batch = try await noteIdentityInsert(after: [query]) {
+            try await pluginDriver.executeBatch(query: query, rowCap: rowCap, parameters: cellValues)
         }
-        return QueryBatchResult(
-            resultSets: batch.resultSets.map(mapQueryResult),
-            rowsAffected: batch.rowsAffected,
-            errors: batch.errors,
-            discardedResultSetCount: batch.discardedResultSetCount,
-            executionTime: batch.executionTime
-        )
+        if batch?.errors.isEmpty == false { noteIdentityInsertUnknown(after: query) }
+        return batch.map(mapBatchResult)
     }
 
     var supportsStatementBatches: Bool {
@@ -526,6 +562,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
     }
 
     // Each statement is checked and described as its own call would, and one that would be refused ends the batch there.
+    @concurrent
     func executeStatements(_ statements: [BatchedStatement]) async throws -> [BatchedStatementOutcome]? {
         var items: [PluginBatchStatement] = []
         var refusal: (any Error)?
@@ -541,11 +578,23 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         }
         guard !items.isEmpty else { return refusal.map { [.failed($0)] } }
         noteDatabaseMoves(items.map(\.query))
-        guard let answered = try await pluginDriver.executeStatements(items) else { return nil }
+        try Task.checkCancellation()
+        let answered: [PluginBatchStatementOutcome]?
+        do {
+            answered = try await pluginDriver.executeStatements(items)
+        } catch {
+            items.forEach { noteIdentityInsertUnknown(after: $0.query) }
+            throw error
+        }
+        guard let answered else { return nil }
         var outcomes: [BatchedStatementOutcome] = []
-        for answer in answered.prefix(items.count) {
+        for (item, answer) in zip(items, answered) {
             outcomes.append(BatchedStatementOutcome(answer))
-            guard outcomes.last?.succeeded == true else { return outcomes }
+            guard outcomes.last?.succeeded == true else {
+                noteIdentityInsertUnknown(after: item.query)
+                return outcomes
+            }
+            noteIdentityInsert([item.query])
         }
         guard outcomes.count == items.count else {
             return outcomes + [.failed(DatabaseError.queryFailed(
@@ -559,18 +608,19 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         guard let parameters = statement.parameters else {
             let context = statement.context.map { statementContext(statement.sql, approvedAs: $0) }
                 ?? statementContext(statement.sql)
-            return PluginBatchStatement(query: statement.sql, parameters: nil, context: context)
+            return PluginBatchStatement(query: statement.sql, parameters: nil, context: context.asUserStatement)
         }
         return PluginBatchStatement(
             query: statement.sql,
             parameters: parameters.map(Self.cellValue(for:)),
             context: statementContext(
                 statement.sql, approvedAs: statement.context ?? PluginStatementContext(), parameters: parameters
-            )
+            ).asUserStatement
         )
     }
 
     // The subject itself is read, whatever the driver wraps it in: SQL Server runs a `USE` under SHOWPLAN too.
+    @concurrent
     func explainPlan(statement: String, variantId: String) async throws -> QueryResult {
         try admit(statement)
         return mapQueryResult(try await pluginDriver.explainPlan(statement: statement, variantId: variantId))
@@ -578,17 +628,20 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
 
     // MARK: - Schema Operations
 
+    @concurrent
     func fetchTables(schema: String?) async throws -> [TableInfo] {
         let resolvedSchema = readSchema(schema)
         let pluginTables = try await pluginDriver.fetchTables(schema: resolvedSchema)
         return await Self.mapPluginTables(pluginTables, schemaFallback: resolvedSchema)
     }
 
+    @concurrent
     func fetchTablesInAllSchemas() async throws -> [TableInfo]? {
         guard let pluginTables = try await pluginDriver.fetchTablesInAllSchemas() else { return nil }
         return await Self.mapPluginTables(pluginTables, schemaFallback: nil)
     }
 
+    @concurrent
     func fetchTables(inSchemas schemas: [String]) async throws -> [TableInfo]? {
         guard let pluginTables = try await pluginDriver.fetchTables(inSchemas: schemas) else { return nil }
         let schemaFallback = schemas.count == 1 ? schemas.first : nil
@@ -599,11 +652,13 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         pluginDriver.capabilities.contains(.temporaryTables)
     }
 
+    @concurrent
     func fetchTemporaryTables() async throws -> [TableInfo] {
         let pluginTables = try await pluginDriver.fetchTemporaryTables()
         return await Self.mapPluginTables(pluginTables, schemaFallback: nil, isTemporary: true)
     }
 
+    @concurrent
     func fetchPartitionDetails(table: String, schema: String?) async throws -> [PartitionInfo] {
         let resolvedSchema = readSchema(schema)
         let partitions = try await pluginDriver.fetchPartitionDetails(table: table, schema: resolvedSchema)
@@ -665,11 +720,13 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         )
     }
 
+    @concurrent
     func fetchColumns(table: String, schema: String?) async throws -> [ColumnInfo] {
         let pluginColumns = try await pluginDriver.fetchColumns(table: table, schema: readSchema(schema))
         return pluginColumns.map(ColumnInfo.init)
     }
 
+    @concurrent
     func fetchIndexes(table: String, schema: String?) async throws -> [IndexInfo] {
         let pluginIndexes = try await pluginDriver.fetchIndexes(
             table: table, schema: readSchema(schema)
@@ -677,6 +734,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         return pluginIndexes.map(IndexInfo.init)
     }
 
+    @concurrent
     func fetchForeignKeys(table: String, schema: String?) async throws -> [ForeignKeyInfo] {
         let pluginFKs = try await pluginDriver.fetchForeignKeys(
             table: table, schema: readSchema(schema)
@@ -684,10 +742,12 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         return pluginFKs.map(ForeignKeyInfo.init)
     }
 
+    @concurrent
     func fetchImmutableColumns(table: String, schema: String?) async throws -> Set<String> {
         try await pluginDriver.fetchImmutableColumns(table: table, schema: readSchema(schema))
     }
 
+    @concurrent
     func fetchCheckConstraints(table: String, schema: String?) async throws -> [CheckConstraintInfo] {
         let pluginConstraints = try await pluginDriver.fetchCheckConstraints(
             table: table, schema: readSchema(schema)
@@ -695,18 +755,21 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         return pluginConstraints.map(CheckConstraintInfo.init)
     }
 
+    @concurrent
     func fetchTriggers(table: String, schema: String?) async throws -> [TriggerInfo] {
         let resolvedSchema = readSchema(schema)
         let pluginTriggers = try await pluginDriver.fetchTriggers(table: table, schema: resolvedSchema)
         return pluginTriggers.map { TriggerInfo($0.adopting(table: table, schema: resolvedSchema)) }
     }
 
+    @concurrent
     func fetchAllTriggers(schema: String?) async throws -> [TriggerInfo] {
         let resolvedSchema = readSchema(schema)
         let pluginTriggers = try await pluginDriver.fetchAllTriggers(schema: resolvedSchema)
         return pluginTriggers.map { TriggerInfo($0.adopting(table: nil, schema: resolvedSchema)) }
     }
 
+    @concurrent
     func fetchTriggerDDL(_ trigger: TriggerInfo) async throws -> String {
         try await pluginDriver.fetchTriggerDDL(trigger.pluginTrigger)
     }
@@ -715,6 +778,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         pluginDriver.createTriggerTemplate(table: table, schema: readSchema(schema))
     }
 
+    @concurrent
     func fetchTriggerDefinition(name: String, table: String, schema: String?) async throws -> String? {
         try await pluginDriver.fetchTriggerDefinition(name: name, table: table, schema: readSchema(schema))
     }
@@ -738,12 +802,14 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         noteDatabaseMoves(filters.filter { $0.column == TableFilter.rawSQLColumn }.map(\.value))
     }
 
+    @concurrent
     func fetchApproximateRowCount(table: String, schema: String?) async throws -> Int? {
         try await pluginDriver.fetchApproximateRowCount(
             table: table, schema: readSchema(schema)
         )
     }
 
+    @concurrent
     func fetchFilteredRowCount(table: String, filters: [TableFilter], logicMode: FilterLogicMode) async throws -> Int? {
         guard !FilterSQLGenerator.withholdsFromDriver(filters, databaseType: connection.type) else { return nil }
         let queryFilters = filters
@@ -757,6 +823,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         )
     }
 
+    @concurrent
     func fetchExactRowCount(
         table: String,
         schema: String?,
@@ -776,6 +843,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         )
     }
 
+    @concurrent
     func fetchExactRowCount(table: String, schema: String?, browseFilters: [PluginQueryFilter]) async throws -> Int? {
         noteRawFilterMoves(browseFilters)
         return try await pluginDriver.fetchExactRowCount(
@@ -786,30 +854,37 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         )
     }
 
+    @concurrent
     func fetchTableDDL(table: String, schema: String?) async throws -> String {
         try await pluginDriver.fetchTableDDL(table: table, schema: readSchema(schema))
     }
 
+    @concurrent
     func fetchIndexDDL(table: String, schema: String?) async throws -> [String] {
         try await pluginDriver.fetchIndexDDL(table: table, schema: readSchema(schema))
     }
 
+    @concurrent
     func fetchCommentDDL(table: String, schema: String?) async throws -> [String] {
         try await pluginDriver.fetchCommentDDL(table: table, schema: readSchema(schema))
     }
 
+    @concurrent
     func fetchDependentTypes(forTable table: String, schema: String?) async throws -> [(name: String, labels: [String])] {
         try await pluginDriver.fetchDependentTypes(table: table, schema: readSchema(schema))
     }
 
+    @concurrent
     func fetchDependentSequences(forTable table: String, schema: String?) async throws -> [(name: String, ddl: String)] {
         try await pluginDriver.fetchDependentSequences(table: table, schema: readSchema(schema))
     }
 
+    @concurrent
     func fetchViewDefinition(view: String, schema: String?) async throws -> String {
         try await pluginDriver.fetchViewDefinition(view: view, schema: readSchema(schema))
     }
 
+    @concurrent
     func fetchTableMetadata(tableName: String, schema: String?) async throws -> TableMetadata {
         let pluginMeta = try await pluginDriver.fetchTableMetadata(
             table: tableName,
@@ -818,22 +893,27 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         return TableMetadata(pluginMeta)
     }
 
+    @concurrent
     func fetchObjectComment(tableName: String, schema: String?) async throws -> String? {
         try await pluginDriver.fetchObjectComment(table: tableName, schema: readSchema(schema))
     }
 
+    @concurrent
     func fetchDatabases() async throws -> [String] {
         try await pluginDriver.fetchDatabases()
     }
 
+    @concurrent
     func fetchSchemas() async throws -> [String] {
         try await pluginDriver.fetchSchemas()
     }
 
+    @concurrent
     func fetchExternalSchemaNames() async throws -> Set<String> {
         try await pluginDriver.fetchExternalSchemaNames()
     }
 
+    @concurrent
     func fetchRoutines(schema: String?) async throws -> [RoutineInfo] {
         let resolvedSchema = readSchema(schema)
         do {
@@ -846,6 +926,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         }
     }
 
+    @concurrent
     func fetchRoutineDDL(_ routine: RoutineInfo) async throws -> String {
         try await pluginDriver.fetchRoutineDDL(routine.pluginRoutine)
     }
@@ -853,6 +934,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
     /// The resolved schema is stamped on any type that came back without one, the same backfill
     /// `fetchRoutines` does above. A driver that leaves it nil produces types whose qualified name
     /// is bare, which the sidebar then files under no schema at all.
+    @concurrent
     func fetchUserDefinedTypes(schema: String?) async throws -> [UserDefinedTypeInfo] {
         let resolvedSchema = readSchema(schema)
         do {
@@ -866,6 +948,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
     }
 
     /// Only a one-schema list can stamp a schema on a type that came back without one.
+    @concurrent
     func fetchUserDefinedTypes(inSchemas schemas: [String]) async throws -> [UserDefinedTypeInfo]? {
         let schemaFallback = schemas.count == 1 ? schemas.first : nil
         do {
@@ -879,6 +962,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         }
     }
 
+    @concurrent
     func fetchUserDefinedType(_ type: UserDefinedTypeInfo) async throws -> UserDefinedTypeInfo {
         UserDefinedTypeInfo(try await pluginDriver.fetchUserDefinedType(type.pluginType))
     }
@@ -899,37 +983,45 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         pluginDriver.userDefinedTypeChangeRunsOutsideTransaction(change)
     }
 
+    @concurrent
     func fetchDatabaseMetadata(_ database: String) async throws -> DatabaseMetadata {
         let pluginMeta = try await pluginDriver.fetchDatabaseMetadata(database)
         return Self.databaseMetadata(pluginMeta, systemDatabaseNames: systemDatabaseNames)
     }
 
+    @concurrent
     func createDatabaseFormSpec() async throws -> CreateDatabaseFormSpec? {
         guard let pluginSpec = try await pluginDriver.createDatabaseFormSpec() else { return nil }
         return mapFormSpec(pluginSpec)
     }
 
+    @concurrent
     func createDatabase(_ request: CreateDatabaseRequest) async throws {
         let pluginRequest = PluginCreateDatabaseRequest(name: request.name, values: request.values)
         try await pluginDriver.createDatabase(pluginRequest)
     }
 
+    @concurrent
     func dropDatabase(name: String) async throws {
         try await pluginDriver.dropDatabase(name: name)
     }
 
+    @concurrent
     func dropSchema(name: String) async throws {
         try await pluginDriver.dropSchema(name: name)
     }
 
+    @concurrent
     func renameTable(name: String, schema: String?, to newName: String, objectType: String) async throws {
         try await pluginDriver.renameTable(name: name, schema: schema, to: newName, objectType: objectType)
     }
 
+    @concurrent
     func renameDatabase(name: String, to newName: String) async throws {
         try await pluginDriver.renameDatabase(name: name, to: newName)
     }
 
+    @concurrent
     func renameSchema(name: String, to newName: String) async throws {
         try await pluginDriver.renameSchema(name: name, to: newName)
     }
@@ -938,10 +1030,12 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         try pluginDriver.documentWriteStatement(write)
     }
 
+    @concurrent
     func executeDocumentWrite(_ write: PluginDocumentWrite) async throws {
         try await pluginDriver.executeDocumentWrite(write)
     }
 
+    @concurrent
     func fetchDocument(table: String, schema: String?, locator: String) async throws -> String? {
         try await pluginDriver.fetchDocument(table: table, schema: schema, locator: locator)
     }
@@ -961,20 +1055,24 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         pluginDriver.alterSchemaStatements(from: current, to: target)
     }
 
+    @concurrent
     func fetchSchemaDetails(name: String) async throws -> PluginSchemaDetails? {
         try await pluginDriver.fetchSchemaDetails(name: name)
     }
 
+    @concurrent
     func fetchSessionContexts() async throws -> [PluginSessionContext]? {
         try await pluginDriver.fetchSessionContexts()
     }
 
+    @concurrent
     func switchSessionContext(id: String, to value: String) async throws {
         try await pluginDriver.switchSessionContext(id: id, to: value)
     }
 
     // MARK: - Batch Operations
 
+    @concurrent
     func sampleFieldPaths(table: String, schema: String?, limit: Int) async throws -> [PluginFieldPath] {
         try await pluginDriver.sampleFieldPaths(table: table, schema: readSchema(schema), limit: limit)
     }
@@ -983,6 +1081,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
 
     var fetchesAllColumnsInOneRequest: Bool { pluginDriver.fetchesAllColumnsInOneRequest }
 
+    @concurrent
     func fetchAllColumns(schema: String?) async throws -> [CatalogName: [ColumnInfo]] {
         let schema = readSchema(schema)
         do {
@@ -997,6 +1096,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
 
     var providesBulkForeignKeyFetch: Bool { pluginDriver.providesBulkForeignKeyFetch }
 
+    @concurrent
     func fetchAllForeignKeys(schema: String?) async throws -> [CatalogName: [ForeignKeyInfo]] {
         let schema = readSchema(schema)
         do {
@@ -1024,6 +1124,7 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         return result
     }
 
+    @concurrent
     func fetchAllDatabaseMetadata() async throws -> [DatabaseMetadata] {
         let pluginResult = try await pluginDriver.fetchAllDatabaseMetadata()
         let systemNames = systemDatabaseNames
@@ -1038,60 +1139,22 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         Set(PluginMetadataRegistry.shared.snapshot(for: connection.type)?.schema.systemDatabaseNames ?? [])
     }
 
-    nonisolated static func databaseMetadata(
-        _ pluginMeta: PluginDatabaseMetadata,
-        systemDatabaseNames: Set<String>
-    ) -> DatabaseMetadata {
-        let isSystem = pluginMeta.isSystemDatabase || systemDatabaseNames.contains(pluginMeta.name)
-        return DatabaseMetadata(
-            id: pluginMeta.name,
-            name: pluginMeta.name,
-            tableCount: pluginMeta.tableCount,
-            sizeBytes: pluginMeta.sizeBytes,
-            lastAccessed: nil,
-            isSystemDatabase: isSystem,
-            icon: isSystem ? "gearshape" : "cylinder"
-        )
-    }
-
     // MARK: - Query Cancellation
 
     func cancelQuery() throws {
         try pluginDriver.cancelQuery()
     }
 
-    // MARK: - Transaction Management
+    // MARK: - Server Output
 
-    var supportsTransactions: Bool {
-        pluginDriver.supportsTransactions
-    }
-
-    func beginTransaction() async throws {
-        try await pluginDriver.beginTransaction()
-    }
-
-    func beginTransaction(mode: PluginTransactionAccessMode) async throws {
-        try await pluginDriver.beginTransaction(mode: mode)
-    }
-
-    func commitTransaction() async throws {
-        try await pluginDriver.commitTransaction()
-    }
-
-    func rollbackTransaction() async throws {
-        try await pluginDriver.rollbackTransaction()
-    }
-
-    func sessionTransactionState() async -> PluginSessionTransactionState {
-        await pluginDriver.sessionTransactionState()
-    }
-
+    @concurrent
     func fetchServerOutput() async throws -> PluginServerOutput {
         try await pluginDriver.fetchServerOutput()
     }
 
     // MARK: - Schema Switching
 
+    @concurrent
     func switchSchema(to schema: String) async throws {
         try await pluginDriver.switchSchema(to: schema)
     }
@@ -1160,109 +1223,14 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         pluginDriver.rowDeleteStatement(table: table, predicate: predicate)
     }
 
-    // MARK: - Maintenance Operations
-
-    func maintenanceOperations() -> [PluginMaintenanceOperation]? {
-        pluginDriver.maintenanceOperations()
-    }
-
-    /// The session's own schema stands in only when the caller has none, so a command that does carry
-    /// the object's schema qualifies with that one rather than with wherever the session points.
-    func maintenanceStatements(
-        operation: String,
-        table: String?,
-        schema: String?,
-        options: [String: String]
-    ) -> [String]? {
-        pluginDriver.maintenanceStatements(
-            operation: operation,
-            table: table,
-            schema: readSchema(schema),
-            options: options
-        )
-    }
-
-    // MARK: - Object Comments and Materialized Views
-
-    func objectCommentStatement(name: String, objectType: String, schema: String?, comment: String?) -> String? {
-        pluginDriver.objectCommentStatement(name: name, objectType: objectType, schema: schema, comment: comment)
-    }
-
-    func refreshMaterializedViewStatement(name: String, schema: String?, concurrently: Bool) -> String? {
-        pluginDriver.refreshMaterializedViewStatement(name: name, schema: schema, concurrently: concurrently)
-    }
-
-    func concurrentRefreshAvailability(
-        materializedView: String,
-        schema: String?
-    ) async throws -> PluginConcurrentRefreshAvailability? {
-        try await pluginDriver.concurrentRefreshAvailability(materializedView: materializedView, schema: schema)
-    }
-
-    func fetchViewRowEditing(view: String, schema: String?) async throws -> PluginViewRowEditing? {
-        try await pluginDriver.fetchViewRowEditing(view: view, schema: readSchema(schema))
-    }
-
-    // MARK: - Table Options
-
-    func fetchTableOptions(tableName: String, schema: String?) async throws -> TableOptions? {
-        try await pluginDriver.fetchTableOptions(table: tableName, schema: readSchema(schema))
-            .map(TableOptions.init)
-    }
-
-    func fetchTableOptionsCatalog() async throws -> TableOptionsCatalog? {
-        try await pluginDriver.fetchTableOptionsCatalog().map(TableOptionsCatalog.init)
-    }
-
-    func fetchDefaultTableOptions(schema: String?) async throws -> TableOptions? {
-        try await pluginDriver.fetchDefaultTableOptions(schema: readSchema(schema))
-            .map(TableOptions.init)
-    }
-
-    func tableOptionsStatement(tableName: String, schema: String?, change: PluginTableOptionsChange) -> String? {
-        pluginDriver.tableOptionsStatement(table: tableName, schema: schema, change: change)
-    }
-
-    // MARK: - Sequences
-
-    func fetchSequenceDetails(sequence: String, schema: String?) async throws -> PluginSequenceDetails? {
-        try await pluginDriver.fetchSequenceDetails(sequence: sequence, schema: readSchema(schema))
-    }
-
-    func sequenceNextValueStatement(for sequence: PluginSequenceDetails, nextValue: PluginSequenceNextValue) -> String? {
-        pluginDriver.sequenceNextValueStatement(for: sequence, nextValue: nextValue)
-    }
-
-    func alterSequenceStatement(for sequence: PluginSequenceDetails, settings: PluginSequenceSettings) -> String? {
-        pluginDriver.alterSequenceStatement(for: sequence, settings: settings)
-    }
-
-    // MARK: - View Templates
-
-    func createViewTemplate() -> String? {
-        pluginDriver.createViewTemplate()
-    }
-
-    func createSequenceTemplate() -> String? {
-        pluginDriver.createSequenceTemplate()
-    }
-
-    func editViewFallbackTemplate(viewName: String) -> String? {
-        pluginDriver.editViewFallbackTemplate(viewName: viewName)
-    }
-
-    func castColumnToText(_ column: String) -> String {
-        pluginDriver.castColumnToText(column)
+    func windowedStatement(_ statement: String, columns: [String], limit: Int, offset: Int) -> String? {
+        pluginDriver.windowedStatement(statement, columns: columns, limit: limit, offset: offset)
     }
 
     // MARK: - Identifier Quoting
 
     func quoteIdentifier(_ name: String) -> String {
         pluginDriver.quoteIdentifier(name)
-    }
-
-    func escapeStringLiteral(_ value: String) -> String {
-        pluginDriver.escapeStringLiteral(value)
     }
 
     // MARK: - Private Helpers
@@ -1299,12 +1267,14 @@ final class PluginDriverAdapter: DatabaseDriver, SchemaSwitchable, DatabaseRepor
         }
         result.rowLocators = pluginResult.rowLocators
         result.columnOrigins = pluginResult.columnOrigins
+        result.valueTypes = pluginResult.valueTypes ?? [:]
+        result.unreadableColumn = pluginResult.unreadableColumn
         result.exportDocuments = pluginResult.exportDocuments
         result.absentCells = pluginResult.absentCells ?? [:]
         return result
     }
 
-    private func mapColumnTypes(rawTypeNames: [String], classificationHints: [String?]) -> [ColumnType] {
+    func mapColumnTypes(rawTypeNames: [String], classificationHints: [String?]) -> [ColumnType] {
         state.withLock { state in
             rawTypeNames.enumerated().map { index, rawTypeName in
                 let hint = index < classificationHints.count ? classificationHints[index] : nil
@@ -1376,29 +1346,50 @@ private extension PluginDriverAdapter {
 // MARK: - Statements an external caller approved
 
 extension PluginDriverAdapter {
+    // Unchecked unless the caller marks a user statement: the cleanup that has to run after Stop comes here too.
     func execute(query: String, context: PluginStatementContext) async throws -> QueryResult {
         try admit(query)
         try refuseUnenforcedPolicy(context)
-        let pluginResult = try await pluginDriver.execute(query: query, context: statementContext(query, approvedAs: context))
-        return mapQueryResult(pluginResult)
+        let described = statementContext(query, approvedAs: context)
+        if described.isUserStatement { try Task.checkCancellation() }
+        return mapQueryResult(try await noteIdentityInsert(after: [query]) { try await pluginDriver.execute(query: query, context: described) })
     }
 
     var runsReadOnlyStatements: Bool {
         pluginDriver.capabilities.contains(.readOnlyStatements)
     }
 
+    // `[Any?]` is not Sendable, so only its conversion stays on the caller's actor; the checks, the statement's
+    // description and the driver call leave it with the Sendable values. Stop can land while they run off the main
+    // actor, and a driver that only cancels a running query would still start this one, so a user statement checks
+    // for cancellation last, just before the driver gets it.
     func executeParameterized(
         query: String,
         parameters: [Any?],
         context: PluginStatementContext
     ) async throws -> QueryResult {
+        try await executeParameterized(
+            query: query,
+            cellValues: parameters.map(Self.cellValue(for:)),
+            parameterKinds: TypedParameterValue.kinds(of: parameters),
+            context: context
+        )
+    }
+
+    @concurrent
+    private func executeParameterized(
+        query: String,
+        cellValues: [PluginCellValue],
+        parameterKinds: [PluginColumnKind?]?,
+        context: PluginStatementContext
+    ) async throws -> QueryResult {
         try admit(query)
         try refuseUnenforcedPolicy(context)
-        let pluginResult = try await pluginDriver.executeParameterized(
-            query: query,
-            parameters: parameters.map(Self.cellValue(for:)),
-            context: statementContext(query, approvedAs: context, parameters: parameters)
-        )
+        let described = statementContext(query, approvedAs: context, parameterKinds: parameterKinds).asUserStatement
+        try Task.checkCancellation()
+        let pluginResult = try await noteIdentityInsert(after: [query]) {
+            try await pluginDriver.executeParameterized(query: query, parameters: cellValues, context: described)
+        }
         return mapQueryResult(pluginResult)
     }
 
@@ -1408,36 +1399,45 @@ extension PluginDriverAdapter {
         parameters: [Any?]?,
         context: PluginStatementContext
     ) async throws -> QueryResult {
-        try admit(query)
-        try refuseUnenforcedPolicy(context)
-        let pluginResult = try await pluginDriver.executeUserQuery(
+        try await executeUserQuery(
             query: query,
             rowCap: rowCap,
-            parameters: parameters?.map(Self.cellValue(for:)),
-            context: statementContext(query, approvedAs: context, parameters: parameters)
+            cellValues: parameters?.map(Self.cellValue(for:)),
+            parameterKinds: TypedParameterValue.kinds(of: parameters),
+            context: context
         )
+    }
+
+    @concurrent
+    private func executeUserQuery(
+        query: String,
+        rowCap: Int?,
+        cellValues: [PluginCellValue]?,
+        parameterKinds: [PluginColumnKind?]?,
+        context: PluginStatementContext
+    ) async throws -> QueryResult {
+        try admit(query)
+        try refuseUnenforcedPolicy(context)
+        let described = statementContext(query, approvedAs: context, parameterKinds: parameterKinds).asUserStatement
+        try Task.checkCancellation()
+        let pluginResult = try await noteIdentityInsert(after: [query]) {
+            try await pluginDriver.executeUserQuery(query: query, rowCap: rowCap, parameters: cellValues, context: described)
+        }
         return mapQueryResult(pluginResult)
     }
 
     func statementContext(_ query: String, approvedAs caller: PluginStatementContext, parameters: [Any?]? = nil) -> PluginStatementContext {
-        var context = PluginStatementContext.statement(query, databaseType: connection.type, approvedAs: caller)
-        context.lexicalFeatures = sessionLexicalFeatures
-        context.parameterKinds = TypedParameterValue.kinds(of: parameters) ?? context.parameterKinds
-        return context
+        statementContext(query, approvedAs: caller, parameterKinds: TypedParameterValue.kinds(of: parameters))
     }
 
-    // A driver built before `.statementPolicy` would run an external write the approval did not cover.
-    func refuseUnenforcedPolicy(_ context: PluginStatementContext) throws {
-        guard context.origin == .external, !context.readOnly,
-              !context.allowsDestructive || !context.allowsServerCode,
-              PluginMetadataRegistry.shared.snapshot(for: connection.type)?.capabilities.statementPolicyInDriver == true,
-              !pluginDriver.capabilities.contains(.statementPolicy)
-        else { return }
-        throw ExternalStatementGateError.denied(
-            String(
-                format: String(localized: "Update the %@ driver in Settings > Extensions to run this from an external client."),
-                connection.type.rawValue
-            )
-        )
+    func statementContext(
+        _ query: String,
+        approvedAs caller: PluginStatementContext,
+        parameterKinds: [PluginColumnKind?]?
+    ) -> PluginStatementContext {
+        var context = PluginStatementContext.statement(query, databaseType: connection.type, approvedAs: caller)
+        context.lexicalFeatures = sessionLexicalFeatures
+        context.parameterKinds = parameterKinds ?? context.parameterKinds
+        return context
     }
 }

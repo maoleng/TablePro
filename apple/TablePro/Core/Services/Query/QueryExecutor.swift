@@ -8,7 +8,8 @@ private let queryExecutorLog = Logger(subsystem: "com.TablePro", category: "Quer
 struct QueryFetchResult {
     let columns: [String]
     let columnTypes: [ColumnType]
-    let rows: [[PluginCellValue]]
+    // Mutable so a fold can cut the trailing columns off each row in place.
+    var rows: [[PluginCellValue]]
     let executionTime: TimeInterval
     let rowsAffected: Int
     let statusMessage: String?
@@ -29,10 +30,20 @@ struct QueryFetchResult {
     var unloadedCells: [Int: [Int: Int]] = [:]
     // See `PluginQueryResult.columnOrigins`.
     var columnOrigins: [PluginColumnOrigin?]?
+    // See `PluginQueryResult.valueTypes`.
+    var valueTypes: [Int: [String?]] = [:]
+    // See `PluginQueryResult.unreadableColumn`.
+    var unreadableColumn: String?
+
+    // The column-batch sink (#4523) filled this store directly, so `rows` is empty. nil on the `[[PluginCellValue]]` path.
+    var store: StoredResult?
 
     var resolvedTiming: PluginQueryTiming {
         timing ?? PluginQueryTiming(total: executionTime)
     }
+
+    // The rows the result holds, from whichever path filled it.
+    var rowCount: Int { store?.rowCount ?? rows.count }
 }
 
 // Columns, view answer and keys only: the row estimate is the count's read, so keys never wait for it.
@@ -109,51 +120,63 @@ final class QueryExecutor {
         parameters: [Any?]? = nil,
         rowCap: Int?,
         safeModeIsReadOnly: Bool = false,
+        allowsColumnSink: Bool = false,
+        filling browse: UUID? = nil,
         capturingOutputInto failureOutput: ServerOutputBox?
     ) async throws -> QueryFetchResult {
         guard let failureOutput else {
             return try await executeQuery(
-                driver: driver, sql: sql, parameters: parameters, rowCap: rowCap, safeModeIsReadOnly: safeModeIsReadOnly
+                driver: driver, sql: sql, parameters: parameters, rowCap: rowCap,
+                safeModeIsReadOnly: safeModeIsReadOnly, allowsColumnSink: allowsColumnSink, filling: browse
             )
         }
         return try await ServerOutputCapture.running(on: driver, failureOutput: failureOutput) {
             try await executeQuery(
-                driver: driver, sql: sql, parameters: parameters, rowCap: rowCap, safeModeIsReadOnly: safeModeIsReadOnly
+                driver: driver, sql: sql, parameters: parameters, rowCap: rowCap,
+                safeModeIsReadOnly: safeModeIsReadOnly, allowsColumnSink: allowsColumnSink, filling: browse
             )
         }
     }
 
+    // `browse` is the grid tab the rows fill, set on that tab's own reads only.
     func executeQuery(
         driver: DatabaseDriver,
         sql: String,
         parameters: [Any?]? = nil,
         rowCap: Int?,
-        safeModeIsReadOnly: Bool = false
+        safeModeIsReadOnly: Bool = false,
+        allowsColumnSink: Bool = false,
+        filling browse: UUID? = nil
     ) async throws -> QueryFetchResult {
-        let context = driver.readOnlyRunContext(safeModeIsReadOnly: safeModeIsReadOnly)
+        let context = driver.runContext(safeModeIsReadOnly: safeModeIsReadOnly, filling: browse)
         if let parameters {
             return try await Self.fetchQueryDataParameterized(
                 driver: driver,
                 sql: sql,
                 parameters: parameters,
                 rowCap: rowCap,
-                context: context
+                context: context,
+                allowsColumnSink: allowsColumnSink
             )
         }
         return try await Self.fetchQueryData(
             driver: driver,
             sql: sql,
             rowCap: rowCap,
-            context: context
+            context: context,
+            allowsColumnSink: allowsColumnSink
         )
     }
 
-    // MARK: - Driver fetch (nonisolated, runs on background)
+    // MARK: - Driver fetch
 
+    // `@concurrent` is what moves these off the main actor: a plain nonisolated async function runs on its caller's
+    // actor under NonisolatedNonsendingByDefault (SE-0461), and every caller here is on the main actor.
     /// Bounding a fetch abandons the rest of it, which for some drivers cancels the statement on the
     /// server, so it is only ever offered a cap that `resolveRowCap` produced. That gate excludes
     /// writes and DDL; a caller computing its own cap (the MCP bridge caps a write that RETURNs)
     /// must not route here.
+    @concurrent
     nonisolated static func fetchBoundedQueryData(
         driver: DatabaseDriver,
         sql: String,
@@ -188,10 +211,13 @@ final class QueryExecutor {
             rowLocators: result.rowLocators,
             exportDocuments: result.exportDocuments,
             absentCells: result.absentCells,
-            columnOrigins: result.columnOrigins
+            columnOrigins: result.columnOrigins,
+            valueTypes: result.valueTypes,
+            unreadableColumn: result.unreadableColumn
         )
     }
 
+    @concurrent
     nonisolated static func fetchExplainPlan(
         driver: DatabaseDriver,
         statement: String,
@@ -211,13 +237,19 @@ final class QueryExecutor {
         )
     }
 
-    // A non-nil context is Read-Only's, which the bounded read and its fallback both carry.
+    // A non-nil context is what the run carries (Read-Only's, the grid tab it fills), which the bounded read and its
+    // fallback both carry.
+    @concurrent
     nonisolated static func fetchQueryData(
         driver: DatabaseDriver,
         sql: String,
         rowCap: Int?,
-        context: PluginStatementContext? = nil
+        context: PluginStatementContext? = nil,
+        allowsColumnSink: Bool = false
     ) async throws -> QueryFetchResult {
+        if allowsColumnSink, driver.providesColumnBatchSink {
+            return try await fetchQueryDataViaSink(driver: driver, sql: sql, parameters: nil, rowCap: rowCap, context: context)
+        }
         if let bounded = try await fetchBoundedQueryData(driver: driver, sql: sql, rowCap: rowCap, context: context) {
             return bounded
         }
@@ -244,17 +276,25 @@ final class QueryExecutor {
             rowLocators: result.rowLocators,
             exportDocuments: result.exportDocuments,
             absentCells: result.absentCells,
-            columnOrigins: result.columnOrigins
+            columnOrigins: result.columnOrigins,
+            valueTypes: result.valueTypes,
+            unreadableColumn: result.unreadableColumn
         )
     }
 
+    // `[Any?]` is not Sendable, so this one stays on its caller's actor; the driver call it makes leaves it at
+    // `PluginDriverAdapter`, which converts the parameters first.
     nonisolated static func fetchQueryDataParameterized(
         driver: DatabaseDriver,
         sql: String,
         parameters: [Any?],
         rowCap: Int?,
-        context: PluginStatementContext? = nil
+        context: PluginStatementContext? = nil,
+        allowsColumnSink: Bool = false
     ) async throws -> QueryFetchResult {
+        if allowsColumnSink, driver.providesColumnBatchSink {
+            return try await fetchQueryDataViaSink(driver: driver, sql: sql, parameters: parameters, rowCap: rowCap, context: context)
+        }
         let start = CFAbsoluteTimeGetCurrent()
         queryExecutorLog.info("[executeUserQueryParameterized] sql=\(sql.prefix(100), privacy: .private) rowCap=\(rowCap?.description ?? "nil") params=\(parameters.count)")
         let result: QueryResult
@@ -278,7 +318,46 @@ final class QueryExecutor {
             rowLocators: result.rowLocators,
             exportDocuments: result.exportDocuments,
             absentCells: result.absentCells,
-            columnOrigins: result.columnOrigins
+            columnOrigins: result.columnOrigins,
+            valueTypes: result.valueTypes,
+            unreadableColumn: result.unreadableColumn
+        )
+    }
+
+    // The column-batch sink path (#4523): the driver writes cells straight into the store, so no `[[PluginCellValue]]`
+    // is built. The store is left open for `markComplete` to seal, as the row-append path leaves it. Values shown are
+    // byte-identical: the store holds the same cells the row-append path would, read the same by window, sort and filter.
+    // Stays on the caller's isolation (no `@concurrent`) so the parameterized path can pass its non-Sendable `[Any?]`;
+    // the driver call hops at `PluginDriverAdapter`, which converts the parameters first.
+    nonisolated static func fetchQueryDataViaSink(
+        driver: DatabaseDriver,
+        sql: String,
+        parameters: [Any?]?,
+        rowCap: Int?,
+        context: PluginStatementContext?
+    ) async throws -> QueryFetchResult {
+        let start = CFAbsoluteTimeGetCurrent()
+        let sink = StoredResultSink(rowCap: rowCap)
+        let result = try await driver.executeUserQuery(
+            query: sql, rowCap: rowCap, parameters: parameters, context: context ?? PluginStatementContext(), into: sink
+        )
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        let stored = sink.stored
+            ?? StoredResult.make(columns: result.columns, columnTypeNames: [], rows: [[PluginCellValue]](), cut: result.isTruncated)
+        queryExecutorLog.info("[executeUserQuerySink] rows=\(stored.rowCount) truncated=\(result.isTruncated) driverTime=\(String(format: "%.3f", result.executionTime))s totalTime=\(String(format: "%.3f", elapsed))s")
+        return QueryFetchResult(
+            columns: result.columns,
+            columnTypes: result.columnTypes,
+            rows: [],
+            executionTime: result.executionTime,
+            rowsAffected: result.rowsAffected,
+            statusMessage: result.statusMessage,
+            isTruncated: result.isTruncated,
+            resultColumnMeta: result.columnMeta,
+            timing: result.timing,
+            columnOrigins: result.columnOrigins,
+            valueTypes: result.valueTypes,
+            store: stored
         )
     }
 
@@ -384,7 +463,8 @@ final class QueryExecutor {
     static func parseSchemaMetadata(
         _ schema: FetchedTableSchema,
         rowMatchExcludedTypePrefixes: [String] = [],
-        rowMatchTextTypePrefixes: [String] = []
+        rowMatchTextTypePrefixes: [String] = [],
+        readsWholeFloats: Bool = false
     ) -> ParsedSchemaMetadata {
         var defaults: [String: String?] = [:]
         var nullable: [String: Bool] = [:]
@@ -396,14 +476,7 @@ final class QueryExecutor {
             identity[col.name] = col.identityKind
             declaredTypes[col.name] = col.dataType
         }
-        var fks: [String: ForeignKeyInfo]?
-        if let foreignKeys = schema.foreignKeys {
-            var byColumn: [String: ForeignKeyInfo] = [:]
-            for fk in foreignKeys {
-                byColumn[fk.column] = fk
-            }
-            fks = byColumn
-        }
+        let fks = schema.foreignKeys.map(ForeignKeyConstraintSpan.byColumn)
         let viewTarget = schema.viewRowEditing?.writeTarget
         if let viewTarget {
             overlayBaseColumns(of: viewTarget, defaults: &defaults, nullable: &nullable, identity: &identity)
@@ -420,6 +493,9 @@ final class QueryExecutor {
                 comments[col.name] = comment
             }
         }
+        let floatColumns = readsWholeFloats
+            ? Set(schema.columns.filter { MySQLServerValues.isFloatWithoutDecimals($0.dataType) }.map(\.name))
+            : []
         return ParsedSchemaMetadata(
             columnDefaults: defaults,
             columnForeignKeys: fks,
@@ -436,7 +512,8 @@ final class QueryExecutor {
             isAuthoritative: true,
             rowMatchPolicy: RowMatchPolicy(
                 excludedColumns: columns(in: schema.columns, typedAnyOf: rowMatchExcludedTypePrefixes),
-                textColumns: columns(in: schema.columns, typedAnyOf: rowMatchTextTypePrefixes)
+                textColumns: columns(in: schema.columns, typedAnyOf: rowMatchTextTypePrefixes).subtracting(floatColumns),
+                floatColumns: floatColumns
             ),
             columnDeclaredTypes: declaredTypes,
             viewRowEditing: schema.viewRowEditing
