@@ -353,10 +353,7 @@ struct D1Catalog {
 #[async_trait]
 impl CatalogReader for D1Catalog {
     async fn read(&mut self, query: CatalogQuery, visit: RowVisitor<'_>) -> Result<(), DriverError> {
-        // D1 exposes only main and denies the database_list pragma.
-        let sql = query
-            .sql
-            .replace("pragma_database_list", "(SELECT 0 AS seq, 'main' AS name, '' AS file)");
+        let sql = d1_catalog_sql(&query.sql);
         let params = query
             .params
             .into_iter()
@@ -373,6 +370,16 @@ impl CatalogReader for D1Catalog {
         }
         Ok(())
     }
+}
+
+fn d1_catalog_sql(sql: &str) -> String {
+    const SCHEMA: &str = r#""main".sqlite_schema"#;
+    // Cloudflare lists its reserved table in sqlite_schema, but refuses reads and PRAGMAs against it.
+    // Hide it before SQLite's catalog reader asks each table about foreign keys.
+    const VISIBLE_SCHEMA: &str = r#"(SELECT rowid, type, name, tbl_name, rootpage, sql
+        FROM "main".sqlite_schema WHERE tbl_name COLLATE NOCASE <> '_cf_KV')"#;
+    sql.replace("pragma_database_list", "(SELECT 0 AS seq, 'main' AS name, '' AS file)")
+        .replace(SCHEMA, VISIBLE_SCHEMA)
 }
 
 struct NamedRow<'a> {

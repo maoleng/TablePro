@@ -59,9 +59,14 @@ async fn reads_remote_catalog_and_table() {
         .await
         .expect("catalog");
     assert!(objects.iter().any(|object| object.name == name));
+    assert!(!objects.iter().any(|object| object.name.eq_ignore_ascii_case("_cf_KV")));
     let table = TableRef::unqualified(name);
     let columns = connection.fetch_columns(&table, call()).await.expect("columns");
     assert!(!columns.is_empty());
+    connection
+        .fetch_table_definition(&table, call())
+        .await
+        .expect("table definition");
     connection.fetch_indexes(&table, call()).await.expect("indexes");
     connection.row_identity(&table, call()).await.expect("row identity");
     connection.table_storage(&table, call()).await.expect("table storage");
