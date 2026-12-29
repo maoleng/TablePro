@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use reqwest::{Client, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use tablepro_core::{
     CallOptions, ConfigError, Credentials, DriverError, NetworkTarget, QueryResult, ServerDiagnostics, TimeoutPhase,
@@ -17,6 +17,12 @@ pub(crate) struct D1Client {
     http: Client,
     url: String,
     token: SecretString,
+}
+
+#[derive(Serialize)]
+struct Query<'a> {
+    sql: &'a str,
+    params: Vec<Json>,
 }
 
 #[derive(Deserialize)]
@@ -103,7 +109,7 @@ impl D1Client {
             .http
             .post(&self.url)
             .bearer_auth(self.token.expose_secret())
-            .json(&json!({ "sql": sql, "params": params }))
+            .json(&Query { sql, params })
             .send()
             .await
             .map_err(network_error)?;
@@ -232,10 +238,12 @@ mod tests {
 
     #[test]
     fn raw_rows_keep_column_order_and_duplicate_names() {
-        let raw = serde_json::from_value(json!({
+        let raw = serde_json::from_str(
+            r#"{
             "columns": ["a", "a", "blob", "null"],
             "rows": [[42, "text", [1, 255], null]]
-        }))
+        }"#,
+        )
         .expect("raw rows");
         let result = decode(raw).expect("decoded rows");
         assert_eq!(result.columns[0].name, result.columns[1].name);
