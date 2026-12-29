@@ -16,6 +16,7 @@ BOX = 16.0
 ENGINES = {
     "cassandra": "cassandra",
     "clickhouse": "clickhouse",
+    "d1": "cloudflare-d1",
     "duckdb": "duckdb",
     "libsql": "libsql",
     "mongodb": "mongodb",

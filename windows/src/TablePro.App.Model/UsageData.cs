@@ -188,6 +188,7 @@ public sealed class UsageData : IAsyncDisposable
         "clickhouse" => "ClickHouse",
         "duckdb" => "DuckDB",
         "hana" => "SAP HANA",
+        "d1" => "Cloudflare D1",
         "libsql" => "libSQL",
         "mongodb" => "MongoDB",
         "mssql" => "SQL Server",

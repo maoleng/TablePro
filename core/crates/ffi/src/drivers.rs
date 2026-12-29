@@ -15,6 +15,8 @@ pub(crate) fn registry() -> DriverRegistry {
         Arc::new(tablepro_driver_cassandra::CassandraDriver),
         #[cfg(feature = "clickhouse")]
         Arc::new(tablepro_driver_clickhouse::ClickhouseDriver),
+        #[cfg(feature = "d1")]
+        Arc::new(tablepro_driver_d1::D1Driver),
         #[cfg(feature = "duckdb")]
         Arc::new(tablepro_driver_duckdb::DuckDbDriver),
         #[cfg(feature = "hana")]
@@ -170,6 +172,7 @@ mod linked_engines {
         let named = [
             ("cassandra", cfg!(feature = "cassandra")),
             ("clickhouse", cfg!(feature = "clickhouse")),
+            ("d1", cfg!(feature = "d1")),
             ("duckdb", cfg!(feature = "duckdb")),
             ("hana", cfg!(feature = "hana")),
             ("libsql", cfg!(feature = "libsql")),
@@ -205,6 +208,7 @@ mod tests {
             [
                 "cassandra",
                 "clickhouse",
+                "d1",
                 "duckdb",
                 "hana",
                 "libsql",
@@ -229,7 +233,7 @@ mod tests {
                 .map(|driver| DriverInfo::of(driver.as_ref()).category)
         };
 
-        for id in ["hana", "libsql", "mssql", "mysql", "oracle", "postgres", "sqlite"] {
+        for id in ["d1", "hana", "libsql", "mssql", "mysql", "oracle", "postgres", "sqlite"] {
             assert_eq!(category(id), Some(EngineCategoryTag::Relational), "{id}");
         }
         assert_eq!(category("mongodb"), Some(EngineCategoryTag::Document));
@@ -314,6 +318,7 @@ mod tests {
         let expected = [
             ("cassandra", TlsModeTag::Disable),
             ("clickhouse", TlsModeTag::Disable),
+            ("d1", TlsModeTag::VerifyFull),
             ("duckdb", TlsModeTag::Disable),
             ("hana", TlsModeTag::VerifyFull),
             ("libsql", TlsModeTag::VerifyFull),

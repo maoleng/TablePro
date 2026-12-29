@@ -16,6 +16,7 @@ default = ["engines"]
 engines = [
     "cassandra",
     "clickhouse",
+    "d1",
     "duckdb",
     "hana",
     "libsql",
@@ -30,6 +31,7 @@ engines = [
 # One feature per engine, for an app that links only some, as Android does.
 cassandra = ["dep:tablepro-driver-cassandra"]
 clickhouse = ["dep:tablepro-driver-clickhouse"]
+d1 = ["dep:tablepro-driver-d1"]
 duckdb = ["dep:tablepro-driver-duckdb"]
 hana = ["dep:tablepro-driver-hana"]
 libsql = ["dep:tablepro-driver-libsql"]
@@ -61,6 +63,7 @@ tablepro-cli.workspace = true
 tablepro-core.workspace = true
 tablepro-driver-cassandra = { workspace = true, optional = true }
 tablepro-driver-clickhouse = { workspace = true, optional = true }
+tablepro-driver-d1 = { workspace = true, optional = true }
 tablepro-driver-duckdb = { workspace = true, optional = true }
 tablepro-driver-hana = { workspace = true, optional = true }
 tablepro-driver-libsql = { workspace = true, optional = true }

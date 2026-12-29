@@ -204,9 +204,10 @@ public sealed class ConnectionDraft
             SupportsClientIdentity = engine.SupportsClientIdentity,
             ServerNameOverride = engine.ServerNameOverride,
             OffersFileAccess = engine.OffersFileAccess,
-            Host = engine.DefaultPort is null ? string.Empty : "localhost",
+            Host = engine.Id == "d1" ? "api.cloudflare.com" : engine.DefaultPort is null ? string.Empty : "localhost",
             Port = engine.DefaultPort?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
             TlsMode = engine.NewConnectionTls(engine.DefaultPort),
+            SafeMode = engine.Id == "d1" ? SafeMode.ReadOnly : SafeMode.Off,
         };
     }
 

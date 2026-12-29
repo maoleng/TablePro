@@ -283,6 +283,17 @@ public sealed partial class ConnectionFormWindow : Window
         SshExpander.Visibility = draft.IsFileEngine ? Visibility.Collapsed : Visibility.Visible;
         TlsExpander.Visibility = draft.IsFileEngine ? Visibility.Collapsed : Visibility.Visible;
 
+        var d1 = engine.Id == "d1";
+        HostBox.IsReadOnly = d1;
+        PortBox.IsReadOnly = d1;
+        UserBox.Header = d1 ? Strings.Get("D1AccountIdHeader") : Strings.Get("UserBox/Header");
+        PasswordInput.Header = d1 ? Strings.Get("D1TokenHeader") : Strings.Get("PasswordInput/Header");
+        if (d1)
+        {
+            SshExpander.Visibility = Visibility.Collapsed;
+            TlsExpander.Visibility = Visibility.Collapsed;
+        }
+
         NameBox.Text = draft.Name;
         HostBox.Text = draft.Host;
         PortBox.Text = draft.Port;
@@ -415,6 +426,12 @@ public sealed partial class ConnectionFormWindow : Window
     {
         if (_draft is { } draft)
         {
+            if (draft.EngineId == "d1")
+            {
+                DatabaseBox.Header = Strings.Get("D1DatabaseIdHeader");
+                return;
+            }
+
             DatabaseBox.Header = Strings.Get(!draft.OffersOracleLogin
                 ? "DatabaseBox/Header"
                 : PicksSid ? "OracleSidHeader" : "OracleServiceNameHeader");

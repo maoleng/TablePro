@@ -678,6 +678,15 @@
   <data name="PasswordInput.Header" xml:space="preserve">
     <value>Password</value>
   </data>
+  <data name="D1AccountIdHeader" xml:space="preserve">
+    <value>Cloudflare Account ID</value>
+  </data>
+  <data name="D1TokenHeader" xml:space="preserve">
+    <value>API token</value>
+  </data>
+  <data name="D1DatabaseIdHeader" xml:space="preserve">
+    <value>Database ID (UUID)</value>
+  </data>
   <data name="DatabaseBox.Header" xml:space="preserve">
     <value>Database</value>
   </data>

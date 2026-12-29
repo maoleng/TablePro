@@ -7995,6 +7995,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tablepro-driver-d1"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tablepro-core",
+ "tablepro-net",
+ "tablepro-sqlite-dialect",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "tablepro-driver-duckdb"
 version = "0.0.0"
 dependencies = [
@@ -8238,6 +8255,7 @@ dependencies = [
  "tablepro-core",
  "tablepro-driver-cassandra",
  "tablepro-driver-clickhouse",
+ "tablepro-driver-d1",
  "tablepro-driver-duckdb",
  "tablepro-driver-hana",
  "tablepro-driver-libsql",

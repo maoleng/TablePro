@@ -39,6 +39,10 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
+      - uses: ./.github/actions/setup-ghostty-vt
+        with:
+          target: x86_64-pc-windows-msvc
+
       - name: Hash the Rust build inputs
         id: core-inputs
         run: |

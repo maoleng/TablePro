@@ -51,6 +51,7 @@ pub const SSL_MODES: &[&str] = &["Disabled", "Preferred", "Required", "Verify CA
 pub const DRIVER_TYPES: &[(&str, &str)] = &[
     ("cassandra", "Cassandra"),
     ("clickhouse", "ClickHouse"),
+    ("d1", "Cloudflare D1"),
     ("duckdb", "DuckDB"),
     ("libsql", "libSQL"),
     ("mongodb", "MongoDB"),
